@@ -1969,7 +1969,11 @@ JsV8InspectorClient* JsV8InspectorClient::GetInstance() {
         return client;
     }
 
-    client = new JsV8InspectorClient(Runtime::GetRuntime(0)->GetIsolate());
+    Runtime* mainRuntime = Runtime::GetMainRuntime();
+    if (mainRuntime == nullptr) {
+        throw NativeScriptException("Cannot create the inspector: the main runtime is not initialized");
+    }
+    client = new JsV8InspectorClient(mainRuntime->GetIsolate());
     instance.store(client, std::memory_order_release);
     return client;
 }
