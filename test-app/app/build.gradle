@@ -1412,10 +1412,11 @@ task buildMetadata(type: BuildToolTask) {
     def compiledClassesBuildType = project.ext.selectedBuildType
     inputs.files(rootProject.subprojects.collectMany { sub ->
         [sub.layout.buildDirectory.dir("intermediates/javac/$compiledClassesBuildType"),
-         sub.layout.buildDirectory.dir("tmp/kotlin-classes/$compiledClassesBuildType")]
+         sub.layout.buildDirectory.dir("tmp/kotlin-classes/$compiledClassesBuildType"),
+         sub.layout.buildDirectory.dir("intermediates/built_in_kotlinc/$compiledClassesBuildType")]
     }).withPropertyName("compiledClasses")
 
-    // This project's compile tasks are dependencies (see applicationVariants above). For
+    // This project's compile tasks are dependencies (see dependsOn above). For
     // other subprojects only order after them: ones the app depends on are already reached
     // transitively, and a hard dependency would drag unrelated modules into the build.
     def compiledClassesTaskNames = ["JavaWithJavac", "Kotlin"].collect { "compile${compiledClassesBuildType.capitalize()}$it" }
@@ -1450,6 +1451,7 @@ task buildMetadata(type: BuildToolTask) {
         def classesSubDirs = []
         def kotlinClassesSubDirs = []
         def classesProjects = [:]
+        def builtInKotlinClassesDirs = []
 
         subprojectOutputs.each { subproject ->
             def buildDirectory = subproject.buildDirectory
@@ -1476,6 +1478,16 @@ task buildMetadata(type: BuildToolTask) {
                     }
                 }
             }
+
+            // Kotlin compiled by AGP itself lands in <buildType>/<compile task>/classes.
+            def builtInKotlinBuildTypeDir = buildDirectory.dir("intermediates/built_in_kotlinc/$selectedBuildType").get().asFile
+            builtInKotlinBuildTypeDir.listFiles()?.each { compileTaskDir ->
+                def compiledClassesDir = new File(compileTaskDir, "classes")
+                if (compiledClassesDir.isDirectory()) {
+                    builtInKotlinClassesDirs.add(compiledClassesDir)
+                    classesProjects[compiledClassesDir] = subproject
+                }
+            }
         }
 
         def generatedClasses = new LinkedList<String>()
@@ -1489,6 +1501,10 @@ task buildMetadata(type: BuildToolTask) {
             if (subDir.getName() == selectedBuildType) {
                 generatedClasses.add(subDir.getAbsolutePath())
             }
+        }
+
+        for (File compiledKotlinDir : builtInKotlinClassesDirs) {
+            generatedClasses.add(compiledKotlinDir.getAbsolutePath())
         }
 
         def store = new ArrayList<File>()
@@ -1514,7 +1530,7 @@ task buildMetadata(type: BuildToolTask) {
 
         new File("$BUILD_TOOLS_PATH/$MDG_TYPINGS_LIBRARIES").withWriterAppend { out ->
             classesProjects.each { dir, owner ->
-                if (dir.getName() == selectedBuildType) {
+                if (generatedClasses.contains(dir.absolutePath)) {
                     out.println "${dir.absolutePath}\t${owner.name}\t${owner.path}"
                 }
             }
