@@ -511,7 +511,7 @@ def sbgAppClassesEnabled = { ->
         }
     }
     if (appAnnotationProcessorConfigurations == null) {
-        appAnnotationProcessorConfigurations = configurations.findAll { configuration ->
+        appAnnotationProcessorConfigurations = configurations.matching { configuration ->
             def name = configuration.name
             def processors = name.toLowerCase().contains("annotationprocessor") || name.startsWith("kapt")
             def forTests = name ==~ /^(test|androidTest|kaptTest|kaptAndroidTest).*|.*(UnitTest|AndroidTest).*/
@@ -1263,6 +1263,7 @@ task 'collectAllJars' {
     description = "gathers all paths to jar dependencies before building metadata with them"
 
     def sdkDirectory = androidComponents.sdkComponents.sdkDirectory
+    def typingsLibraries = project.ext.typingsLibraries
 
     doFirst {
         def sdkDir = sdkDirectory.get().asFile
@@ -1290,7 +1291,7 @@ task 'collectAllJars' {
 
         new File("$BUILD_TOOLS_PATH/$MDG_TYPINGS_LIBRARIES").withWriter { out ->
             out.println "${sdkDir.path}/platforms/${platformName}\tplatform\t${platformName}"
-            project.ext.typingsLibraries.each { path, library ->
+            typingsLibraries.each { path, library ->
                 out.println "${path}\t${library[0]}\t${library[1]}"
             }
         }
