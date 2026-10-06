@@ -29,13 +29,15 @@ StringView Make8BitStringView(const std::string& value) {
 }  // namespace
 
 WorkerInspectorClient::WorkerInspectorClient(int workerId, Isolate* isolate, ALooper* workerLooper,
-                                             const std::string& url)
+                                             const std::string& url,
+                                             const std::atomic_bool& workerTerminating)
     : workerId_(workerId),
       sessionId_("NS_WORKER_" + std::to_string(workerId)),
       targetId_("ns-worker-" + std::to_string(workerId)),
       url_(url),
       isolate_(isolate),
-      workerLooper_(workerLooper) {
+      workerLooper_(workerLooper),
+      workerTerminating_(workerTerminating) {
     // Wakes the worker looper when CDP messages arrive on the socket thread;
     // same mechanism as the worker's message inbox (ConcurrentQueue).
     eventFd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -192,14 +194,14 @@ void WorkerInspectorClient::HandleIncoming(const InspectorQueue::Item& item) {
 }
 
 void WorkerInspectorClient::runMessageLoopOnPause(int contextGroupId) {
-    if (runningPauseLoop_ || dying_) {
+    if (runningPauseLoop_ || dying_ || workerTerminating_) {
         return;
     }
     runningPauseLoop_ = true;
     pauseTerminated_ = false;
     sessions_->PauseStarted();
 
-    while (!pauseTerminated_ && !dying_) {
+    while (!pauseTerminated_ && !dying_ && !workerTerminating_) {
         InspectorQueue::Item item;
         bool shouldWait = !incoming_.Take(item);
         if (!shouldWait) {
@@ -217,7 +219,9 @@ void WorkerInspectorClient::runMessageLoopOnPause(int contextGroupId) {
             v8::Isolate::SuppressMicrotaskExecutionScope noMicrotasks(isolate_);
             eventLoop->RunNestableV8Tasks();
         }
-        if (shouldWait && !pauseTerminated_ && !dying_) {
+        if (shouldWait && !pauseTerminated_ && !dying_ && !workerTerminating_) {
+            // Timed on purpose: nothing wakes the queue when workerTerminating_
+            // is set, so the timeout is what brings the loop back to read it.
             incoming_.Wait();
         }
     }
