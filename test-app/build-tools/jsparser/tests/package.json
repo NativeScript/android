@@ -9,16 +9,8 @@
   "repository": "https://github.com/NativeScript/android-runtime/",
   "author": "",
   "license": "ISC",
-  "dependencies": {
-    "babel-traverse": "6.26.0",
-    "babel-types": "6.26.0",
-    "babylon": "6.18.0",
-    "lazy": "1.0.11",
-    "lodash": "4.17.23"
-  },
   "devDependencies": {
     "jasmine": "3.99.0",
-    "jasmine-node": "3.0.0",
     "jasmine-reporters": "2.5.2",
     "jasmine-xml-reporter": "1.2.1"
   }
