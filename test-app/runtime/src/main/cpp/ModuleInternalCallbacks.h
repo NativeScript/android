@@ -269,6 +269,8 @@ void SetCanonicalizationConfig(CanonicalizationConfig config);
 //   - getLoadedModuleUrls()           (registry introspection)
 //   - createRequire(path)             (a CommonJS require for `path`)
 //   - canonicalizeHttpUrlKey(url)     (debug builds only; test diagnostic)
+//   - remoteUrlMatchesAllowlist(url, entries)
+//                                     (debug builds only; test diagnostic)
 //
 // Worker teardown across HMR cycles is userland: the dev client intercepts
 // the global `Worker` constructor and terminates tracked instances

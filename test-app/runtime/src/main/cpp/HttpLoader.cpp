@@ -51,6 +51,20 @@ static bool RemoteUrlMatchesAllowlistEntry(const std::string& url, const std::st
     return next == '/' || next == '?' || next == '#';
 }
 
+std::string NormalizeRemoteModuleAllowlistEntry(const std::string& entry) {
+    const std::string url = NormalizeHttpModuleUrl(entry);
+    return url.empty() ? entry : url;
+}
+
+bool RemoteUrlMatchesAllowlist(const std::string& url, const std::vector<std::string>& entries) {
+    for (const std::string& entry : entries) {
+        if (RemoteUrlMatchesAllowlistEntry(url, entry)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void InitializeSecurityConfig() {
     std::call_once(s_securityConfigInitFlag, []() {
         try {
@@ -91,7 +105,8 @@ static void InitializeSecurityConfig() {
                         if (jstr != nullptr) {
                             const char* str = env.GetStringUTFChars(jstr, nullptr);
                             if (str != nullptr) {
-                                s_remoteModuleAllowlist.emplace_back(str);
+                                s_remoteModuleAllowlist.push_back(
+                                        NormalizeRemoteModuleAllowlistEntry(str));
                                 env.ReleaseStringUTFChars(jstr, str);
                             }
                             env.DeleteLocalRef(jstr);
@@ -133,13 +148,7 @@ bool IsRemoteUrlAllowed(const std::string& url) {
         return true;
     }
 
-    for (const std::string& entry : s_remoteModuleAllowlist) {
-        if (RemoteUrlMatchesAllowlistEntry(url, entry)) {
-            return true;
-        }
-    }
-
-    return false;
+    return RemoteUrlMatchesAllowlist(url, s_remoteModuleAllowlist);
 }
 
 // ─────────────────────────────────────────────────────────────
