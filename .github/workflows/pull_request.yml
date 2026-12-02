@@ -72,7 +72,7 @@ jobs:
       - name: Install Dependencies
         run: |
           npm install
-          npm install --prefix ./test-app/tools
+          npm ci --prefix ./test-app/tools
       - name: Get Current Version
         run: |
           NPM_VERSION=$(node -e "console.log(require('./package.json').version);")
@@ -157,7 +157,7 @@ jobs:
       - name: Install Dependencies
         run: |
           npm install
-          npm install --prefix ./test-app/tools
+          npm ci --prefix ./test-app/tools
       - name: Fetch prebuilt V8
         run: ./download_v8.sh
       - name: SBG tests
