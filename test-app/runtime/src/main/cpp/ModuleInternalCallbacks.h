@@ -162,6 +162,10 @@ v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(
 // Compilation runs no user code, so pre-compiling the closure cannot change
 // evaluation order: V8 still evaluates in spec order from the root.
 //
+// `fetchDeadline` bounds every HTTP fetch the walk issues, retries included
+// (see FetchModuleBodyAsync). Callers that pump for the load pass their own
+// wait deadline; callers that only queue work pass nullopt.
+//
 // `onComplete(ok, errorMessage, context)` runs exactly once on the isolate's
 // JS thread with the isolate entered and `context` (the context captured at
 // start) already scoped. `ok` is false only when an HTTP ROOT fetch/compile
@@ -177,17 +181,17 @@ v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(
 // captured v8 handle would be destroyed off-thread.
 void StartModuleGraphLoad(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
-    const std::string& root,
+    const std::string& root, ModuleFetchDeadline fetchDeadline,
     std::function<void(bool ok, const std::string& errorMessage,
                        v8::Local<v8::Context> context)>
         onComplete);
 
 // Synchronous wrapper for callers that need the graph ready before
 // continuing: starts the walk, then pumps the isolate's event loop in place
-// (EventLoop::PumpUntil) until it settles or `timeoutSeconds` elapses. A
-// graph with no http(s) edges completes entirely inside StartModuleGraphLoad,
-// so this returns without entering the pump at all — a disk-only load pays
-// no pump slice.
+// (EventLoop::PumpUntil) until it settles or `timeoutSeconds` elapses; the
+// same deadline bounds the walk's fetches. A graph with no http(s) edges
+// completes entirely inside StartModuleGraphLoad, so this returns without
+// entering the pump at all — a disk-only load pays no pump slice.
 // Returns true when the walk completed (regardless of root success — the
 // caller's own load path reports root failures).
 bool RunModuleGraphLoadPumped(v8::Isolate* isolate,

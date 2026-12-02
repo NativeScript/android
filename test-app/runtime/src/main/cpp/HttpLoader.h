@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <optional>
 #include <string>
@@ -92,6 +93,10 @@ struct ModuleFetchResult {
 bool HttpFetchModule(const std::string& url, const std::string& canonicalKey,
                      ModuleFetchResult& result);
 
+// An absolute bound on an async module fetch, retries included; nullopt =
+// unbounded.
+using ModuleFetchDeadline = std::optional<std::chrono::steady_clock::time_point>;
+
 // Asynchronous single-URL module fetch — the I/O primitive behind the
 // module-graph walk (see StartModuleGraphLoad in ModuleInternalCallbacks.h).
 // Same response policy as HttpFetchModule, minus the JS-thread block:
@@ -99,6 +104,13 @@ bool HttpFetchModule(const std::string& url, const std::string& canonicalKey,
 //   - a JNI HttpURLConnection GET on a background thread with the same
 //     request shape as the sync path (cache-bust nonce, zero-cache headers)
 //     and one retry on transport error.
+// `fetchDeadline` is the enclosing graph load's fetch budget: each attempt
+// clamps its connect and read timeouts to the time remaining, the
+// transport-error retry is skipped once the budget cannot fit it, and an
+// attempt that would start with no budget left fails instead. Time spent
+// queued behind the concurrency cap counts against it. The timeouts bound one
+// connect and each read, not the whole response, so a body that keeps
+// trickling in can still finish past the deadline.
 // `completion(result)` is invoked exactly once, on an arbitrary thread —
 // callers must hop to their JS thread before touching V8.
 // `canonicalKey` as for HttpFetchModule: computed on the calling isolate's
@@ -112,7 +124,7 @@ bool HttpFetchModule(const std::string& url, const std::string& canonicalKey,
 // fetch thread as one frees — the CALLER never blocks, so this stays safe to
 // call from the JS thread.
 void FetchModuleBodyAsync(
-    const std::string& url, const std::string& canonicalKey,
+    const std::string& url, const std::string& canonicalKey, ModuleFetchDeadline fetchDeadline,
     std::function<void(ModuleFetchResult result)> completion);
 
 // Mark a set of canonical registry keys so that the NEXT network fetch of

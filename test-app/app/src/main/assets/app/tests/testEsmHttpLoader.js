@@ -829,6 +829,82 @@ describe("HTTP ESM Loader", function () {
             });
         });
 
+        // Dev servers transform cold modules on demand, and responses have
+        // been measured at 5-9 s. A 7 s module must land inside the transport
+        // timeout (30 s per attempt in debug builds) on its first request: a
+        // timeout would show as a second request, from the retry or from the
+        // synchronous fallback.
+        describe("fetch budget", function () {
+            var originalTimeout;
+            beforeEach(function () {
+                originalTimeout = jasmine.DEFAULT_TIMEOUT_INTERVAL;
+                jasmine.DEFAULT_TIMEOUT_INTERVAL = 30000;
+            });
+            afterEach(function () {
+                jasmine.DEFAULT_TIMEOUT_INTERVAL = originalTimeout;
+                require("ns:module").configureLoader({ importMap: { imports: {} } });
+            });
+
+            function statsCount(target) {
+                return import(origin + "/esm/request-stats.json?target=" +
+                              encodeURIComponent(target) + "&n=" + (++requestStatsQueries))
+                    .then(function (stats) {
+                        return stats.default.count;
+                    });
+            }
+
+            it("resolves a slow HTTP module on its first request", function (done) {
+                var target = "/esm/slow/leaf.mjs?k=direct&delayMs=7000";
+                import(origin + target).then(function (mod) {
+                    expect(mod.value).toBe(42);
+                    return statsCount(target);
+                }).then(function (count) {
+                    expect(count).toBe(1);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("resolves a slow HTTP re-export chain on one request per module", function (done) {
+                // The walk discovers the child only once the parent's 7 s
+                // response lands.
+                var parentTarget = "/esm/slow/parent.mjs?k=chain&delayMs=7000";
+                var childTarget = "/esm/slow/child.mjs?from=chain";
+                import(origin + parentTarget).then(function (mod) {
+                    expect(mod.value).toBe(42);
+                    expect(mod.parent).toBe("chain");
+                    return Promise.all([statsCount(parentTarget), statsCount(childTarget)]);
+                }).then(function (counts) {
+                    expect(counts).toEqual([1, 1]);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("waits for a slow HTTP leaf during a pumped require()", function (done) {
+                var leafTarget = "/esm/slow/req-leaf.mjs?k=req&delayMs=7000";
+                var nsModule = require("ns:module");
+                nsModule.configureLoader({
+                    importMap: {
+                        imports: { "ns-slow-leaf": origin + leafTarget },
+                    },
+                });
+                // Blocks the JS thread for the walk's 7 s fetch; the re-export
+                // at slow-mid.mjs keeps the leaf inside the pumped graph.
+                var req = nsModule.createRequire(appRoot + "/anything.js");
+                var mod = req("./esm/mixed/slow-entry.mjs");
+                expect(mod.leaf).toBe(42);
+                statsCount(leafTarget).then(function (count) {
+                    expect(count).toBe(1);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+        });
+
         describe("worker teardown", function () {
             var originalTimeout;
             beforeEach(function () {

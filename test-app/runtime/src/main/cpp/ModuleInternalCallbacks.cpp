@@ -1648,6 +1648,7 @@ struct AsyncGraphLoad {
   size_t fetchedCount = 0;
   size_t compiledCount = 0;
   uint64_t startUs = 0;
+  ModuleFetchDeadline fetchDeadline;
   std::atomic<bool> dead{false};                    // set by isolate teardown (any thread)
   std::function<void(bool ok, const std::string& errorMessage,
                      v8::Local<v8::Context> context)>
@@ -2313,7 +2314,8 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
   std::shared_ptr<StreamTicket> ticket = BeginStreamedCompile(isolate, *moduleState);
   // The canonical key is computed here, on the isolate's thread; the fetch
   // carries it so background threads never touch per-isolate vocabulary.
-  FetchModuleBodyAsync(url, key, [loadRef, url, ticket](ModuleFetchResult result) {
+  const ModuleFetchDeadline deadline = load->fetchDeadline;
+  FetchModuleBodyAsync(url, key, deadline, [loadRef, url, ticket](ModuleFetchResult result) {
     // Arbitrary thread. Hop to the isolate's home thread as a nestable v8
     // foreground task — delivery is a property of the isolate, not of the
     // thread that started the fetch, and the pumped walk's
@@ -2364,7 +2366,7 @@ static ModuleResolution ResolutionForRoot(const std::string& root) {
 
 void StartModuleGraphLoad(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
-    const std::string& root,
+    const std::string& root, ModuleFetchDeadline fetchDeadline,
     std::function<void(bool ok, const std::string& errorMessage,
                        v8::Local<v8::Context> context)>
         onComplete) {
@@ -2376,6 +2378,7 @@ void StartModuleGraphLoad(
                       ? CanonicalizeNormalizedHttpUrlKey(rootResolution.url)
                       : CanonicalizeRegistryKey(root);
   load->startUs = MonotonicUs();
+  load->fetchDeadline = fetchDeadline;
   load->onComplete = std::move(onComplete);
 
   AsyncGraphLoad::g_asyncGraphLoadsInFlightCounter().fetch_add(
@@ -2397,8 +2400,14 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate,
                               v8::Local<v8::Context> context,
                               const std::string& root, double timeoutSeconds) {
   if (timeoutSeconds <= 0.0) timeoutSeconds = kModuleEvaluateDeadlineSeconds;
+  // Taken before the walk starts: local modules compile inline inside
+  // StartModuleGraphLoad, and that time spends the same budget.
+  const auto deadline =
+      std::chrono::steady_clock::now() +
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+          std::chrono::duration<double>(timeoutSeconds));
   auto done = std::make_shared<bool>(false);
-  StartModuleGraphLoad(isolate, context, root,
+  StartModuleGraphLoad(isolate, context, root, deadline,
                        [done](bool /*ok*/, const std::string& /*errorMessage*/,
                               v8::Local<v8::Context>) { *done = true; });
 
@@ -2411,7 +2420,9 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate,
   std::shared_ptr<EventLoop> eventLoop =
       runtime != nullptr ? runtime->GetEventLoop() : nullptr;
   if (!*done && eventLoop != nullptr) {
-    if (eventLoop->PumpUntil(timeoutSeconds, [&]() { return *done; },
+    const double remainingSeconds =
+        std::chrono::duration<double>(deadline - std::chrono::steady_clock::now()).count();
+    if (eventLoop->PumpUntil(remainingSeconds, [&]() { return *done; },
                              /*drainLooperWork=*/true) ==
         EventLoop::PumpResult::kTerminated) {
       // terminating isolate or stopped loop: nothing can complete the walk,
@@ -3789,7 +3800,7 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
       httpDynamicWaiters[key].emplace_back(isolate, resolver);
       const std::string requestUrl = normalizedSpec;
       StartModuleGraphLoad(
-          isolate, context, requestUrl,
+          isolate, context, requestUrl, /*fetchDeadline=*/std::nullopt,
           [key, requestUrl, isolate](bool ok, const std::string& errorMessage,
                                       v8::Local<v8::Context> completionContext) {
             v8::Isolate* iso = isolate;
