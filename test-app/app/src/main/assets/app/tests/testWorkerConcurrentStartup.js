@@ -22,22 +22,36 @@ describe("Script code caches with workers starting together", function () {
     };
 
     // Resolves with every worker's reported values once all of them have
-    // reported; a worker error rejects.
+    // reported; a worker error terminates the whole batch and rejects, so no
+    // worker from a failed batch is still writing caches when the next spec
+    // drops them.
     var runBatch = function () {
         return new Promise(function (resolve, reject) {
             var reports = [];
+            var workers = [];
+            var failed = false;
             for (var i = 0; i < batchSize; i++) {
                 (function (entry) {
                     var worker = new Worker("./concurrentStartup/worker" + entry + ".js");
+                    workers.push(worker);
                     worker.onmessage = function (msg) {
                         worker.terminate();
+                        if (failed) {
+                            return;
+                        }
                         reports.push({ entry: entry, values: msg.data.values });
                         if (reports.length === batchSize) {
                             resolve(reports);
                         }
                     };
                     worker.onerror = function (e) {
-                        worker.terminate();
+                        if (failed) {
+                            return;
+                        }
+                        failed = true;
+                        workers.forEach(function (w) {
+                            w.terminate();
+                        });
                         reject(new Error("worker" + entry + ": " + (e && e.message ? e.message : e)));
                     };
                 })(i % entryCount);
