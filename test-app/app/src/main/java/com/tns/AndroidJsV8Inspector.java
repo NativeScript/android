@@ -33,7 +33,7 @@ class AndroidJsV8Inspector {
 
     private native void scheduleBreak();
 
-    protected static native void disconnect();
+    protected static native void disconnect(Object socket);
 
     protected native final void dispatchMessage(String message);
 
@@ -288,7 +288,7 @@ class AndroidJsV8Inspector {
                     if (currentRuntimeLogger.isEnabled()) {
                         Log.d("V8Inspector", "Disconnecting");
                     }
-                    disconnect();
+                    disconnect(JsV8InspectorWebSocket.this);
                 }
             });
         }
@@ -382,7 +382,7 @@ class AndroidJsV8Inspector {
                 }
             }
             socketClosed(JsV8InspectorWebSocket.this);
-            disconnect();
+            disconnect(JsV8InspectorWebSocket.this);
         }
     }
 }

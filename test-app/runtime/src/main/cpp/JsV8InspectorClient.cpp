@@ -367,7 +367,21 @@ void JsV8InspectorClient::createInspectorSession() {
                                   v8_inspector::V8Inspector::kFullyTrusted);
 }
 
-void JsV8InspectorClient::disconnect() {
+void JsV8InspectorClient::disconnect(jobject closingSocket) {
+    JEnv env;
+    // A socket's close is posted to the main thread, so it can run after a
+    // newer frontend connected; that connect already tore the old one down.
+    auto replaced = [&]() {
+        return closingSocket != nullptr && connection_ != nullptr &&
+               !env.isSameObject(connection_, closingSocket);
+    };
+    {
+        std::lock_guard<std::mutex> lock(connectionMutex_);
+        if (replaced()) {
+            return;
+        }
+    }
+
     {
         // Streams only have meaning to the frontend that opened them; drop any
         // the old connection never read to the end (or never IO.close-d).
@@ -394,11 +408,10 @@ void JsV8InspectorClient::disconnect() {
 
     {
         std::lock_guard<std::mutex> lock(connectionMutex_);
-        if (connection_ == nullptr) {
+        if (connection_ == nullptr || replaced()) {
             return;
         }
 
-        JEnv env;
         env.DeleteGlobalRef(connection_);
         connection_ = nullptr;
         isConnected_ = false;

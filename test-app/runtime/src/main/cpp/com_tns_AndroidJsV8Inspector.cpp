@@ -20,8 +20,8 @@ JNIEXPORT extern "C" void Java_com_tns_AndroidJsV8Inspector_scheduleBreak(JNIEnv
     JsV8InspectorClient::GetInstance()->scheduleBreak();
 }
 
-JNIEXPORT extern "C" void Java_com_tns_AndroidJsV8Inspector_disconnect(JNIEnv* env, jobject instance) {
-    JsV8InspectorClient::GetInstance()->disconnect();
+JNIEXPORT extern "C" void Java_com_tns_AndroidJsV8Inspector_disconnect(JNIEnv* env, jclass clazz, jobject socket) {
+    JsV8InspectorClient::GetInstance()->disconnect(socket);
 }
 
 JNIEXPORT extern "C" void Java_com_tns_AndroidJsV8Inspector_socketClosed(JNIEnv* env, jclass clazz, jobject socket) {

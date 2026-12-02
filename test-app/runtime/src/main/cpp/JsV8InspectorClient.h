@@ -29,7 +29,9 @@ class JsV8InspectorClient : V8InspectorClient, v8_inspector::V8Inspector::Channe
         void init();
         void connect(jobject connection);
         void scheduleBreak();
-        void disconnect();
+        // `closingSocket` null tears down whatever frontend is connected;
+        // otherwise only that websocket's, if it is still the connected one.
+        void disconnect(jobject closingSocket = nullptr);
         void dispatchMessage(const std::string& message);
 
         // Any thread. Rewrites source map urls and writes to the frontend
