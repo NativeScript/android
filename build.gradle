@@ -386,6 +386,12 @@ task copyReadme(type: Copy) {
     into "$DIST_PATH"
 }
 
+task copyTypes(type: Copy) {
+    from "$rootDir/types"
+    include "*.d.ts"
+    into "$DIST_PATH/types"
+}
+
 task createNpmPackage(type: Exec) {
     doFirst {
         workingDir "$DIST_PATH"
@@ -422,7 +428,8 @@ copyProjectTemplate.dependsOn(verifyJsParserPackage)
 copyPackageJson.dependsOn(copyProjectTemplate)
 setPackageVersionInPackageJsonFile.dependsOn(copyPackageJson)
 copyReadme.dependsOn(setPackageVersionInPackageJsonFile)
-createNpmPackage.dependsOn(copyReadme)
+copyTypes.dependsOn(copyReadme)
+createNpmPackage.dependsOn(copyTypes)
 
 task createPackage {
     println "CCache version: " + getCCacheVersion()

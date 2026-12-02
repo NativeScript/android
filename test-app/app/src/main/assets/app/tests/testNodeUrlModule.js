@@ -12,10 +12,12 @@ describe("node:url", function () {
         var required = require("node:url");
 
         expect(Object.isFrozen(required)).toBe(true);
-        expect(Object.keys(required).sort()).toEqual(["fileURLToPath", "pathToFileURL"]);
-        // The shim converts between paths and file URLs; it is not a place to
-        // reach the URL intrinsic from.
-        expect(required.URL).toBeUndefined();
+        expect(Object.keys(required).sort()).toEqual([
+            "URL",
+            "URLSearchParams",
+            "fileURLToPath",
+            "pathToFileURL",
+        ]);
         expect(require("node:url")).toBe(required);
 
         Promise.all([import("node:url"), import("node:url")]).then(function (results) {

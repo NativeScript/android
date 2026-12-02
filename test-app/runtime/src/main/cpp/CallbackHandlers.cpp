@@ -23,6 +23,7 @@
 #include "ModuleInternal.h"
 #include "SimpleProfiler.h"
 #include "Runtime.h"
+#include "RuntimeState.h"
 #include "WorkerMessage.h"
 #include "WorkerWrapper.h"
 #include <unistd.h>
@@ -1650,6 +1651,49 @@ bool ParseWorkerResourceLimits(Isolate *isolate, Local<Context> context,
 }
 
 }  // namespace
+
+namespace {
+
+/*
+ * The constructor template InitWorkerConstructor put on the global template.
+ * A template's function is cached per context, so instantiating it again
+ * yields the very function the global was created with.
+ */
+struct WorkerConstructorState {
+    Global<FunctionTemplate> constructor;
+};
+
+}  // namespace
+
+void CallbackHandlers::InitWorkerConstructor(Isolate *isolate,
+                                             Local<ObjectTemplate> globalTemplate) {
+    Local<FunctionTemplate> workerFuncTemplate =
+            FunctionTemplate::New(isolate, CallbackHandlers::NewThreadCallback);
+    Local<ObjectTemplate> prototype = workerFuncTemplate->PrototypeTemplate();
+
+    prototype->Set(ArgConverter::ConvertToV8String(isolate, "postMessage"),
+                   FunctionTemplate::New(isolate,
+                                         CallbackHandlers::WorkerObjectPostMessageCallback));
+    prototype->Set(ArgConverter::ConvertToV8String(isolate, "terminate"),
+                   FunctionTemplate::New(isolate,
+                                         CallbackHandlers::WorkerObjectTerminateCallback));
+
+    globalTemplate->Set(ArgConverter::ConvertToV8String(isolate, "Worker"), workerFuncTemplate);
+
+    if (auto *state = RuntimeState::For<WorkerConstructorState>(isolate)) {
+        state->constructor.Reset(isolate, workerFuncTemplate);
+    }
+}
+
+MaybeLocal<Function> CallbackHandlers::WorkerConstructor(Local<Context> context) {
+    Isolate *isolate = v8::Isolate::GetCurrent();
+    auto *state = RuntimeState::For<WorkerConstructorState>(isolate);
+    if (state == nullptr || state->constructor.IsEmpty()) {
+        isolate->ThrowError("The Worker constructor is not available in this runtime");
+        return MaybeLocal<Function>();
+    }
+    return state->constructor.Get(isolate)->GetFunction(context);
+}
 
 void CallbackHandlers::NewThreadCallback(const v8::FunctionCallbackInfo<v8::Value> &args) {
     try {

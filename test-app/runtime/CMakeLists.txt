@@ -102,7 +102,9 @@ set(RUNTIME_BUILTIN_JS
         ${RUNTIME_BUILTIN_JS_DIR}/ns-interop.js
         ${RUNTIME_BUILTIN_JS_DIR}/ns-module.js
         ${RUNTIME_BUILTIN_JS_DIR}/ns-runtime.js
+        ${RUNTIME_BUILTIN_JS_DIR}/ns-url.js
         ${RUNTIME_BUILTIN_JS_DIR}/ns-util.js
+        ${RUNTIME_BUILTIN_JS_DIR}/ns-worker-threads.js
         ${RUNTIME_BUILTIN_JS_DIR}/performance.js
         ${RUNTIME_BUILTIN_JS_DIR}/primordials.js
         ${RUNTIME_BUILTIN_JS_DIR}/require-factory.js

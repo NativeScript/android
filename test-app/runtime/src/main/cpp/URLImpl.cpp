@@ -6,8 +6,23 @@
 
 #include <optional>
 
+#include "RuntimeState.h"
+
 using namespace tns;
 using namespace ada;
+
+namespace {
+
+/*
+ * The constructor template Init put on the global template. A template's
+ * function is cached per context, so instantiating it again yields the very
+ * function the global was created with.
+ */
+struct URLConstructorState {
+    v8::Global<v8::FunctionTemplate> constructor;
+};
+
+}  // namespace
 
 URLImpl::URLImpl(url_aggregator url) : url_(std::move(url)) {}
 
@@ -24,6 +39,25 @@ URLImpl *URLImpl::GetPointer(v8::Local<v8::Object> object) {
 
 url_aggregator *URLImpl::GetURL() {
     return &this->url_;
+}
+
+void URLImpl::Init(v8::Isolate *isolate, v8::Local<v8::ObjectTemplate> globalTemplate) {
+    v8::Local<v8::FunctionTemplate> ctorTmpl = GetCtor(isolate);
+    globalTemplate->Set(ArgConverter::ConvertToV8String(isolate, "URL"), ctorTmpl);
+
+    if (auto *state = RuntimeState::For<URLConstructorState>(isolate)) {
+        state->constructor.Reset(isolate, ctorTmpl);
+    }
+}
+
+v8::MaybeLocal<v8::Function> URLImpl::Constructor(v8::Local<v8::Context> context) {
+    v8::Isolate *isolate = v8::Isolate::GetCurrent();
+    auto *state = RuntimeState::For<URLConstructorState>(isolate);
+    if (state == nullptr || state->constructor.IsEmpty()) {
+        isolate->ThrowError("The URL constructor is not available in this runtime");
+        return v8::MaybeLocal<v8::Function>();
+    }
+    return state->constructor.Get(isolate)->GetFunction(context);
 }
 
 v8::Local<v8::FunctionTemplate> URLImpl::GetCtor(v8::Isolate *isolate) {
@@ -77,6 +111,10 @@ v8::Local<v8::FunctionTemplate> URLImpl::GetCtor(v8::Isolate *isolate) {
             GetUserName, SetUserName);
 
     tmpl->Set(ArgConverter::ConvertToV8String(isolate, "toString"),
+              v8::FunctionTemplate::New(isolate, &ToString));
+
+    // WHATWG defines toJSON as the href serialization, the same as toString.
+    tmpl->Set(ArgConverter::ConvertToV8String(isolate, "toJSON"),
               v8::FunctionTemplate::New(isolate, &ToString));
 
 

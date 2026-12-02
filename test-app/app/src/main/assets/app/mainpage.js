@@ -131,6 +131,8 @@ require('./tests/testNsUtil');
 require('./tests/testNsRuntime');
 require('./tests/testNsInterop');
 require('./tests/testNsModule');
+require('./tests/testNsUrl');
+require('./tests/testNsWorkerThreads');
 // Remote-module security gate (debug builds allow remote modules outright)
 require('./tests/testRemoteModuleSecurity');
 // The ES module loader: require(esm) interop and the createRequire factories

@@ -1082,11 +1082,8 @@ Isolate* Runtime::PrepareV8Runtime(const string& filesPath,
       FunctionTemplate::New(isolate,
                             CallbackHandlers::RunOnMainThreadCallback));
   FrameCallbacks::Init(isolate, globalTemplate);
-  globalTemplate->Set(ArgConverter::ConvertToV8String(isolate, "URL"),
-                      URLImpl::GetCtor(isolate));
-  globalTemplate->Set(
-      ArgConverter::ConvertToV8String(isolate, "URLSearchParams"),
-      URLSearchParamsImpl::GetCtor(isolate));
+  URLImpl::Init(isolate, globalTemplate);
+  URLSearchParamsImpl::Init(isolate, globalTemplate);
   globalTemplate->Set(ArgConverter::ConvertToV8String(isolate, "URLPattern"),
                       URLPatternImpl::GetCtor(isolate));
 
@@ -1117,28 +1114,7 @@ Isolate* Runtime::PrepareV8Runtime(const string& filesPath,
    * may be created from the main thread or from within other workers
    * (mirroring the iOS runtime).
    */
-  {
-    Local<FunctionTemplate> workerFuncTemplate =
-        FunctionTemplate::New(isolate, CallbackHandlers::NewThreadCallback);
-    Local<ObjectTemplate> prototype = workerFuncTemplate->PrototypeTemplate();
-
-    /*
-     * Attach methods from the EventTarget interface (postMessage, terminate) to
-     * the Worker object prototype
-     */
-    auto postMessageFuncTemplate = FunctionTemplate::New(
-        isolate, CallbackHandlers::WorkerObjectPostMessageCallback);
-    auto terminateWorkerFuncTemplate = FunctionTemplate::New(
-        isolate, CallbackHandlers::WorkerObjectTerminateCallback);
-
-    prototype->Set(ArgConverter::ConvertToV8String(isolate, "postMessage"),
-                   postMessageFuncTemplate);
-    prototype->Set(ArgConverter::ConvertToV8String(isolate, "terminate"),
-                   terminateWorkerFuncTemplate);
-
-    globalTemplate->Set(ArgConverter::ConvertToV8String(isolate, "Worker"),
-                        workerFuncTemplate);
-  }
+  CallbackHandlers::InitWorkerConstructor(isolate, globalTemplate);
 
   // Unhandled-promise-rejection tracker; fed by the SetPromiseRejectCallback
   // above and drained via an event-loop task once per looper turn.

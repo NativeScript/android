@@ -6,6 +6,7 @@
     "type": "git",
     "url": "https://github.com/NativeScript/android.git"
   },
+  "types": "./types/index.d.ts",
   "files": [
     "**/*"
   ],

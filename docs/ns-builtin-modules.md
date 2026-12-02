@@ -620,6 +620,85 @@ workers for the change to reach them.** A worker started after the
 `configureLoader` call resolves through the new vocabulary; a live worker
 never observes a later reconfiguration.
 
+### `ns:url`
+
+The runtime's own `URL` and `URLSearchParams`, reachable by specifier, plus
+the two path/URL converters. Its export set is exactly `node:url`'s, so that
+shim re-exports every member unchanged. **Experimental.**
+
+| export | description |
+|---|---|
+| `URL` | The runtime's `URL` constructor: the very function the global of that name was created with, so `require("ns:url").URL === globalThis.URL` unless the app has reassigned the global. `toJSON()` returns `href`, as WHATWG specifies, so `JSON.stringify(url)` is the href string. |
+| `URLSearchParams` | Likewise the runtime's `URLSearchParams` constructor. |
+| `fileURLToPath(url)` | Converts a `file:` URL (a string, or any object with a string `href`, so a `URL` from another realm works) to an absolute path, percent-decoding it. |
+| `pathToFileURL(path)` | Converts an absolute path to a `file:` URL, returning this module's `URL`. |
+
+`URLPattern` stays a global only: Node's `node:url` has no counterpart, and
+nothing in the module needs it.
+
+The module exists so that typed code can name the URL classes without
+depending on what `globalThis.URL` resolves to in the program's type
+environment. The iOS runtime's `types/ns-url.d.ts` declares it, along with
+the global `URL` and `URLSearchParams`; Android adds nothing to that surface,
+so this package ships no declaration of its own for it.
+
+The converters parse through the module's own `URL`, so `file://localhost/x` is
+accepted (the URL spec folds a `localhost` authority to none) while any other
+host throws, and the query and fragment are never part of the path.
+`fileURLToPath` rejects a non-`file:` scheme and rejects `%2F` in the path
+rather than decoding a separator into it. `pathToFileURL` returns a real `URL`
+and requires an **absolute** path: Node resolves a relative one against the
+process working directory, and there is no such thing here.
+
+```js
+const { fileURLToPath, pathToFileURL } = require("ns:url");
+
+fileURLToPath("file:///app/src/main.js"); // "/app/src/main.js"
+fileURLToPath("file://localhost/app/a.js"); // "/app/a.js"
+fileURLToPath("file:///app/a.js?v=2#frag"); // "/app/a.js"
+
+pathToFileURL("/app/my file.js").href; // "file:///app/my%20file.js"
+```
+
+Its `TypeError` messages are Node's:
+
+| condition | message |
+|---|---|
+| argument is neither a string nor a URL-like object, or is unparseable | `The "path" argument must be of type string or an instance of URL.` |
+| non-`file:` scheme | `The URL must be of scheme file` |
+| a host other than `localhost` or empty | `File URL host must be "localhost" or empty` |
+| `%2F` in the path | `File URL path must not include encoded / characters` |
+| `pathToFileURL` given a non-string | `The "path" argument must be of type string.` |
+| `pathToFileURL` given a relative path | `The "path" argument must be an absolute path.` |
+
+### `ns:worker_threads`
+
+The runtime's own `Worker`, reachable by specifier; the `node:worker_threads`
+shim adapts it. **Experimental.**
+
+| export | description |
+|---|---|
+| `Worker` | The runtime's `Worker` constructor: the very function the global of that name was created with, so `require("ns:worker_threads").Worker === globalThis.Worker` unless the app has reassigned the global. Its constructor options — `android.priority` and Node's `resourceLimits` — are described in [worker-threads.md](worker-threads.md#worker-options). |
+
+```js
+import { Worker } from "ns:worker_threads";
+
+const worker = new Worker("./heavy.js", {
+  android: { priority: "lessFavorable" },
+  resourceLimits: { maxOldGenerationSizeMb: 64 },
+});
+```
+
+The module exists so that typed code can name the runtime's constructor and
+its options without depending on what `globalThis.Worker` resolves to in the
+program's type environment. The iOS runtime's `types/ns-worker-threads.d.ts`
+declares the module, its cross-platform options and the global `Worker`; this
+package's `types/ns-worker-threads-android.d.ts` adds `android` (and the
+deprecated `androidPriority`) to both the module's and the global
+`WorkerOptions`, merging with those declarations rather than restating them.
+Cross-platform code can pass `ios` and `android` together: each runtime reads
+its own object and ignores the other's.
+
 ### `node:` compatibility shims
 
 The same registry serves the `node:` scheme with **compatibility shims** so
@@ -659,38 +738,9 @@ unmodified where a shim exists:
 | module | exports | notes |
 |---|---|---|
 | `node:util` | `inspect`, `format`, `TextEncoder`, `TextDecoder` | Re-exports `ns:util`'s members unchanged (`nodeUtil.inspect === nsUtil.inspect`) from a **distinct, separately frozen module object**. `TextEncoder`/`TextDecoder` are the globals of those names, as they are in Node. Documented as partial. |
-| `node:url` | `fileURLToPath`, `pathToFileURL` | Node-strict converters between `file:` URLs and paths. Documented as partial — no `URL`/`URLSearchParams` re-exports (both are globals), no legacy `url.parse`/`format`/`resolve`. |
+| `node:url` | `URL`, `URLSearchParams`, `fileURLToPath`, `pathToFileURL` | Re-exports `ns:url`'s members unchanged (`nodeUrl.fileURLToPath === nsUrl.fileURLToPath`) from a **distinct, separately frozen module object**; the converters are Node-strict and throw Node's messages. Documented as partial — no legacy `url.parse`/`format`/`resolve`, and no `URLPattern` (Node's `node:url` has none). |
 | `node:module` | `createRequire` | Re-exports `ns:module`'s `createRequire` unchanged from a **distinct, separately frozen module object**. `createPumpingRequire` is deliberately absent: it has no Node counterpart, so code written against this shim keeps running on Node. `require.resolve`/`.cache`/`.main` are not implemented, and neither is any other `node:module` member (`Module`, `builtinModules`, `isBuiltin`, `register`, `syncBuiltinESMExports`). Documented as partial. |
-| `node:worker_threads` | the messaging and thread surface — see [worker-threads.md](worker-threads.md) | The channel half (`MessagePort`, `MessageChannel`, `BroadcastChannel`, `receiveMessageOnPort`) is the real implementation, the same objects the globals of those names hold; the thread half is a bridge over the runtime's own `Worker`. It has no `ns:` counterpart — the surface tracks Node's, so there is nothing for a standard module to own. The one place it breaks the absent-not-throwing rule below is deliberate: `postMessageToThread` and `moveMessagePortToContext` are present and throw an `Error` naming themselves, because silently missing thread-addressed messaging reads as a delivery bug rather than as an unsupported call. Documented as partial. |
-
-`node:url`'s parsing goes through the URL intrinsic, so `file://localhost/x` is
-accepted (the URL spec folds a `localhost` authority to none) while any other
-host throws, and the query and fragment are never part of the path.
-`fileURLToPath` rejects a non-`file:` scheme and rejects `%2F` in the path
-rather than decoding a separator into it. `pathToFileURL` returns a real `URL`
-and requires an **absolute** path: Node resolves a relative one against the
-process working directory, and there is no such thing here.
-
-```js
-const { fileURLToPath, pathToFileURL } = require("node:url");
-
-fileURLToPath("file:///app/src/main.js"); // "/app/src/main.js"
-fileURLToPath("file://localhost/app/a.js"); // "/app/a.js"
-fileURLToPath("file:///app/a.js?v=2#frag"); // "/app/a.js"
-
-pathToFileURL("/app/my file.js").href; // "file:///app/my%20file.js"
-```
-
-Its `TypeError` messages are Node's:
-
-| condition | message |
-|---|---|
-| argument is neither a string nor a URL-like object, or is unparseable | `The "path" argument must be of type string or an instance of URL.` |
-| non-`file:` scheme | `The URL must be of scheme file` |
-| a host other than `localhost` or empty | `File URL host must be "localhost" or empty` |
-| `%2F` in the path | `File URL path must not include encoded / characters` |
-| `pathToFileURL` given a non-string | `The "path" argument must be of type string.` |
-| `pathToFileURL` given a relative path | `The "path" argument must be an absolute path.` |
+| `node:worker_threads` | the messaging and thread surface — see [worker-threads.md](worker-threads.md) | The channel half (`MessagePort`, `MessageChannel`, `BroadcastChannel`, `receiveMessageOnPort`) is the real implementation, the same objects the globals of those names hold; the thread half is a bridge over the `Worker` that `ns:worker_threads` exports. The channel half has no `ns:` counterpart — its surface tracks Node's, so there is nothing for a standard module to own. The one place it breaks the absent-not-throwing rule below is deliberate: `postMessageToThread` and `moveMessagePortToContext` are present and throw an `Error` naming themselves, because silently missing thread-addressed messaging reads as a delivery bug rather than as an unsupported call. Documented as partial. |
 
 ## Loading ES modules
 
@@ -976,9 +1026,9 @@ resolvers read the same table differently:
 - The **`ns:`/`node:` resolver** — the app-facing one, behind `require()`,
   `import` and `import()` — serves only rows *not* marked internal-only. An
   internal-only specifier fails exactly as a name absent from the table does.
-  Nine rows are public today: `ns:interop`, `ns:interop/android`, `ns:module`,
-  `ns:runtime`, `ns:util`, `node:module`, `node:url`, `node:util`,
-  `node:worker_threads`.
+  Eleven rows are public today: `ns:interop`, `ns:interop/android`,
+  `ns:module`, `ns:runtime`, `ns:url`, `ns:util`, `ns:worker_threads`,
+  `node:module`, `node:url`, `node:util`, `node:worker_threads`.
 - The **internal require** builtins receive (previous section) is the only
   thing that can name an internal-only row. Seven rows are marked that way:
   `internal/broadcast-channel`, `internal/dom-exception`, `internal/events`,
@@ -1103,6 +1153,11 @@ implicit port's message queue disabled until the worker entry finishes
 evaluating — including after a pending top-level await settles. Messages sent
 before that stay buffered.
 
-Unlike iOS, Android ships no `.d.ts` declarations for the `ns:` modules; the
-`.d.ts` files in this repo describe the Android platform classes, not this
-surface.
+Android's `.d.ts` declarations for the `ns:` modules live in `types/` and
+cover only what this runtime adds to them (today, `ns:worker_threads`'s
+`android` option). The iOS runtime's `types/` is the source of truth for the
+shared surface: two `declare module` blocks that both declare the same value
+conflict, so these files declare only new names and merge into the iOS ones.
+A program that includes only the Android types therefore sees the additions
+but not the shared exports. The other `.d.ts` files in this repo describe the
+Android platform classes, not this surface.
