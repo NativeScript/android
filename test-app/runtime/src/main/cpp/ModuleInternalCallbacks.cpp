@@ -12,6 +12,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <time.h>
 #include <vector>
@@ -716,12 +717,14 @@ static bool ParseImportMapEntries(v8::Isolate* isolate, v8::Local<v8::Context> c
       *error = sectionLabel + ": every key must be a string";
       return false;
     }
-    v8::String::Utf8Value keyUtf8(isolate, keyVal);
-    if (!*keyUtf8) {
+    // V8's JSON parser accepts lone surrogates, which have no UTF-8 form, so
+    // a key or target holding one is reported as not a string.
+    const std::optional<std::string> keyUtf8 = ToExactUtf8(isolate, keyVal.As<v8::String>());
+    if (!keyUtf8.has_value()) {
       *error = sectionLabel + ": every key must be a string";
       return false;
     }
-    const std::string specifier(*keyUtf8);
+    const std::string& specifier = *keyUtf8;
     if (specifier.empty()) {
       *error = sectionLabel + ": a specifier key must not be empty";
       return false;
@@ -732,14 +735,20 @@ static bool ParseImportMapEntries(v8::Isolate* isolate, v8::Local<v8::Context> c
       *error = sectionLabel + ": the target for '" + specifier + "' must be a string";
       return false;
     }
-    v8::String::Utf8Value valueUtf8(isolate, value);
-    if (!*valueUtf8) {
+    const std::optional<std::string> valueUtf8 = ToExactUtf8(isolate, value.As<v8::String>());
+    if (!valueUtf8.has_value()) {
       *error = sectionLabel + ": the target for '" + specifier + "' must be a string";
       return false;
     }
-    const std::string target(*valueUtf8);
+    const std::string& target = *valueUtf8;
     if (target.empty()) {
       *error = sectionLabel + ": the target for '" + specifier + "' must not be empty";
+      return false;
+    }
+    // A target resolves as a filesystem path or is fetched as a URL, and both
+    // go through C-string APIs that would end it at U+0000.
+    if (target.find('\0') != std::string::npos) {
+      *error = sectionLabel + ": the target for '" + specifier + "' must not contain U+0000";
       return false;
     }
 
@@ -811,8 +820,7 @@ static bool ParseImportMap(v8::Isolate* isolate, const std::string& json,
     v8::Local<v8::Value> sectionVal;
     std::string name;
     if (sections->Get(context, i).ToLocal(&sectionVal) && sectionVal->IsString()) {
-      v8::String::Utf8Value utf8(isolate, sectionVal);
-      if (*utf8) name = *utf8;
+      name = ToExactUtf8(isolate, sectionVal.As<v8::String>()).value_or(std::string());
     }
     if (name == "imports") {
       hasImports = true;
@@ -859,8 +867,13 @@ static bool ParseImportMap(v8::Isolate* isolate, const std::string& json,
         *error = "scopes: every scope key must be a string";
         return false;
       }
-      v8::String::Utf8Value scopeUtf8(isolate, scopeKeyVal);
-      const std::string scopePrefix(*scopeUtf8 ? *scopeUtf8 : "");
+      const std::optional<std::string> scopeUtf8 =
+          ToExactUtf8(isolate, scopeKeyVal.As<v8::String>());
+      if (!scopeUtf8.has_value()) {
+        *error = "scopes: every scope key must be a string";
+        return false;
+      }
+      const std::string& scopePrefix = *scopeUtf8;
       if (scopePrefix.empty()) {
         *error = "scopes: a scope key must not be empty";
         return false;

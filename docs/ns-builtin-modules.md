@@ -576,7 +576,7 @@ session's vocabulary. Every message is prefixed `configureLoader: `.
 | any import-map section other than `imports`/`scopes` | `unsupported import-map section '<name>'; only "imports" and "scopes" are supported` |
 | `imports` is not an object | `the "imports" section must be an object` |
 | `scopes` is not an object | `the "scopes" section must be an object` |
-| non-string scope key | `scopes: every scope key must be a string` |
+| non-string scope key, or one with a lone surrogate | `scopes: every scope key must be a string` |
 | empty scope key | `scopes: a scope key must not be empty` |
 | a scope's value is not an object | `scopes: the map for scope '<scope>' must be an object` |
 
@@ -584,10 +584,11 @@ Inside either section — labelled `imports` or `scope '<scope>'`:
 
 | condition | message |
 |---|---|
-| non-string specifier key | `<section>: every key must be a string` |
+| non-string specifier key, or one with a lone surrogate | `<section>: every key must be a string` |
 | empty specifier key | `<section>: a specifier key must not be empty` |
-| non-string target | `<section>: the target for '<specifier>' must be a string` |
+| non-string target, or one with a lone surrogate | `<section>: the target for '<specifier>' must be a string` |
 | empty target | `<section>: the target for '<specifier>' must not be empty` |
+| target containing U+0000 | `<section>: the target for '<specifier>' must not contain U+0000` |
 | trailing-slash key, non-trailing-slash target | `<section>: the target for '<specifier>' must end with '/' because the specifier key does` |
 
 #### Registry canonicalization

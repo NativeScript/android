@@ -567,6 +567,21 @@ describe("HTTP ESM Loader", function () {
             });
         });
 
+        it("keeps an http(s) scope key containing U+0000 whole", function (done) {
+            var base = origin + "/esm/resolve/nul-scope";
+            var scopes = {};
+            scopes[base + "/a\u0000/b/"] = { "ns-nul-scope": base + "/target.mjs?k=nul" };
+            nsModule.configureLoader({ importMap: { imports: {}, scopes: scopes } });
+            importer(origin, "nul-scope/a").then(function (mod) {
+                return rejectionMessage(mod.load("ns-nul-scope"));
+            }).then(function (message) {
+                expect(message).toContain("not in the import map");
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
         it("rejects an import() whose import-map target resolves to nothing", function (done) {
             nsModule.configureLoader({
                 importMap: {
@@ -868,6 +883,53 @@ describe("HTTP ESM Loader", function () {
                 expect(function () {
                     setMap({ imports: { "pkg": 42 } });
                 }).toThrowError(TypeError, /must be a string/);
+            });
+
+            it("rejects a target containing U+0000 and keeps the previous map", function (done) {
+                setMap({ imports: { "ns-nul-prev": "~/esm/query-map/stripped.mjs" } });
+                expect(function () {
+                    setMap({
+                        imports: {
+                            "ns-nul-target": "~/esm/query-map/literal.mjs\u0000/../../x.mjs",
+                        },
+                    });
+                }).toThrowError(TypeError,
+                                "configureLoader: imports: the target for 'ns-nul-target' " +
+                                "must not contain U+0000");
+                import("ns-nul-prev").then(function (ns) {
+                    expect(ns.name).toBe("stripped");
+                    done();
+                }).catch(function (error) {
+                    expect("rejected: " + formatError(error)).toBe("resolved");
+                    done();
+                });
+            });
+
+            it("matches a specifier key containing U+0000 whole", function (done) {
+                setMap({ imports: { "ns-nul-key\u0000x": "~/esm/query-map/literal.mjs" } });
+                import("ns-nul-key").then(function () {
+                    expect("resolved").toBe("rejected");
+                    done();
+                }, function (error) {
+                    expect(String((error && error.message) || error)).toContain("Cannot find module");
+                    done();
+                });
+            });
+
+            it("rejects a key, target or scope key with a lone surrogate as not a string",
+               function () {
+                var scopes = {};
+                scopes["/a\uD800/"] = { "pkg": "~/esm/query-map/literal.mjs" };
+                expect(function () {
+                    setMap({ imports: { "pkg\uD800": "~/esm/query-map/literal.mjs" } });
+                }).toThrowError(TypeError, "configureLoader: imports: every key must be a string");
+                expect(function () {
+                    setMap({ imports: { "pkg": "~/esm/query-map/literal\uDC00.mjs" } });
+                }).toThrowError(TypeError,
+                                "configureLoader: imports: the target for 'pkg' must be a string");
+                expect(function () {
+                    setMap({ imports: {}, scopes: scopes });
+                }).toThrowError(TypeError, "configureLoader: scopes: every scope key must be a string");
             });
 
             it("rejects a non-object scope map", function () {
