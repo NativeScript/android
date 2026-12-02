@@ -993,11 +993,11 @@ not the raw header.
 
 ### HTTP caching
 
-The loader fetches modules the way a browser fetches module scripts: while the
-cache is on, the request carries no cache directives of its own (no
-`Cache-Control`, no `Pragma`), the URL is requested exactly as resolved, and connections are
-persistent. Whether a stored response may answer a request is decided by the
-**response** headers, so a dev server must send:
+The loader fetches modules the way a browser fetches module scripts: while
+the cache is on, the request carries no cache directives of its own (no
+`Cache-Control`, no `Pragma`), the URL is requested exactly as resolved, and
+connections are persistent. Whether a stored response may answer a request is
+decided by the **response** headers, so a dev server must send:
 
 - `Cache-Control: no-cache` (ideally with an `ETag` or `Last-Modified`
   validator, so an unchanged module costs a `304`) or `Cache-Control: no-store`
@@ -1036,6 +1036,7 @@ remain:
   burst of fetches fewer of them are reused than with OkHttp.
 - OkHttp negotiates HTTP/2 with https servers that offer it, and then runs
   concurrent fetches as streams on one connection.
+
 The OkHttp cache can answer a fresh response without a request, even after an
 app restart, and revalidates a stored response with its validator. The
 synchronous fallback fetch uses the same transport as the graph walk.
@@ -1059,11 +1060,12 @@ The cache is **on** unless something turns it off:
 | inspector `Network.clearBrowserCache` | wipes it |
 | response header `Clear-Site-Data: "cache"` (or `"*"`) on a module response | clears what the cache holds for that response's origin |
 
-The app config and the launch options are read once per process, at startup;
-a `moduleHttpCache` that is not a boolean logs a warning and leaves the cache
-on. The process starts with the cache off when either the app config or the
-launch option says so; `setHttpCacheEnabled` overrides both from then on. `setHttpCacheEnabled` and
-`clearHttpCache` exist in debug and release builds.
+The app config and the launch options are read once per process, at startup.
+A numeric `moduleHttpCache` counts as `false` when it is `0` and as `true`
+otherwise; any other value that is not a boolean logs a warning and leaves the
+cache on. The process starts with the cache off when either the app config or
+the launch option says so; `setHttpCacheEnabled` overrides both from then on.
+`setHttpCacheEnabled` and `clearHttpCache` exist in debug and release builds.
 
 While the cache is off, a module fetch neither reads from nor writes to it,
 and its request carries `Cache-Control: no-cache` and `Pragma: no-cache` (what
@@ -1088,7 +1090,9 @@ origins count, since dev servers use them. The response's own entry goes too,
 so a cacheable carrier does not clear the cache again on every cache hit. On
 Android the cache can clear one origin only while the loader's OkHttp client
 is open; otherwise (no OkHttp, or the platform transport fetched first) the
-header clears the whole cache directory.
+header clears the whole cache directory. Only the final response's header is
+read, never one on a redirect, and an entry still being written when the
+header arrives, such as a same-origin module fetched concurrently, survives.
 
 The cache is in effect when the setting above is on **and** no connected
 inspector client has it disabled, so DevTools' "Disable cache" turns it off
@@ -1099,11 +1103,14 @@ session and even while paused, then passes a main-session command on to the
 JS `Network` domain handler registered with `__registerDomainDispatcher`
 (@nativescript/core registers one), which answers it. A command no JS handler
 answers, a worker session's command, and any command arriving while paused
-get `{}` from the runtime: every command gets exactly one response. A
+get `{}` from the runtime: every command gets exactly one response. A JS
+handler that throws makes that response an error (`-32000`) with the thrown
+message, and a command for a worker session that does not exist gets the
+`Session not found` error (`-32001`) and changes nothing. A
 `Network.setCacheDisabled` without a boolean `cacheDisabled` changes nothing,
 and where the runtime answers it, the answer is an invalid-parameters error
-(`-32602`). On Android
-the inspector serves one client at a time and exists only in debuggable apps.
+(`-32602`). On Android the inspector serves one client at a time and exists
+only in debuggable apps.
 
 On Android a launch option is a file in `/data/local/tmp`, named after the
 application id, that the CLI creates **empty** before it starts the app, the
@@ -1118,7 +1125,9 @@ adb shell am start -n <appId>/<activity>
 Only an empty file is in effect. The runtime consumes it at startup by
 writing to it (an app cannot delete a file there), so it applies to one launch
 and the CLI recreates it for the next. When the write fails the option still
-applies, and keeps applying until the file is removed. Only the app's default
+applies, and keeps applying until the file is removed. The files the CLI
+creates there are writable by every app on the device, so another app can
+empty one to re-arm its option for the next launch. Only the app's default
 process reads the options, in debug builds and in release builds that set
 `security.allowRemoteModules`; other release builds load no HTTP module and
 never look.
