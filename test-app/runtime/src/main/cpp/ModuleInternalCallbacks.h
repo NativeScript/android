@@ -166,11 +166,11 @@ v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(
 // path) to report with its own message, so the walk introduces no new failure
 // modes and steals no error text.
 //
-// `onComplete` must capture only trivially destructible state. A background
-// fetch completion can drop the last reference to a load whose isolate is
-// already quiesced — QuiesceModuleLoadsForIsolate Resets the load's context
-// Global but nothing else — so the closure is destroyed on whichever thread
-// gets there last, and a captured v8 handle would be destroyed off-thread.
+// `onComplete` must capture only trivially destructible state. The last
+// reference to a load can drop on a background thread, possibly after the
+// isolate is gone; the load's own context Global is Reset on the JS thread
+// when the walk completes or teardown quiesces it, but nothing else is, so a
+// captured v8 handle would be destroyed off-thread.
 void StartModuleGraphLoad(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
     const std::string& root,

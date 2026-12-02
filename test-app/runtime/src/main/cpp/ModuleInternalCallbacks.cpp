@@ -1415,6 +1415,8 @@ static uint64_t MonotonicUs() {
 namespace {
 struct AsyncGraphLoad {
   v8::Isolate* isolate = nullptr;
+  // Reset on the JS thread when the walk completes or teardown kills it: the
+  // last reference to a load may drop on a transport or compile thread.
   v8::Global<v8::Context> context;
   std::string rootKey;                              // canonical registry key of the root
   robin_hood::unordered_set<std::string> visited;   // canonical keys (JS thread only)
@@ -1562,6 +1564,9 @@ static void AsyncGraphMaybeComplete(const std::shared_ptr<AsyncGraphLoad>& load,
                                     v8::Local<v8::Context> context) {
   if (load->completed || load->pendingFetches > 0) return;
   load->completed = true;
+  // No completion can arrive for this load any more, while transport and
+  // compile threads may still hold references to it and drop the last one.
+  load->context.Reset();
   if (LogCategoryEnabled(LogCategory::Esm)) {
     const uint64_t endUs = MonotonicUs();
     const uint64_t ms = endUs > load->startUs ? (endUs - load->startUs) / 1000ull : 0ull;
