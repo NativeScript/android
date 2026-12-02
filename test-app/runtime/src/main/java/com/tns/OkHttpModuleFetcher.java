@@ -90,20 +90,26 @@ final class OkHttpModuleFetcher {
         // An okhttp3.OkHttpClient, typed Object to keep okhttp3 out of member
         // signatures. Never an app-configured client: its interceptors, cache
         // or pool would change what a module fetch does.
-        private static Object client;
+        // Created under ModuleHttpCache.LOCK and published last, after the
+        // fields below, so a fetch that reads it non-null needs no lock.
+        private static volatile Object client;
         // The same client without the cache, sharing its pool: a fetch with the
         // cache off. A per-request no-store directive would also keep a response
         // out of the cache, but it would put no-store on the wire.
-        private static Object uncachedClient;
+        private static volatile Object uncachedClient;
         private static int clientTimeoutMs;
 
         private static okhttp3.OkHttpClient base(int timeoutMs, int maxIdleConnections, boolean useCache) {
-            synchronized (ModuleHttpCache.LOCK) {
-                if (client == null) {
-                    create(timeoutMs, maxIdleConnections);
+            Object created = client;
+            if (created == null) {
+                synchronized (ModuleHttpCache.LOCK) {
+                    if (client == null) {
+                        create(timeoutMs, maxIdleConnections);
+                    }
+                    created = client;
                 }
-                return (okhttp3.OkHttpClient) (useCache ? client : uncachedClient);
             }
+            return (okhttp3.OkHttpClient) (useCache ? created : uncachedClient);
         }
 
         private static void create(int timeoutMs, int maxIdleConnections) {
@@ -120,12 +126,13 @@ final class OkHttpModuleFetcher {
             }
             okhttp3.OkHttpClient built = builder.build();
             uncachedClient = built.newBuilder().cache(null).build();
-            client = built;
             clientTimeoutMs = timeoutMs;
+            client = built;
         }
 
         static boolean clearCache(String sameOriginAs) throws IOException {
-            okhttp3.Cache cache = client != null ? ((okhttp3.OkHttpClient) client).cache() : null;
+            Object created = client;
+            okhttp3.Cache cache = created != null ? ((okhttp3.OkHttpClient) created).cache() : null;
             if (cache == null) {
                 return false;
             }

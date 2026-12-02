@@ -12,8 +12,8 @@ import java.util.Map;
 /**
  * The HTTP module loader's cache controls on the Java side: the startup state
  * (app config + launch options), wiping the cache, and the Clear-Site-Data
- * response header. The live on/off switch
- * is native (HttpLoader.cpp), which reads {@link #isEnabledAtStartup()} once.
+ * response header. The live on/off switch is native (HttpLoader.cpp), which
+ * reads {@link #isEnabledAtStartup()} once.
  *
  * Only the OkHttp transport has a cache. Wipes still clear the on-disk
  * directory when OkHttp is absent or its client was never created, since an
@@ -123,7 +123,7 @@ final class ModuleHttpCache {
         }
         try {
             clearOrigin(responseUrl);
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException e) {
             Log.w("JS", "HTTP modules: could not honour Clear-Site-Data from " + responseUrl + ": " + e);
         }
     }
