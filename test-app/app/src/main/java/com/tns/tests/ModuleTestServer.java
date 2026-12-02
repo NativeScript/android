@@ -10,7 +10,9 @@ import java.net.Socket;
 import java.net.URLDecoder;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Loopback HTTP/1.1 fixture server for the in-app Jasmine suite. Mirrors the
@@ -25,6 +27,10 @@ public final class ModuleTestServer {
     private static Thread acceptThread;
     private static int boundPort = -1;
     private static final List<Thread> workers = new ArrayList<Thread>();
+    // Requests received per target (path plus query), readable back through
+    // /esm/request-stats.json so a spec can prove how often a module was
+    // fetched, or that it never was.
+    private static final Map<String, Integer> requestCounts = new HashMap<String, Integer>();
 
     private ModuleTestServer() {
     }
@@ -146,6 +152,28 @@ public final class ModuleTestServer {
     }
 
     private static void route(Socket socket, String path, String query) throws IOException {
+        if (path.startsWith("/esm/") && !"/esm/request-stats.json".equals(path)) {
+            String target = query.isEmpty() ? path : path + "?" + query;
+            synchronized (requestCounts) {
+                Integer count = requestCounts.get(target);
+                requestCounts.put(target, count == null ? 1 : count + 1);
+            }
+        }
+
+        if ("/esm/request-stats.json".equals(path)) {
+            // `target` is the percent-encoded request target to count.
+            String raw = param(query, "target=");
+            String wanted = raw == null ? "" : URLDecoder.decode(raw, "UTF-8");
+            int count;
+            synchronized (requestCounts) {
+                Integer c = requestCounts.get(wanted);
+                count = c == null ? 0 : c;
+            }
+            String body = "{\"target\":\"" + jsStringLiteral(wanted) + "\",\"count\":" + count + "}";
+            respond(socket, "200 OK", "application/json; charset=utf-8", body.getBytes(UTF8));
+            return;
+        }
+
         if ("/esm/query.mjs".equals(path) || "/ns/m/query.mjs".equals(path)) {
             String body = "export const path = \"" + jsStringLiteral(path) + "\";\n"
                     + "export const query = \"" + jsStringLiteral(query) + "\";\n"

@@ -145,37 +145,11 @@ bool IsRemoteUrlAllowed(const std::string& url) {
 // ─────────────────────────────────────────────────────────────
 // Canonical module keys
 
-std::string RepairLegacyHttpModuleUrl(const std::string& path) {
-    if (path.empty()) {
-        return path;
-    }
-
-    std::string normalized = path;
-    if (StartsWith(normalized, "file://http://") || StartsWith(normalized, "file://https://")) {
-        normalized = normalized.substr(strlen("file://"));
-    }
-
-    // A path normalizer that collapses `//` into `/` (Java's, or a URL that
-    // travelled through one) leaves the scheme separator one slash short.
-    if (normalized.rfind("http:/", 0) == 0 && normalized.rfind("http://", 0) != 0) {
-        normalized.insert(5, "/");
-    } else if (normalized.rfind("https:/", 0) == 0 && normalized.rfind("https://", 0) != 0) {
-        normalized.insert(6, "/");
-    }
-
-    return normalized;
-}
-
 std::string CanonicalizeHttpUrlKey(const std::string& url) {
-    std::string normalizedUrl = url;
-    if (StartsWith(normalizedUrl, "file://http://") || StartsWith(normalizedUrl, "file://https://")) {
-        normalizedUrl = normalizedUrl.substr(strlen("file://"));
+    const std::string normalizedUrl = NormalizeHttpModuleUrl(url);
+    if (normalizedUrl.empty()) {
+        return url;
     }
-    const std::string httpUrl = NormalizeHttpModuleUrl(normalizedUrl);
-    if (httpUrl.empty()) {
-        return normalizedUrl;
-    }
-    normalizedUrl = httpUrl;
     size_t hashPos = normalizedUrl.find('#');
     std::string noHash =
             (hashPos == std::string::npos) ? normalizedUrl : normalizedUrl.substr(0, hashPos);

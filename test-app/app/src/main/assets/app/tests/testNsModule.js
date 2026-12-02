@@ -161,6 +161,21 @@ describe("HTTP canonical key (ns:module canonicalizeHttpUrlKey)", function () {
                      "https://cdn.example.com/lib.js?token=abc");
         });
 
+        // The URL parser reads `http:/host` as `http://host`, so a key that
+        // arrives collapsed, through invalidateModules say, lands on the same
+        // identity the resolver produces.
+        it("repairs a collapsed scheme to one identity", function () {
+            checkKey("http:/h/ns/core", "http://h/ns/core");
+            checkKey("https:/h/ns/core", "https://h/ns/core");
+            checkKey("http://h/ns/core", "http://h/ns/core");
+        });
+
+        it("does not read an http URL inside a file:// URL as an http key", function () {
+            checkKey("file://http:/h/ns/core", "file://http:/h/ns/core");
+            checkKey("file://https:/h/ns/core", "file://https:/h/ns/core");
+            checkKey("file://http://h/ns/core", "file://http://h/ns/core");
+        });
+
         it("spells a URL the way the URL parser does, authority aside", function () {
             checkKey("HTTP://h/x", "http://h/x");
             checkKey("http:h/x", "http://h/x");

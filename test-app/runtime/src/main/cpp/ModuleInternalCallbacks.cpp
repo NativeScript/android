@@ -579,13 +579,11 @@ std::string CanonicalizeRegistryKey(const std::string& key) {
   const char* classification = "path";
   bool traceEvenWithoutChange = false;
 
-  // Repair-first, exactly like IsHttpModulePath: a collapsed scheme
-  // separator (`http:/host/...`) must key as the URL it routes as, or the
-  // loader registers a module under a key the probes and evictions of the
-  // raw string can never find.
-  const std::string repaired = RepairLegacyHttpModuleUrl(key);
-  if (!NormalizeHttpModuleUrl(repaired).empty()) {
-    registryKey = CanonicalizeHttpUrlKey(repaired);
+  // Before any other scheme test: an http(s) URL in a spelling other than the
+  // key's (`HTTP://`, `http:/host`) must not fall through as a custom scheme
+  // and give the module a second identity.
+  if (!NormalizeHttpModuleUrl(key).empty()) {
+    registryKey = CanonicalizeHttpUrlKey(key);
     classification = "http";
   } else if (StartsWith(key, "file://")) {
     registryKey = NormalizePath(FileURLToPath(key));
@@ -1094,24 +1092,6 @@ static std::string BlockedFromHttpMessage(const std::string& rawSpec,
          referrerKey + ": " + reason;
 }
 
-// Rebuild an HTTP URL a path join swallowed ('/app/http:/host/x' →
-// 'http://host/x'), or empty when the path embeds none.
-static std::string HttpUrlEmbeddedInPath(const std::string& p) {
-  size_t pos1 = p.find("/http:/");
-  size_t pos2 = p.find("/https:/");
-  size_t pos = std::min(pos1 == std::string::npos ? SIZE_MAX : pos1,
-                        pos2 == std::string::npos ? SIZE_MAX : pos2);
-  if (pos == SIZE_MAX) return "";
-  std::string tail = p.substr(pos + 1);
-  if (StartsWith(tail, "http:/") && !StartsWith(tail, "http://")) {
-    tail.insert(5, "/");
-  } else if (StartsWith(tail, "https:/") && !StartsWith(tail, "https://")) {
-    tail.insert(6, "/");
-  }
-  if (!IsHttpRegistryKey(tail)) return "";
-  return tail;
-}
-
 // `referrerKey` is the registry key of the importing module — empty when the
 // importer is unknown (a dynamic import with no compiled referrer).
 static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
@@ -1136,13 +1116,6 @@ static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
   }
 
   std::string spec = rawSpec;
-  // Repair 'http:/host' (single slash) left by upstream path joins, so the URL
-  // takes the HTTP path instead of becoming '/app/http:/host'.
-  if (spec.rfind("http:/", 0) == 0 && spec.rfind("http://", 0) != 0) {
-    spec.insert(5, "/");
-  } else if (spec.rfind("https:/", 0) == 0 && spec.rfind("https://", 0) != 0) {
-    spec.insert(6, "/");
-  }
 
   TNS_DEBUG(Esm, "[resolver][spec] %s", spec.c_str());
 
@@ -1338,15 +1311,6 @@ static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
   bool found = false;
   for (const std::string& baseCandidate : candidateBases) {
     absPath = baseCandidate;
-
-    std::string embedded = HttpUrlEmbeddedInPath(absPath);
-    if (!embedded.empty()) {
-      TNS_DEBUG(Esm, "[resolver][http-embedded] %s -> %s", absPath.c_str(),
-                     embedded.c_str());
-      result.kind = ModuleResolution::Kind::kHttp;
-      result.url = embedded;
-      return result;
-    }
 
     if (IsFile(absPath)) {
       found = true;

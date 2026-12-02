@@ -3,6 +3,9 @@
 // platforms.
 var appRoot = __dirname.replace(/\/tests$/, "");
 var origin = "http://127.0.0.1:" + com.tns.tests.ModuleTestServer.ensureStarted();
+// The stats route is imported as a JSON module, so each query needs its own
+// URL or the registry answers with the first count.
+var requestStatsQueries = 0;
 
 describe("HTTP ESM Loader", function () {
 
@@ -530,6 +533,25 @@ describe("HTTP ESM Loader", function () {
                 expect(nsModule.getLoadedModuleUrls()).toContain(childUrl);
                 nsModule.invalidateModules([childUrl]);
                 expect(nsModule.getLoadedModuleUrls()).not.toContain(childUrl);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("rejects an import() whose import-map target resolves to nothing", function (done) {
+            nsModule.configureLoader({
+                importMap: {
+                    imports: {
+                        "ns-tail-a": "ns-tail-b",
+                        "ns-tail-b": "~/esm/query-map/literal.mjs",
+                    },
+                },
+            });
+            importer(origin, "tail").then(function (mod) {
+                return rejectionMessage(mod.load("ns-tail-a"));
+            }).then(function (message) {
+                expect(message).toContain("Cannot find module 'ns-tail-b'");
                 done();
             }).catch(function (error) {
                 reportRejection(error, done);
@@ -1580,6 +1602,23 @@ describe("HTTP ESM Loader", function () {
                 ]);
                 nsModule.invalidateModules(["HTTP://" + hostport + "/esm/resolve/file-abs/upper.mjs"]);
                 expect(nsModule.getLoadedModuleUrls()).not.toContain(base + "/upper.mjs");
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("are not unwrapped from a file:// URL", function (done) {
+            var target = "/esm/resolve/file-abs/wrapped.mjs";
+            import("file://" + origin + target).then(function () {
+                expect("resolved").toBe("rejected");
+            }, function (error) {
+                expect(String((error && error.message) || error)).toContain("Cannot find module");
+            }).then(function () {
+                return import(origin + "/esm/request-stats.json?target=" +
+                              encodeURIComponent(target) + "&n=" + (++requestStatsQueries));
+            }).then(function (stats) {
+                expect(stats.default.count).toBe(0);
                 done();
             }).catch(function (error) {
                 reportRejection(error, done);

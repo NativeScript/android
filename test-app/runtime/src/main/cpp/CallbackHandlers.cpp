@@ -1815,7 +1815,7 @@ void CallbackHandlers::NewThreadCallback(const v8::FunctionCallbackInfo<v8::Valu
             // worker's own canonicalization vocabulary, which is installed on
             // its isolate, and both the loader and the settle gate derive it
             // there from this URL.
-            entryPath = NormalizeHttpModuleUrl(RepairLegacyHttpModuleUrl(resolvedPath));
+            entryPath = NormalizeHttpModuleUrl(resolvedPath);
         } else {
             // Throws if the path is invalid or the file doesn't exist.
             try {

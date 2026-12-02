@@ -45,8 +45,8 @@ struct CanonicalizationConfig {
 };
 
 // Normalize an HTTP(S) URL into a stable module registry/cache key.
-// - Anything that is not HTTP(S) comes back unchanged, after unwrapping a
-//   `file://` prefix the resolver may have put in front of an http(s) URL.
+// - Anything that is not HTTP(S) comes back unchanged; an http(s) URL is
+//   first spelled by NormalizeHttpModuleUrl.
 // - The fragment is always stripped.
 // - The query survives unless the isolate's canonicalization vocabulary says
 //   otherwise: a path matching `preserveQueryFor` keeps its query verbatim;
@@ -55,13 +55,6 @@ struct CanonicalizationConfig {
 // Module identity IS the (canonical) URL — the dev server serves every
 // module under exactly one URL and never varies it for freshness.
 std::string CanonicalizeHttpUrlKey(const std::string& url);
-
-// Undoes what a path normalizer did to an http(s) URL — unwraps a `file://`
-// prefix the resolver may have put in front, and re-doubles a scheme
-// separator collapsed to a single slash (`http:/host/...`). Every consumer
-// that classifies or keys a module URL must run this first, or the same
-// module string routes/keys differently at different sites.
-std::string RepairLegacyHttpModuleUrl(const std::string& path);
 
 // What a module response turned out to be. Decided once, by the shared
 // classifier, for whichever transport produced the response.
