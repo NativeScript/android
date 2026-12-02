@@ -29,7 +29,6 @@
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <time.h>
-#include <utime.h>
 #include <unistd.h>
 #include <chrono>
 #include <cmath>
@@ -1671,20 +1670,17 @@ void ModuleInternal::SaveScriptCache(const ScriptCompiler::CachedData* cache,
 
     tns::instrumentation::Frame frame("SaveScriptCache");
 
-    int length = cache->length;
-    auto cachePath = path + (kind == ScriptCacheKind::Module ? ".mcache" : ".cache");
-    File::WriteBinary(cachePath, cache->data, length);
-    delete cache;
-    // make sure cache and js file have the same modification date
+    // TryLoadScriptCache only accepts a cache carrying its source's mtime, so
+    // the stamp is published together with the contents.
+    time_t sourceModifiedTime = -1;
     struct stat result;
-    struct utimbuf new_times;
-    new_times.actime = time(nullptr);
-    new_times.modtime = time(nullptr);
     if (stat(path.c_str(), &result) == 0) {
-        auto jsLastModifiedTime = result.st_mtime;
-        new_times.modtime = jsLastModifiedTime;
+        sourceModifiedTime = result.st_mtime;
     }
-    utime(cachePath.c_str(), &new_times);
+
+    auto cachePath = path + (kind == ScriptCacheKind::Module ? ".mcache" : ".cache");
+    File::WriteBinary(cachePath, cache->data, cache->length, sourceModifiedTime);
+    delete cache;
 }
 
 void ModuleInternal::SaveScriptCache(const Local<Script> script, const std::string& path) {
