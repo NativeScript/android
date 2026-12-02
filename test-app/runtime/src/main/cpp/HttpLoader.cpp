@@ -20,6 +20,7 @@
 // CanonicalizeHttpUrlKey itself reads the calling isolate's canonicalization
 // vocabulary — the one loader dependency left here.
 #include "ModuleInternalCallbacks.h"
+#include "ModuleUrl.h"
 #include "NativeScriptException.h"
 #include "Runtime.h"
 #include "TraceLog.h"
@@ -170,9 +171,11 @@ std::string CanonicalizeHttpUrlKey(const std::string& url) {
     if (StartsWith(normalizedUrl, "file://http://") || StartsWith(normalizedUrl, "file://https://")) {
         normalizedUrl = normalizedUrl.substr(strlen("file://"));
     }
-    if (!(StartsWith(normalizedUrl, "http://") || StartsWith(normalizedUrl, "https://"))) {
+    const std::string httpUrl = NormalizeHttpModuleUrl(normalizedUrl);
+    if (httpUrl.empty()) {
         return normalizedUrl;
     }
+    normalizedUrl = httpUrl;
     size_t hashPos = normalizedUrl.find('#');
     std::string noHash =
             (hashPos == std::string::npos) ? normalizedUrl : normalizedUrl.substr(0, hashPos);

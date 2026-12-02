@@ -9,6 +9,7 @@
 #include "BuiltinLoader.h"
 #include "File.h"
 #include "HttpLoader.h"
+#include "ModuleUrl.h"
 #include "JniLocalRef.h"
 #include "ArgConverter.h"
 #include "NativeScriptAssert.h"
@@ -38,9 +39,13 @@ using namespace v8;
 using namespace std;
 using namespace tns;
 
+// `path` as an http(s) module URL, or empty when it names none.
+static std::string HttpModuleUrl(const std::string& path) {
+    return NormalizeHttpModuleUrl(RepairLegacyHttpModuleUrl(path));
+}
+
 bool ModuleInternal::IsHttpModulePath(const std::string& path) {
-    const std::string normalized = RepairLegacyHttpModuleUrl(path);
-    return normalized.rfind("http://", 0) == 0 || normalized.rfind("https://", 0) == 0;
+    return !HttpModuleUrl(path).empty();
 }
 
 // What a rejected evaluation promise says about itself.
@@ -513,7 +518,7 @@ void ModuleInternal::RequireCallbackImpl(const v8::FunctionCallbackInfo<v8::Valu
     }
 
     // URL-based modules must be loaded via dynamic import().
-    if (moduleName.rfind("http://", 0) == 0 || moduleName.rfind("https://", 0) == 0) {
+    if (!NormalizeHttpModuleUrl(moduleName).empty()) {
         throw NativeScriptException("NativeScript: require() of URL module is not supported: " +
                                     moduleName + ". Use dynamic import() instead.");
     }
@@ -590,13 +595,13 @@ void ModuleInternal::Load(Local<Context> context, const string& path) {
     const bool isHttpModule = IsHttpModulePath(path);
     if (isHttpModule || IsESModule(path)) {
         if (isHttpModule) {
-            TNS_DEBUG(Esm, "run-module http-esm begin %s", RepairLegacyHttpModuleUrl(path).c_str());
+            TNS_DEBUG(Esm, "run-module http-esm begin %s", HttpModuleUrl(path).c_str());
         }
         // The entry runs before this thread's event loop does, so its graph can
         // only make progress from the pump inside LoadESModule.
         LoadESModule(isolate, path, BootEntryEvaluationOptions(isHttpModule));
         if (isHttpModule) {
-            TNS_DEBUG(Esm, "run-module http-esm ok %s", RepairLegacyHttpModuleUrl(path).c_str());
+            TNS_DEBUG(Esm, "run-module http-esm ok %s", HttpModuleUrl(path).c_str());
         }
         return;
     }
@@ -1448,7 +1453,7 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
     // dependency. Keying the root by anything else mints a second identity for
     // one file, so a cycle back to the root would not terminate on its entry.
     const std::string canonicalPath = CanonicalizeRegistryKey(path);
-    const std::string requestPath = isHttpModule ? RepairLegacyHttpModuleUrl(path) : canonicalPath;
+    const std::string requestPath = isHttpModule ? HttpModuleUrl(path) : canonicalPath;
 
     auto logPhase = [&canonicalPath](const char* phase, const char* status,
                                      const char* classification = "", const char* extra = "") {

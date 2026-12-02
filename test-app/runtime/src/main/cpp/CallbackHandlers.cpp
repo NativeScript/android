@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <chrono>
 #include "HttpLoader.h"
+#include "ModuleUrl.h"
 #include "MethodCache.h"
 #include "ModuleInternal.h"
 #include "SimpleProfiler.h"
@@ -1767,7 +1768,8 @@ void CallbackHandlers::NewThreadCallback(const v8::FunctionCallbackInfo<v8::Valu
         // module loader's HTTP branch fetches it on the worker's own thread
         // under the same security gate every other remote load passes. The
         // URL is what the worker registers its entry under, so it is also what
-        // the settle gate probes — it must reach the wrapper unrewritten.
+        // the settle gate probes — it must reach the wrapper spelled, but not
+        // canonicalized or path-resolved.
         const bool isHttpEntry = ModuleInternal::IsHttpModulePath(workerPath);
 
         // Resolve tilde paths before creating the worker
@@ -1809,11 +1811,11 @@ void CallbackHandlers::NewThreadCallback(const v8::FunctionCallbackInfo<v8::Valu
         // the entry's registry key must be what was resolved here.
         std::string entryPath;
         if (isHttpEntry) {
-            // Repaired, not canonicalized: the canonical key depends on the
+            // Spelled, not canonicalized: the canonical key depends on the
             // worker's own canonicalization vocabulary, which is installed on
             // its isolate, and both the loader and the settle gate derive it
             // there from this URL.
-            entryPath = RepairLegacyHttpModuleUrl(resolvedPath);
+            entryPath = NormalizeHttpModuleUrl(RepairLegacyHttpModuleUrl(resolvedPath));
         } else {
             // Throws if the path is invalid or the file doesn't exist.
             try {

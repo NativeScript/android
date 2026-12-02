@@ -584,7 +584,7 @@ std::string CanonicalizeRegistryKey(const std::string& key) {
   // loader registers a module under a key the probes and evictions of the
   // raw string can never find.
   const std::string repaired = RepairLegacyHttpModuleUrl(key);
-  if (IsHttpRegistryKey(repaired)) {
+  if (!NormalizeHttpModuleUrl(repaired).empty()) {
     registryKey = CanonicalizeHttpUrlKey(repaired);
     classification = "http";
   } else if (StartsWith(key, "file://")) {
@@ -618,12 +618,15 @@ std::string CanonicalizeRegistryKey(const std::string& key) {
 
 v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(v8::Isolate* isolate,
                                                 v8::Local<v8::Context> context,
-                                                const std::string& requestedUrl) {
+                                                const std::string& requestedUrlArg) {
   auto* moduleState = ModuleLoaderStateFor(isolate);
   if (moduleState == nullptr) {
     return v8::MaybeLocal<v8::Module>();
   }
   auto& registry = moduleState->registry;
+  const std::string normalizedUrl = NormalizeHttpModuleUrl(requestedUrlArg);
+  const std::string& requestedUrl =
+      normalizedUrl.empty() ? requestedUrlArg : normalizedUrl;
   const std::string registryKey = CanonicalizeHttpUrlKey(requestedUrl);
 
   TNS_DEBUG(Esm, "[http-esm][load][begin] request=%s key=%s",
@@ -1213,9 +1216,10 @@ static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
     }
   }
 
-  if (IsHttpRegistryKey(spec)) {
+  const std::string httpUrl = NormalizeHttpModuleUrl(spec);
+  if (!httpUrl.empty()) {
     result.kind = ModuleResolution::Kind::kHttp;
-    result.url = spec;
+    result.url = httpUrl;
     return result;
   }
 
@@ -1754,9 +1758,10 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
 static ModuleResolution ResolutionForRoot(const std::string& root) {
   ModuleResolution resolution;
   resolution.specifier = root;
-  if (IsHttpRegistryKey(root)) {
+  const std::string httpUrl = NormalizeHttpModuleUrl(root);
+  if (!httpUrl.empty()) {
     resolution.kind = ModuleResolution::Kind::kHttp;
-    resolution.url = root;
+    resolution.url = httpUrl;
   } else if (IsFile(root)) {
     resolution.kind = ModuleResolution::Kind::kFile;
     resolution.path = root;
@@ -2614,9 +2619,8 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
     TNS_DEBUG(Esm, "[dyn-import][import-map] rewrite: %s -> %s",
                    rawSpec.c_str(), normalizedSpec.c_str());
   }
-  // A relative or root-absolute specifier from a served referrer resolves to
-  // a URL the specifier itself never spells out. Routing on that URL keeps
-  // such an import() on the async fetch path with its absolute-URL siblings.
+  // Whatever resolves to an http(s) URL continues as the URL the resolver
+  // spelled, through the HTTP path.
   if (dynamicResolution.kind == ModuleResolution::Kind::kHttp &&
       !dynamicResolution.url.empty() &&
       dynamicResolution.url != normalizedSpec) {
@@ -3009,7 +3013,7 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
 
     // ── HTTP(S) fast path ──
     // Security: HttpFetchModule gates remote module access centrally.
-    if (!normalizedSpec.empty() && IsHttpRegistryKey(normalizedSpec)) {
+    if (dynamicResolution.kind == ModuleResolution::Kind::kHttp) {
       TNS_DEBUG(Esm, "[dyn-import][http-loader] trying URL %s",
                      normalizedSpec.c_str());
       std::string key = CanonicalizeHttpUrlKey(normalizedSpec);

@@ -161,6 +161,20 @@ describe("HTTP canonical key (ns:module canonicalizeHttpUrlKey)", function () {
                      "https://cdn.example.com/lib.js?token=abc");
         });
 
+        it("spells a URL the way the URL parser does, authority aside", function () {
+            checkKey("HTTP://h/x", "http://h/x");
+            checkKey("http:h/x", "http://h/x");
+            checkKey(" http://h/x", "http://h/x");
+            checkKey("http://h", "http://h/");
+            checkKey("http://h?x", "http://h/?x");
+            checkKey("http://h/a/../b.js", "http://h/b.js");
+            checkKey("http://h/%2e%2e/b.js", "http://h/b.js");
+            checkKey("http://h\\x\\y.js", "http://h/x/y.js");
+            checkKey("http://h/m\u00f6dule.js", "http://h/m%C3%B6dule.js");
+            checkKey("http://h/a b.js?q=a b", "http://h/a%20b.js?q=a%20b");
+            checkKey("http://H:80/x?", "http://H:80/x?");
+        });
+
         it("keeps the URLs dev tooling emits as written", function () {
             TOOLING_URLS.forEach(function (row) {
                 checkKey(row[0], row[1]);

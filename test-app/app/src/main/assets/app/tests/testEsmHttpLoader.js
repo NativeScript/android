@@ -1541,6 +1541,63 @@ describe("HTTP ESM Loader", function () {
             });
         });
     });
+
+    describe("absolute http(s) URLs from a file module", function () {
+        useHttpTimeout();
+
+        var nsModule = require("ns:module");
+
+        afterEach(function () {
+            nsModule.configureLoader({ importMap: { imports: {} } });
+        });
+
+        it("are spelled by the URL parser, keeping the authority as written", function (done) {
+            var hostport = origin.replace(/^http:\/\//, "");
+            var base = origin + "/esm/resolve/file-abs";
+            nsModule.configureLoader({
+                importMap: { imports: { "ns-file-abs-mapped": base + "/mapped/../mapped.mjs" } },
+            });
+            Promise.all([
+                import("HTTP://" + hostport + "/esm/resolve/file-abs/upper.mjs"),
+                import("http:/" + hostport + "/esm/resolve/file-abs/collapsed.mjs?k=1"),
+                import(base + "/sub/../dots.mjs"),
+                import(base + "/m\u00f6dule.mjs"),
+                import("ns-file-abs-mapped"),
+            ]).then(function (mods) {
+                expect(mods.map(function (m) { return m.url; })).toEqual([
+                    base + "/upper.mjs",
+                    base + "/collapsed.mjs?k=1",
+                    base + "/dots.mjs",
+                    base + "/m%C3%B6dule.mjs",
+                    base + "/mapped.mjs",
+                ]);
+                expect(mods.map(function (m) { return m.path + "?" + m.query; })).toEqual([
+                    "/esm/resolve/file-abs/upper.mjs?",
+                    "/esm/resolve/file-abs/collapsed.mjs?k=1",
+                    "/esm/resolve/file-abs/dots.mjs?",
+                    "/esm/resolve/file-abs/m%C3%B6dule.mjs?",
+                    "/esm/resolve/file-abs/mapped.mjs?",
+                ]);
+                nsModule.invalidateModules(["HTTP://" + hostport + "/esm/resolve/file-abs/upper.mjs"]);
+                expect(nsModule.getLoadedModuleUrls()).not.toContain(base + "/upper.mjs");
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("are refused by require() whatever their scheme's case", function () {
+            ["http://h/x.js", "HTTP://h/x.js"].forEach(function (url) {
+                var message = "";
+                try {
+                    require(url);
+                } catch (e) {
+                    message = String((e && e.message) || e);
+                }
+                expect(message).toContain("require() of URL module is not supported: " + url);
+            });
+        });
+    });
 });
 
 // A bare `@` is not a specifier the runtime knows: it resolves through the
