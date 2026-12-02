@@ -144,7 +144,7 @@ bool IsRemoteUrlAllowed(const std::string& url) {
 // ─────────────────────────────────────────────────────────────
 // Canonical module keys
 
-std::string NormalizeHttpModuleUrl(const std::string& path) {
+std::string RepairLegacyHttpModuleUrl(const std::string& path) {
     if (path.empty()) {
         return path;
     }

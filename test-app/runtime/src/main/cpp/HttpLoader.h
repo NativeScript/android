@@ -61,7 +61,7 @@ std::string CanonicalizeHttpUrlKey(const std::string& url);
 // separator collapsed to a single slash (`http:/host/...`). Every consumer
 // that classifies or keys a module URL must run this first, or the same
 // module string routes/keys differently at different sites.
-std::string NormalizeHttpModuleUrl(const std::string& path);
+std::string RepairLegacyHttpModuleUrl(const std::string& path);
 
 // What a module response turned out to be. Decided once, by the shared
 // classifier, for whichever transport produced the response.

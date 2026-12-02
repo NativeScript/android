@@ -39,7 +39,7 @@ using namespace std;
 using namespace tns;
 
 bool ModuleInternal::IsHttpModulePath(const std::string& path) {
-    const std::string normalized = NormalizeHttpModuleUrl(path);
+    const std::string normalized = RepairLegacyHttpModuleUrl(path);
     return normalized.rfind("http://", 0) == 0 || normalized.rfind("https://", 0) == 0;
 }
 
@@ -590,13 +590,13 @@ void ModuleInternal::Load(Local<Context> context, const string& path) {
     const bool isHttpModule = IsHttpModulePath(path);
     if (isHttpModule || IsESModule(path)) {
         if (isHttpModule) {
-            TNS_DEBUG(Esm, "run-module http-esm begin %s", NormalizeHttpModuleUrl(path).c_str());
+            TNS_DEBUG(Esm, "run-module http-esm begin %s", RepairLegacyHttpModuleUrl(path).c_str());
         }
         // The entry runs before this thread's event loop does, so its graph can
         // only make progress from the pump inside LoadESModule.
         LoadESModule(isolate, path, BootEntryEvaluationOptions(isHttpModule));
         if (isHttpModule) {
-            TNS_DEBUG(Esm, "run-module http-esm ok %s", NormalizeHttpModuleUrl(path).c_str());
+            TNS_DEBUG(Esm, "run-module http-esm ok %s", RepairLegacyHttpModuleUrl(path).c_str());
         }
         return;
     }
@@ -1448,7 +1448,7 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
     // dependency. Keying the root by anything else mints a second identity for
     // one file, so a cycle back to the root would not terminate on its entry.
     const std::string canonicalPath = CanonicalizeRegistryKey(path);
-    const std::string requestPath = isHttpModule ? NormalizeHttpModuleUrl(path) : canonicalPath;
+    const std::string requestPath = isHttpModule ? RepairLegacyHttpModuleUrl(path) : canonicalPath;
 
     auto logPhase = [&canonicalPath](const char* phase, const char* status,
                                      const char* classification = "", const char* extra = "") {
