@@ -985,7 +985,7 @@ Local<Script> ModuleInternal::LoadScript(Isolate* isolate, const string& path, c
     //
     auto cacheData = TryLoadScriptCache(path, ScriptCacheKind::Classic);
 
-    auto fullRequiredModulePathWithSchema = ArgConverter::ConvertToV8String(isolate, "file://" + path);
+    auto fullRequiredModulePathWithSchema = ArgConverter::ConvertToV8String(isolate, ReportedModuleUrl(path));
     ScriptOrigin origin(fullRequiredModulePathWithSchema);
     ScriptCompiler::Source source(scriptText, origin, cacheData);
     ScriptCompiler::CompileOptions option = ScriptCompiler::kNoCompileOptions;
@@ -1063,7 +1063,7 @@ MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const s
         throw NativeScriptException("Cannot find module " + path);
     }
 
-    string url = "file://" + path;
+    string url = ReportedModuleUrl(path);
     // An exists-but-unreadable file, or one deleted between the stat above and
     // the open, reads as "" — which compiles into a perfectly valid empty
     // module unless the failure is told apart from an empty file here.

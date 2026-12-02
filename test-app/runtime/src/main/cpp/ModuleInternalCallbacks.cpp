@@ -2227,7 +2227,7 @@ static v8::MaybeLocal<v8::Module> CompileJsonAsEsModule(
   }
   const std::string jsonText = runtime->ReadFileText(absPath);
   return CompileJsonTextAsEsModule(isolate, context, jsonText, registryAbsPath,
-                                   "file://" + absPath);
+                                   ReportedModuleUrl(absPath));
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -3386,34 +3386,7 @@ void InitializeImportMetaObject(v8::Local<v8::Context> context,
 
   const std::string modulePath = FindKeyForModule(*moduleState, isolate, module);
 
-  // A registry key either carries a URL scheme — http(s):, blob:, node:, and
-  // whatever else a synthetic module is keyed under — or it is a filesystem
-  // path. A scheme'd key IS the module's identity and passes through untouched;
-  // only a path becomes a file:// URL.
-  auto hasUrlScheme = [](const std::string& s) -> bool {
-    if (s.empty()) return false;
-    size_t colonPos = s.find(':');
-    if (colonPos == 0 || colonPos == std::string::npos) return false;
-    size_t slashPos = s.find('/');
-    if (slashPos != std::string::npos && slashPos < colonPos) return false;
-    for (size_t i = 0; i < colonPos; i++) {
-      char c = s[i];
-      const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                      (c >= '0' && c <= '9') || c == '+' || c == '-' ||
-                      c == '.';
-      if (!ok) return false;
-    }
-    return true;
-  };
-
-  std::string moduleUrl;
-  if (modulePath.empty()) {
-    moduleUrl = "file:///app/";
-  } else if (hasUrlScheme(modulePath)) {
-    moduleUrl = modulePath;
-  } else {
-    moduleUrl = "file://" + modulePath;
-  }
+  const std::string moduleUrl = ReportedModuleUrl(modulePath);
 
   // `dirname` is a filesystem notion; a URL-backed module has no directory, so
   // it gets the URL with its last path segment stripped — stable and useful in
@@ -3422,7 +3395,7 @@ void InitializeImportMetaObject(v8::Local<v8::Context> context,
   std::string moduleDirname;
   if (modulePath.empty()) {
     moduleDirname = "/app";
-  } else if (hasUrlScheme(modulePath)) {
+  } else if (HasUrlScheme(modulePath)) {
     size_t schemeEnd = modulePath.find("://");
     size_t pathStart = (schemeEnd == std::string::npos)
                            ? std::string::npos

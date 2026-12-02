@@ -116,4 +116,41 @@ std::string NormalizeHttpModuleUrl(const std::string& input) {
   return IsHttpRegistryKey(input) ? input : std::string();
 }
 
+bool HasUrlScheme(const std::string& s) {
+  const size_t colon = s.find(':');
+  if (colon == 0 || colon == std::string::npos) {
+    return false;
+  }
+  const size_t slash = s.find('/');
+  if (slash != std::string::npos && slash < colon) {
+    return false;
+  }
+  for (size_t i = 0; i < colon; i++) {
+    const char c = s[i];
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.';
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string ReportedModuleUrl(const std::string& keyOrPath) {
+  if (keyOrPath.empty()) {
+    return "file:///app/";
+  }
+  // Before the scheme test: the loader reads strings as http(s) URLs that the
+  // scheme test rejects (leading whitespace), and those must never be
+  // prefixed with file://.
+  const std::string http = NormalizeHttpModuleUrl(keyOrPath);
+  if (!http.empty()) {
+    return http;
+  }
+  if (HasUrlScheme(keyOrPath)) {
+    return keyOrPath;
+  }
+  return "file://" + keyOrPath;
+}
+
 }  // namespace tns

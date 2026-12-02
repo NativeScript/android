@@ -15,6 +15,7 @@
 #include "JEnv.h"
 #include "JniLocalRef.h"
 #include "ModuleInternal.h"
+#include "ModuleUrl.h"
 #include "NativeScriptAssert.h"
 #include "NativeScriptException.h"
 #include "NativeScriptPlatform.h"
@@ -960,11 +961,8 @@ void WorkerWrapper::CreateInspector(Isolate* isolate) {
         return;
     }
 
-    // Same url the module loader reports in Debugger.scriptParsed: an http(s)
-    // entry already IS that url, only a filesystem path needs the scheme.
-    std::string url = ModuleInternal::IsHttpModulePath(workerPath_)
-                              ? workerPath_
-                              : "file://" + workerPath_;
+    // Same url the module loader reports in Debugger.scriptParsed.
+    std::string url = ReportedModuleUrl(workerPath_);
 
     auto* client = new WorkerInspectorClient(workerId_, isolate, ALooper_forThread(), url);
     {
