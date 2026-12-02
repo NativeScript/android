@@ -19,6 +19,7 @@
 #include "ArgConverter.h"
 #include "Constants.h"
 #include "File.h"
+#include "HttpLoader.h"
 #include "Util.h"
 #include "Utils.h"
 #include "WorkerInspectorClient.h"
@@ -62,6 +63,50 @@ std::string FinishResponse(json& response, const std::string& sessionId) {
         response["sessionId"] = sessionId;
     }
     return JsonDump(response);
+}
+
+bool IsNetworkCacheMethod(const std::string& method) {
+    return method == "Network.setCacheDisabled" || method == "Network.clearBrowserCache";
+}
+
+// Network.setCacheDisabled's required boolean `cacheDisabled`, if present.
+std::optional<bool> SetCacheDisabledParam(const json& message) {
+    if (!message.contains("params") || !message["params"].is_object()) {
+        return std::nullopt;
+    }
+    const json& params = message["params"];
+    if (!params.contains("cacheDisabled") || !params["cacheDisabled"].is_boolean()) {
+        return std::nullopt;
+    }
+    return params["cacheDisabled"].get<bool>();
+}
+
+// What the runtime answers a Network cache command with when no JS handler
+// does: `{}`, or an invalid-parameters error for a setCacheDisabled without a
+// boolean `cacheDisabled`.
+json NetworkCacheReply(long long id, const std::string& method, const json& message) {
+    if (method == "Network.setCacheDisabled" && !SetCacheDisabledParam(message).has_value()) {
+        return {{"id", id}, {"error", {{"code", -32602}, {"message", "Invalid parameters"}}}};
+    }
+    return {{"id", id}, {"result", json::object()}};
+}
+
+// The runtime's reply to `message` when it is a Network.setCacheDisabled or
+// Network.clearBrowserCache command for the main session.
+std::optional<std::string> MainSessionNetworkCacheReply(const std::string& message) {
+    if (message.find("Network.") == std::string::npos) {
+        return std::nullopt;
+    }
+    auto parsed = json::parse(message, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object() || !parsed.contains("method") ||
+        !parsed["method"].is_string() || !IsNetworkCacheMethod(parsed["method"].get<std::string>()) ||
+        !parsed.contains("id") || !parsed["id"].is_number_integer() ||
+        (parsed.contains("sessionId") && parsed["sessionId"].is_string() &&
+         !parsed["sessionId"].get<std::string>().empty())) {
+        return std::nullopt;
+    }
+    return JsonDump(NetworkCacheReply(parsed["id"].get<long long>(),
+                                      parsed["method"].get<std::string>(), parsed));
 }
 
 // Target.attachedToTarget event announcing a worker as a child target.
@@ -349,6 +394,11 @@ void JsV8InspectorClient::disconnect() {
 
     {
         std::lock_guard<std::mutex> lock(connectionMutex_);
+        // A client's Network.setCacheDisabled ends with its connection.
+        if (frontendCacheDisabled_) {
+            frontendCacheDisabled_ = false;
+            AddModuleHttpCacheInspectorDisable(-1);
+        }
         if (connection_ == nullptr) {
             return;
         }
@@ -427,6 +477,8 @@ void JsV8InspectorClient::dispatchMessage(const std::string& message) {
                 StringView messageView_(vector_.data(), vector_.size());
                 auto msg = StringBuffer::create(messageView_);
                 this->sendNotification(std::move(msg));
+            } else if (auto reply = MainSessionNetworkCacheReply(message)) {
+                this->SendRawToFrontend(*reply);
             }
             return;
         }
@@ -476,6 +528,13 @@ v8::Local<v8::Context> JsV8InspectorClient::ensureDefaultContextInGroup(int cont
 }
 
 void JsV8InspectorClient::doDispatchMessage(const std::string& message) {
+    // V8 has no Network domain. These two reach here when no JS handler took
+    // them, or while paused, where JS handlers do not run; the runtime already
+    // applied them on the socket thread.
+    if (auto reply = MainSessionNetworkCacheReply(message)) {
+        this->SendRawToFrontend(*reply);
+        return;
+    }
     if (session_ == nullptr) {
         return;
     }
@@ -662,6 +721,26 @@ bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message
         return true;
     }
 
+    // The runtime's part of the HTTP module cache commands, from any session
+    // and even while paused. A main-session command then continues to the JS
+    // Network domain handler, if one is registered, for the response. Workers
+    // have no JS domain handlers, so a worker session is answered here.
+    if (IsNetworkCacheMethod(method)) {
+        if (method == "Network.clearBrowserCache") {
+            ClearModuleHttpCacheFromInspector();
+        } else if (std::optional<bool> cacheDisabled = SetCacheDisabledParam(parsed)) {
+            SetFrontendCacheDisabled(*cacheDisabled);
+        }
+        if (sessionId.empty()) {
+            return false;
+        }
+        if (msgId >= 0) {
+            json reply = NetworkCacheReply(msgId, method, parsed);
+            response = FinishResponse(reply, sessionId);
+        }
+        return true;
+    }
+
     // Flat-session protocol: a top-level sessionId addresses a worker target.
     if (!sessionId.empty()) {
         this->RouteToWorker(sessionId, method, msgId, message);
@@ -686,6 +765,26 @@ bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message
     }
 
     return false;
+}
+
+void JsV8InspectorClient::ClearModuleHttpCacheFromInspector() {
+    try {
+        ClearModuleHttpCache();
+    } catch (NativeScriptException& e) {
+        DEBUG_WRITE_FORCE("Network.clearBrowserCache: could not clear the HTTP module cache: %s",
+                          e.GetErrorMessage().c_str());
+    } catch (...) {
+        DEBUG_WRITE_FORCE("Network.clearBrowserCache: could not clear the HTTP module cache");
+    }
+}
+
+void JsV8InspectorClient::SetFrontendCacheDisabled(bool cacheDisabled) {
+    std::lock_guard<std::mutex> lock(connectionMutex_);
+    if (connection_ == nullptr || cacheDisabled == frontendCacheDisabled_) {
+        return;
+    }
+    frontendCacheDisabled_ = cacheDisabled;
+    AddModuleHttpCacheInspectorDisable(cacheDisabled ? 1 : -1);
 }
 
 void JsV8InspectorClient::RouteToWorker(const std::string& sessionId, const std::string& method,

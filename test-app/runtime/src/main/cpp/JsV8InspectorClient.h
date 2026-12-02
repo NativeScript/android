@@ -120,6 +120,12 @@ class JsV8InspectorClient : V8InspectorClient, v8_inspector::V8Inspector::Channe
 
         void RouteToWorker(const std::string& sessionId, const std::string& method,
                            long long msgId, const std::string& message);
+
+        // The runtime's effect of Network.clearBrowserCache and
+        // Network.setCacheDisabled on the HTTP module cache (HttpLoader.h).
+        // Socket thread.
+        void ClearModuleHttpCacheFromInspector();
+        void SetFrontendCacheDisabled(bool cacheDisabled);
         void AnnounceWorkerTargets();
 
         std::map<std::string, WorkerTarget> workerTargets_;
@@ -159,6 +165,9 @@ class JsV8InspectorClient : V8InspectorClient, v8_inspector::V8Inspector::Channe
         // memory location with the bitfields above, which the main thread
         // writes.
         std::atomic<bool> isConnected_;
+        // The connected frontend has the HTTP module cache disabled, holding one
+        // AddModuleHttpCacheInspectorDisable count. Guarded by connectionMutex_.
+        bool frontendCacheDisabled_ = false;
 
 
     // {N} specific helpers

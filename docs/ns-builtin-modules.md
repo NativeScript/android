@@ -1055,6 +1055,8 @@ The cache is **on** unless something turns it off:
 | launch option `--nativescript-clear-module-cache` | wipes the cache before the launch's first fetch |
 | `setHttpCacheEnabled(enabled)` from `ns:module` | turns it on or off from then on |
 | `clearHttpCache()` from `ns:module` | wipes it |
+| inspector `Network.setCacheDisabled {cacheDisabled: true}` | turns it off while that client stays connected |
+| inspector `Network.clearBrowserCache` | wipes it |
 
 The app config and the launch options are read once per process, at startup;
 a `moduleHttpCache` that is not a boolean logs a warning and leaves the cache
@@ -1076,6 +1078,21 @@ killed right after the call. Without OkHttp, or before the loader's OkHttp
 client exists, it deletes the cache directory's contents, so it also clears
 what an earlier run stored. It does not touch the module registry: a module
 already loaded stays loaded until `invalidateModules` evicts it.
+
+The cache is in effect when the setting above is on **and** no connected
+inspector client has it disabled, so DevTools' "Disable cache" turns it off
+without changing the setting, and its effect ends when that client
+disconnects; with several clients it stays off while any of them has it
+disabled. The runtime applies both inspector commands first, from any
+session and even while paused, then passes a main-session command on to the
+JS `Network` domain handler registered with `__registerDomainDispatcher`
+(@nativescript/core registers one), which answers it. A command no JS handler
+answers, a worker session's command, and any command arriving while paused
+get `{}` from the runtime: every command gets exactly one response. A
+`Network.setCacheDisabled` without a boolean `cacheDisabled` changes nothing,
+and where the runtime answers it, the answer is an invalid-parameters error
+(`-32602`). On Android
+the inspector serves one client at a time and exists only in debuggable apps.
 
 On Android a launch option is a file in `/data/local/tmp`, named after the
 application id, that the CLI creates **empty** before it starts the app, the
