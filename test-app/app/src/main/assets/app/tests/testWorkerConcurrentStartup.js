@@ -22,21 +22,31 @@ describe("Script code caches with workers starting together", function () {
     };
 
     // Resolves with every worker's reported values once all of them have
-    // reported; a worker error terminates the whole batch and rejects, so no
-    // worker from a failed batch is still writing caches when the next spec
-    // drops them.
+    // reported. A worker error terminates the whole batch and rejects only
+    // once every worker's thread has ended (`nsworkerended`), so no worker from
+    // a failed batch is still writing caches when the next spec drops them.
     var runBatch = function () {
         return new Promise(function (resolve, reject) {
             var reports = [];
             var workers = [];
-            var failed = false;
+            var ended = 0;
+            var failure = null;
+            var rejectOnceAllEnded = function () {
+                if (failure !== null && ended === workers.length) {
+                    reject(failure);
+                }
+            };
             for (var i = 0; i < batchSize; i++) {
                 (function (entry) {
                     var worker = new Worker("./concurrentStartup/worker" + entry + ".js");
                     workers.push(worker);
+                    worker.addEventListener("nsworkerended", function () {
+                        ended++;
+                        rejectOnceAllEnded();
+                    });
                     worker.onmessage = function (msg) {
                         worker.terminate();
-                        if (failed) {
+                        if (failure !== null) {
                             return;
                         }
                         reports.push({ entry: entry, values: msg.data.values });
@@ -45,14 +55,14 @@ describe("Script code caches with workers starting together", function () {
                         }
                     };
                     worker.onerror = function (e) {
-                        if (failed) {
+                        if (failure !== null) {
                             return;
                         }
-                        failed = true;
+                        failure = new Error("worker" + entry + ": " + (e && e.message ? e.message : e));
                         workers.forEach(function (w) {
                             w.terminate();
                         });
-                        reject(new Error("worker" + entry + ": " + (e && e.message ? e.message : e)));
+                        rejectOnceAllEnded();
                     };
                 })(i % entryCount);
             }
