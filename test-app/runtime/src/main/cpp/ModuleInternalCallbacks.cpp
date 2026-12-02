@@ -1486,6 +1486,35 @@ static void KillAsyncGraphLoadsForIsolate(v8::Isolate* isolate) {
 static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
                               const ModuleResolution& resolution);
 
+// A specifier's UTF-8, sized by length, or nullopt when it contains U+0000:
+// the path and URL APIs behind resolution read C strings and would load
+// whatever precedes it.
+static std::optional<std::string> ModuleSpecifierUtf8(v8::Isolate* isolate,
+                                                      v8::Local<v8::String> specifier) {
+  v8::String::Utf8Value utf8(isolate, specifier);
+  std::string spec = *utf8 ? std::string(*utf8, utf8.length()) : std::string();
+  if (spec.find('\0') != std::string::npos) {
+    return std::nullopt;
+  }
+  return spec;
+}
+
+static std::string NulSpecifierMessage(v8::Isolate* isolate, v8::Local<v8::String> specifier) {
+  v8::String::Utf8Value utf8(isolate, specifier);
+  std::string shown;
+  if (*utf8) {
+    for (int i = 0; i < utf8.length(); i++) {
+      if ((*utf8)[i] == '\0') {
+        shown += "\\u0000";
+      } else {
+        shown += (*utf8)[i];
+      }
+    }
+  }
+  return "Cannot resolve module specifier \"" + shown +
+         "\": a module specifier must not contain U+0000";
+}
+
 // Walk `mod`'s static module requests and enqueue every edge the walk can
 // resolve. JS thread only; `moduleKey` is the registry key the module was
 // registered under, which is also the referrer for relative resolution.
@@ -1499,9 +1528,10 @@ static void AsyncGraphWalkModuleRequests(
     v8::Local<v8::ModuleRequest> request =
         requests->Get(i).As<v8::ModuleRequest>();
     if (request.IsEmpty()) continue;
-    v8::Local<v8::String> specV8 = request->GetSpecifier();
-    v8::String::Utf8Value specUtf8(isolate, specV8);
-    if (!*specUtf8) continue;
+    // A specifier holding U+0000 is left for the resolver to refuse at link.
+    const std::optional<std::string> spec =
+        ModuleSpecifierUtf8(isolate, request->GetSpecifier());
+    if (!spec.has_value()) continue;
     // Builtins are served by the resolver from the builtin registry, and an
     // unresolved specifier (typically a bare name with no import-map entry,
     // or one an HTTP importer may not use) stays on the resolver's lazy path —
@@ -1509,8 +1539,7 @@ static void AsyncGraphWalkModuleRequests(
     // message. An unmapped bare specifier's subtree is therefore not
     // discovered here; any HTTP edge inside it is pathological and lands on
     // the synchronous anomaly guard.
-    const ModuleResolution resolution =
-        ResolveSpecifierToPath(*specUtf8, moduleKey);
+    const ModuleResolution resolution = ResolveSpecifierToPath(*spec, moduleKey);
     if (resolution.kind != ModuleResolution::Kind::kHttp &&
         resolution.kind != ModuleResolution::Kind::kFile) {
       continue;
@@ -2265,8 +2294,13 @@ v8::MaybeLocal<v8::Module> ResolveModuleCallback(
     return v8::MaybeLocal<v8::Module>();
   }
 
-  v8::String::Utf8Value specUtf8(isolate, specifier);
-  const std::string rawSpec = *specUtf8 ? *specUtf8 : "";
+  const std::optional<std::string> spec = ModuleSpecifierUtf8(isolate, specifier);
+  if (!spec.has_value()) {
+    isolate->ThrowException(v8::Exception::Error(
+        ArgConverter::ConvertToV8String(isolate, NulSpecifierMessage(isolate, specifier))));
+    return v8::MaybeLocal<v8::Module>();
+  }
+  const std::string& rawSpec = *spec;
   if (rawSpec.empty()) return v8::MaybeLocal<v8::Module>();
 
   const std::string referrerPath =
@@ -2530,9 +2564,21 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
   auto& modulesInFlight = moduleState->modulesInFlight;
   auto& httpDynamicWaiters = moduleState->httpDynamicWaiters;
 
-  v8::String::Utf8Value specUtf8(isolate, specifier);
-  const char* cSpec = (*specUtf8) ? *specUtf8 : "<invalid>";
-  TNS_DEBUG(Esm, "[dyn-import] -> %s", cSpec);
+  const std::optional<std::string> specUtf8 = ModuleSpecifierUtf8(isolate, specifier);
+  if (!specUtf8.has_value()) {
+    v8::EscapableHandleScope nulScope(isolate);
+    v8::Local<v8::Promise::Resolver> nulResolver;
+    if (!v8::Promise::Resolver::New(context).ToLocal(&nulResolver)) {
+      return v8::MaybeLocal<v8::Promise>();
+    }
+    nulResolver
+        ->Reject(context, v8::Exception::Error(ArgConverter::ConvertToV8String(
+                              isolate, NulSpecifierMessage(isolate, specifier))))
+        .FromMaybe(false);
+    return nulScope.Escape(nulResolver->GetPromise());
+  }
+  std::string rawSpec = *specUtf8;
+  TNS_DEBUG(Esm, "[dyn-import] -> %s", rawSpec.c_str());
   if (LogCategoryEnabled(LogCategory::Esm)) {
     v8::Local<v8::Value> resName = resource_name;
     if (!resName.IsEmpty() && resName->IsString()) {
@@ -2542,8 +2588,6 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
       }
     }
   }
-
-  std::string rawSpec = cSpec ? std::string(cSpec) : std::string();
 
   // Builtin modules never touch the loader below; the namespace comes straight
   // from the realm's synthetic module.

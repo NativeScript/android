@@ -355,7 +355,8 @@ public final class ModuleTestServer {
         return s.replace("\\", "\\\\")
                 .replace("\"", "\\\"")
                 .replace("\n", "\\n")
-                .replace("\r", "\\r");
+                .replace("\r", "\\r")
+                .replace("\u0000", "\\u0000");
     }
 
     private static void respond(Socket socket, String status, String contentType, byte[] body)

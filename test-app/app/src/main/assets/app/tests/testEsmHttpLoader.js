@@ -1727,6 +1727,114 @@ describe("HTTP ESM Loader", function () {
             });
         });
     });
+
+    // Path and URL APIs read a specifier as a C string, so everything after a
+    // U+0000 would be dropped and a different module loaded. A browser would
+    // percent-encode it against an http(s) base; the loader refuses it from
+    // every importer alike.
+    describe("module specifiers containing U+0000", function () {
+        useHttpTimeout();
+
+        var rule = "a module specifier must not contain U+0000";
+
+        function rejectionOf(promise) {
+            return promise.then(function () {
+                return null;
+            }, function (e) {
+                return e;
+            });
+        }
+
+        function ruleMessage(shown) {
+            return "Cannot resolve module specifier \"" + shown + "\": " + rule;
+        }
+
+        function expectRuleError(e, shown) {
+            expect(e instanceof Error).toBe(true);
+            expect(String((e && e.message) || e)).toBe(ruleMessage(shown));
+        }
+
+        // A static import that fails to link is reported inside the loader's
+        // instantiation-failure wrapper, which ends with the resolver's error.
+        function expectLinkRuleError(e, shown) {
+            expect(e instanceof Error).toBe(true);
+            var message = String((e && e.message) || e);
+            var expected = ruleMessage(shown);
+            expect(message.slice(-expected.length)).toBe(expected);
+        }
+
+        function requestCount(target) {
+            return import(origin + "/esm/request-stats.json?target=" +
+                          encodeURIComponent(target) + "&n=" + (++requestStatsQueries)).then(function (m) {
+                return m.default.count;
+            });
+        }
+
+        it("fail a static import from a file module, loading nothing", function (done) {
+            rejectionOf(import("~/esm/nul-specifier/static-importer.mjs")).then(function (e) {
+                expectLinkRuleError(e, "./decoy-static.mjs\\u0000junk");
+                expect(globalThis.__nsNulDecoyStaticEvaluated).toBeUndefined();
+                done();
+            });
+        });
+
+        it("reject an import() from a file module, loading nothing", function (done) {
+            import("~/esm/nul-specifier/dynamic-importer.mjs").then(function (mod) {
+                return Promise.all([
+                    rejectionOf(mod.load("./decoy-dynamic.mjs\u0000junk")),
+                    rejectionOf(mod.load("./decoy-dynamic.mjs?v=1\u0000junk")),
+                ]);
+            }).then(function (errors) {
+                expectRuleError(errors[0], "./decoy-dynamic.mjs\\u0000junk");
+                expectRuleError(errors[1], "./decoy-dynamic.mjs?v=1\\u0000junk");
+                expect(globalThis.__nsNulDecoyDynamicEvaluated).toBeUndefined();
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("names the specifier with U+0000 spelled as \\u0000", function (done) {
+            rejectionOf(import("ns-nul-named\u0000tail")).then(function (e) {
+                expectRuleError(e, "ns-nul-named\\u0000tail");
+                done();
+            });
+        });
+
+        it("rejects an import() from an HTTP module without fetching anything", function (done) {
+            withTimeout(import(origin + "/esm/resolve/nul-dynamic/importer.mjs").then(function (mod) {
+                return rejectionOf(mod.load("./target.mjs\u0000junk"));
+            }).then(function (e) {
+                expectRuleError(e, "./target.mjs\\u0000junk");
+                return Promise.all([
+                    requestCount("/esm/resolve/nul-dynamic/target.mjs"),
+                    requestCount("/esm/resolve/nul-dynamic/target.mjs%00junk"),
+                ]);
+            }), 10000, "nul-dynamic").then(function (counts) {
+                expect(counts).toEqual([0, 0]);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("fails a static import from an HTTP module without fetching anything", function (done) {
+            var spec = "./nul-static/target.mjs\u0000junk";
+            withTimeout(rejectionOf(import(origin + "/esm/resolve/static.mjs?spec=" +
+                                           encodeURIComponent(spec))).then(function (e) {
+                expectLinkRuleError(e, "./nul-static/target.mjs\\u0000junk");
+                return Promise.all([
+                    requestCount("/esm/resolve/nul-static/target.mjs"),
+                    requestCount("/esm/resolve/nul-static/target.mjs%00junk"),
+                ]);
+            }), 10000, "nul-static").then(function (counts) {
+                expect(counts).toEqual([0, 0]);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+    });
 });
 
 // A bare `@` is not a specifier the runtime knows: it resolves through the
