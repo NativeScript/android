@@ -98,17 +98,25 @@ ObjectDefineProperty(URL.prototype, 'searchParams', {
             });
             params._forEach = params.forEach;
             params._append = params.append;
+            // Arguments are coerced before resync so a toString that assigns
+            // url.search lands before the params are rebuilt from it.
             params.append = function (name, value) {
+                name = `${name}`;
+                value = `${value}`;
                 resync(this);
                 this._append(name, value);
                 writeBack(this);
             };
             params._delete = params.delete;
             params.delete = function (name, value) {
+                name = `${name}`;
+                // An undefined value means name-only deletion.
+                const hasValue = value !== undefined;
+                if (hasValue) {
+                    value = `${value}`;
+                }
                 resync(this);
-                // An explicitly passed undefined must still reach the native
-                // coercion, so forward by arity rather than by value.
-                if (arguments.length > 1) {
+                if (hasValue) {
                     this._delete(name, value);
                 } else {
                     this._delete(name);
@@ -117,6 +125,8 @@ ObjectDefineProperty(URL.prototype, 'searchParams', {
             };
             params._set = params.set;
             params.set = function (name, value) {
+                name = `${name}`;
+                value = `${value}`;
                 resync(this);
                 this._set(name, value);
                 writeBack(this);
