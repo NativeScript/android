@@ -110,5 +110,11 @@ describe("URL", function () {
       expect(new URL("https://XN--BCHER-KVA.example/").hostname).toBe("xn--bcher-kva.example");
       expect(() => new URL("https://a\u200Db.example/")).toThrowError(TypeError);
     });
-  });
   
+  it("serializes to JSON as its href", function () {
+    const url = new URL("https://x.test/a?b#c");
+    expect(url.toJSON()).toBe(url.href);
+    expect(JSON.stringify(url)).toBe(JSON.stringify(url.href));
+    expect(JSON.stringify({ u: url })).toBe(JSON.stringify({ u: url.href }));
+  });
+});

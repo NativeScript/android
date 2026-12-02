@@ -68,8 +68,9 @@ module.exports = somethingTheCallSiteNeeds;
 - `ns-module.js` is the `ns:module` loader-control surface and `ns-runtime.js`
   is the `ns:runtime` live config surface (`setConfig`/`getConfig`).
 - `node-module.js` re-exports `ns:module`'s `createRequire` as the `node:module`
-  shim, and `node-url.js` is the `node:url` shim (`fileURLToPath` /
-  `pathToFileURL`), the one shim with no `ns:` counterpart to adapt.
+  shim, and `node-url.js` re-exports `ns-url.js`'s `ns:url` (the runtime's
+  `URL` / `URLSearchParams` plus `fileURLToPath` / `pathToFileURL`) as the
+  `node:url` shim.
 - `ns-interop.js` is `ns:interop` (empty on Android) and `ns-interop-android.js`
   is `ns:interop/android` (the numeric casts and `newArray`). The legacy
   globals they back — `interop`, `long`…`double`, `Array.create` — are

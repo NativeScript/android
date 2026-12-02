@@ -657,14 +657,24 @@ describe("Test URLSearchParams ", function () {
         expect(keys.indexOf("_searchParams")).toBe(-1);
         expect(keys.indexOf("_searchParamsSource")).toBe(-1);
 
-        const serialized = JSON.stringify(url);
-        expect(serialized.indexOf("_searchParams")).toBe(-1);
-        expect(serialized.indexOf("_searchParamsSource")).toBe(-1);
-
         for (const key in url) {
             expect(key).not.toBe("_searchParams");
             expect(key).not.toBe("_searchParamsSource");
         }
+    });
+
+    it("Test URL.searchParams deletes only the matching pair when given a value", function(){
+        const url = new URL("https://x.test/?a=1&a=2");
+        url.searchParams.delete("a", "1");
+        expect(url.search).toBe("?a=2");
+        expect(url.searchParams.getAll("a")).toEqual(["2"]);
+    });
+
+    it("Test URL.searchParams deletes every pair of the name when given no value", function(){
+        const url = new URL("https://x.test/?a=1&a=2");
+        url.searchParams.delete("a");
+        expect(url.search).toBe("");
+        expect(url.searchParams.getAll("a")).toEqual([]);
     });
 
 });

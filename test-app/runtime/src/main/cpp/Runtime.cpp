@@ -1082,11 +1082,8 @@ Isolate* Runtime::PrepareV8Runtime(const string& filesPath,
       FunctionTemplate::New(isolate,
                             CallbackHandlers::RunOnMainThreadCallback));
   FrameCallbacks::Init(isolate, globalTemplate);
-  globalTemplate->Set(ArgConverter::ConvertToV8String(isolate, "URL"),
-                      URLImpl::GetCtor(isolate));
-  globalTemplate->Set(
-      ArgConverter::ConvertToV8String(isolate, "URLSearchParams"),
-      URLSearchParamsImpl::GetCtor(isolate));
+  URLImpl::Init(isolate, globalTemplate);
+  URLSearchParamsImpl::Init(isolate, globalTemplate);
   globalTemplate->Set(ArgConverter::ConvertToV8String(isolate, "URLPattern"),
                       URLPatternImpl::GetCtor(isolate));
 

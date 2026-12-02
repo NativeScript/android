@@ -4,9 +4,21 @@
 
 #include "URLSearchParamsImpl.h"
 
+#include "RuntimeState.h"
+
 using namespace ada;
 
 namespace tns {
+    namespace {
+
+    // The constructor template Init put on the global template; see
+    // URLConstructorState in URLImpl.cpp.
+    struct URLSearchParamsConstructorState {
+        v8::Global<v8::FunctionTemplate> constructor;
+    };
+
+    }  // namespace
+
     URLSearchParamsImpl::URLSearchParamsImpl(ada::url_search_params params) : params_(params) {}
 
     URLSearchParamsImpl *URLSearchParamsImpl::GetPointer(v8::Local<v8::Object> object) {
@@ -21,6 +33,28 @@ namespace tns {
             return nullptr;
         }
         return static_cast<URLSearchParamsImpl *>(ptr);
+    }
+
+    void URLSearchParamsImpl::Init(v8::Isolate *isolate,
+                                   v8::Local<v8::ObjectTemplate> globalTemplate) {
+        v8::Local<v8::FunctionTemplate> ctorTmpl = GetCtor(isolate);
+        globalTemplate->Set(ArgConverter::ConvertToV8String(isolate, "URLSearchParams"),
+                            ctorTmpl);
+
+        if (auto *state = RuntimeState::For<URLSearchParamsConstructorState>(isolate)) {
+            state->constructor.Reset(isolate, ctorTmpl);
+        }
+    }
+
+    v8::MaybeLocal<v8::Function> URLSearchParamsImpl::Constructor(
+            v8::Local<v8::Context> context) {
+        v8::Isolate *isolate = v8::Isolate::GetCurrent();
+        auto *state = RuntimeState::For<URLSearchParamsConstructorState>(isolate);
+        if (state == nullptr || state->constructor.IsEmpty()) {
+            isolate->ThrowError("The URLSearchParams constructor is not available in this runtime");
+            return v8::MaybeLocal<v8::Function>();
+        }
+        return state->constructor.Get(isolate)->GetFunction(context);
     }
 
     v8::Local<v8::FunctionTemplate> URLSearchParamsImpl::GetCtor(v8::Isolate *isolate) {
