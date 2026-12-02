@@ -426,9 +426,8 @@ public class Runtime {
         Runtime runtime = com.tns.Runtime.getCurrentRuntime();
         if (runtime != null) {
             return runtime.config.isDebuggable;
-        } else {
-            return false;
         }
+        return staticConfiguration != null && staticConfiguration.isDebuggable;
     }
 
     // Security config
@@ -454,55 +453,15 @@ public class Runtime {
     }
     
     /**
-     * checks against security.remoteModuleAllowlist.
+     * Whether the module loader would fetch `url` as a remote ES module: the
+     * native gate's answer, spelling `url` the way the loader spells the URLs
+     * it fetches.
      */
     public static boolean isRemoteUrlAllowed(String url) {
-        // Debug mode always allows all URLs
-        if (isDebuggable()) {
-            return true;
-        }
-        
-        // Production: first check if remote modules are allowed at all
-        if (!isRemoteModulesAllowed()) {
-            return false;
-        }
-        
-        // Get the allowlist
-        String[] allowlist = getRemoteModuleAllowlist();
-        
-        // If no allowlist is configured, allow all URLs (user explicitly enabled remote modules)
-        if (allowlist == null || allowlist.length == 0) {
-            return true;
-        }
-        
-        // Check if URL matches any allowlist prefix at a URL-component boundary
-        // (exact match, entry ends in '/', or next char is '/', '?', or '#').
-        // This refuses lookalike-host and lookalike-port bypasses.
-        for (String prefix : allowlist) {
-            if (url != null && prefix != null && remoteUrlMatchesAllowlistEntry(url, prefix)) {
-                return true;
-            }
-        }
-        
-        return false;
+        return isRemoteUrlAllowedNative(url);
     }
 
-    private static boolean remoteUrlMatchesAllowlistEntry(String url, String entry) {
-        if (entry.isEmpty() || url.length() < entry.length()) {
-            return false;
-        }
-        if (!url.startsWith(entry)) {
-            return false;
-        }
-        if (url.length() == entry.length()) {
-            return true;
-        }
-        if (entry.charAt(entry.length() - 1) == '/') {
-            return true;
-        }
-        char next = url.charAt(entry.length());
-        return next == '/' || next == '?' || next == '#';
-    }
+    private static native boolean isRemoteUrlAllowedNative(String url);
     
     /**
      * Test/JNI helper: boot-time security.allowRemoteModules (debug always true).
@@ -519,7 +478,8 @@ public class Runtime {
     }
     
     /**
-     * Returns the remote module allowlist as a String array for JNI.
+     * The raw security.remoteModuleAllowlist items for JNI, or null when the
+     * list is not in force. An item that is not a string is a null slot.
      */
     public static String[] getRemoteModuleAllowlist() {
         Runtime runtime = com.tns.Runtime.getCurrentRuntime();
@@ -529,7 +489,7 @@ public class Runtime {
         if (staticConfiguration != null && staticConfiguration.appConfig != null) {
             return staticConfiguration.appConfig.getRemoteModuleAllowlistArray();
         }
-        return new String[0];
+        return null;
     }
 
     private static final int NO_OWNING_RUNTIME = -1;

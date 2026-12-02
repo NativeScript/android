@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "ArgConverter.h"
+#include "ExactUtf8.h"
 #include "JEnv.h"
 // The transport carries canonical keys rather than computing them, but
 // CanonicalizeHttpUrlKey itself reads the calling isolate's canonicalization
@@ -38,7 +39,7 @@ static inline bool StartsWith(const std::string& s, const char* prefix) {
 
 static std::once_flag s_securityConfigInitFlag;
 static bool s_allowRemoteModules = false;
-static std::vector<std::string> s_remoteModuleAllowlist;
+static RemoteModuleAllowlist s_remoteModuleAllowlist;
 static bool s_isDebuggable = false;
 
 static bool RemoteUrlMatchesAllowlistEntry(const std::string& url, const std::string& entry) {
@@ -51,13 +52,31 @@ static bool RemoteUrlMatchesAllowlistEntry(const std::string& url, const std::st
     return next == '/' || next == '?' || next == '#';
 }
 
-std::string NormalizeRemoteModuleAllowlistEntry(const std::string& entry) {
+static std::string NormalizeRemoteModuleAllowlistEntry(const std::string& entry) {
     const std::string url = NormalizeHttpModuleUrl(entry);
     return url.empty() ? entry : url;
 }
 
-bool RemoteUrlMatchesAllowlist(const std::string& url, const std::vector<std::string>& entries) {
-    for (const std::string& entry : entries) {
+RemoteModuleAllowlist RemoteModuleAllowlistFromConfig(
+        const std::optional<std::vector<std::optional<std::string>>>& items) {
+    RemoteModuleAllowlist allowlist;
+    if (!items.has_value() || items->empty()) {
+        return allowlist;
+    }
+    allowlist.inForce = true;
+    for (const std::optional<std::string>& item : *items) {
+        if (item.has_value() && !item->empty()) {
+            allowlist.entries.push_back(NormalizeRemoteModuleAllowlistEntry(*item));
+        }
+    }
+    return allowlist;
+}
+
+bool RemoteUrlAllowedByAllowlist(const std::string& url, const RemoteModuleAllowlist& allowlist) {
+    if (!allowlist.inForce) {
+        return true;
+    }
+    for (const std::string& entry : allowlist.entries) {
         if (RemoteUrlMatchesAllowlistEntry(url, entry)) {
             return true;
         }
@@ -67,6 +86,9 @@ bool RemoteUrlMatchesAllowlist(const std::string& url, const std::vector<std::st
 
 static void InitializeSecurityConfig() {
     std::call_once(s_securityConfigInitFlag, []() {
+        // Remote modules are enabled only after the allowlist was read in
+        // full: a failure part way keeps them disabled rather than enabling
+        // them with a list cut short.
         try {
             JEnv env;
             jclass runtimeClass = env.FindClass("com/tns/Runtime");
@@ -85,36 +107,40 @@ static void InitializeSecurityConfig() {
                 return;
             }
 
+            bool allowRemoteModules = false;
             jmethodID allowRemoteMid =
                     env.GetStaticMethodID(runtimeClass, "isRemoteModulesAllowed", "()Z");
             if (allowRemoteMid != nullptr) {
-                s_allowRemoteModules =
+                allowRemoteModules =
                         env.CallStaticBooleanMethod(runtimeClass, allowRemoteMid) == JNI_TRUE;
             }
 
+            // Null when the list is not in force; a null element stands for an
+            // item that is not a string.
+            std::optional<std::vector<std::optional<std::string>>> items;
             jmethodID getAllowlistMid = env.GetStaticMethodID(
                     runtimeClass, "getRemoteModuleAllowlist", "()[Ljava/lang/String;");
-            if (getAllowlistMid != nullptr) {
-                jobjectArray allowlistArray = static_cast<jobjectArray>(
-                        env.CallStaticObjectMethod(runtimeClass, getAllowlistMid));
-                if (allowlistArray != nullptr) {
-                    jsize len = env.GetArrayLength(allowlistArray);
-                    for (jsize i = 0; i < len; i++) {
-                        jstring jstr =
-                                static_cast<jstring>(env.GetObjectArrayElement(allowlistArray, i));
-                        if (jstr != nullptr) {
-                            const char* str = env.GetStringUTFChars(jstr, nullptr);
-                            if (str != nullptr) {
-                                s_remoteModuleAllowlist.push_back(
-                                        NormalizeRemoteModuleAllowlistEntry(str));
-                                env.ReleaseStringUTFChars(jstr, str);
-                            }
-                            env.DeleteLocalRef(jstr);
-                        }
-                    }
-                    env.DeleteLocalRef(allowlistArray);
-                }
+            if (getAllowlistMid == nullptr) {
+                return;
             }
+            jobjectArray allowlistArray = static_cast<jobjectArray>(
+                    env.CallStaticObjectMethod(runtimeClass, getAllowlistMid));
+            if (allowlistArray != nullptr) {
+                items.emplace();
+                jsize len = env.GetArrayLength(allowlistArray);
+                for (jsize i = 0; i < len; i++) {
+                    jstring jstr =
+                            static_cast<jstring>(env.GetObjectArrayElement(allowlistArray, i));
+                    items->push_back(ToExactUtf8(env, jstr));
+                    if (jstr != nullptr) {
+                        env.DeleteLocalRef(jstr);
+                    }
+                }
+                env.DeleteLocalRef(allowlistArray);
+            }
+
+            s_remoteModuleAllowlist = RemoteModuleAllowlistFromConfig(items);
+            s_allowRemoteModules = allowRemoteModules;
         } catch (...) {
             // Keep defaults (remote modules disabled)
         }
@@ -144,11 +170,7 @@ bool IsRemoteUrlAllowed(const std::string& url) {
         return false;
     }
 
-    if (s_remoteModuleAllowlist.empty()) {
-        return true;
-    }
-
-    return RemoteUrlMatchesAllowlist(url, s_remoteModuleAllowlist);
+    return RemoteUrlAllowedByAllowlist(url, s_remoteModuleAllowlist);
 }
 
 // ─────────────────────────────────────────────────────────────

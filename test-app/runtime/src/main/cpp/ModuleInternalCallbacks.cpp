@@ -18,6 +18,7 @@
 
 #include "ArgConverter.h"
 #include "EventLoop.h"
+#include "ExactUtf8.h"
 #include "HttpLoader.h"
 #include "JEnv.h"
 #include "ModuleInternal.h"
@@ -3782,12 +3783,13 @@ bool BuildNsModuleBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> 
         }
 
         // The release allowlist rule, which debug builds never apply to
-        // fetches. `url` is spelled as the loader spells the URL it fetches
-        // and `entries` as the allowlist is loaded.
+        // fetches. `url` is spelled as the loader spells the URL it fetches,
+        // and `entries` goes through the same loading as the
+        // `security.remoteModuleAllowlist` config array.
         auto allowlistCb = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
             v8::Isolate* iso = info.GetIsolate();
             v8::Local<v8::Context> ctx = iso->GetCurrentContext();
-            std::vector<std::string> entries;
+            std::vector<std::optional<std::string>> entries;
             bool valid = info.Length() >= 2 && info[0]->IsString() && info[1]->IsArray();
             if (valid) {
                 v8::Local<v8::Array> list = info[1].As<v8::Array>();
@@ -3798,8 +3800,7 @@ bool BuildNsModuleBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> 
                     }
                     valid = item->IsString();
                     if (valid) {
-                        entries.push_back(NormalizeRemoteModuleAllowlistEntry(
-                                ArgConverter::ToString(iso, item)));
+                        entries.push_back(ToExactUtf8(iso, item.As<v8::String>()));
                     }
                 }
             }
@@ -3811,8 +3812,8 @@ bool BuildNsModuleBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> 
             }
             const std::string raw = ArgConverter::ToString(iso, info[0]);
             const std::string url = NormalizeHttpModuleUrl(raw);
-            info.GetReturnValue().Set(
-                    RemoteUrlMatchesAllowlist(url.empty() ? raw : url, entries));
+            info.GetReturnValue().Set(RemoteUrlAllowedByAllowlist(
+                    url.empty() ? raw : url, RemoteModuleAllowlistFromConfig(entries)));
         };
         v8::Local<v8::Function> allowlistFn;
         if (!v8::Function::New(context, allowlistCb).ToLocal(&allowlistFn)) {

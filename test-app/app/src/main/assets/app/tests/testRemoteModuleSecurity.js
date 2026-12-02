@@ -110,6 +110,57 @@ describe("Remote Module Security", function() {
         });
     });
     
+    // The config array reaches the native gate raw: AppConfig keeps the list
+    // in force whenever the array has an item, and keeps each string item
+    // exactly as parsed, so the gate alone decides what an item matches.
+    describe("security.remoteModuleAllowlist as read from package.json", function() {
+        function readAllowlist(allowlistJson) {
+            var dir = java.io.File.createTempFile("ns-appconfig", "");
+            dir["delete"]();
+            var appDir = new java.io.File(dir, "app");
+            appDir.mkdirs();
+            var json = '{"security":{"allowRemoteModules":true' +
+                (allowlistJson === undefined ? "" : ',"remoteModuleAllowlist":' + allowlistJson) + "}}";
+            var out = new java.io.FileOutputStream(new java.io.File(appDir, "package.json"));
+            try {
+                out.write(new java.lang.String(json).getBytes("UTF-8"));
+            } finally {
+                out.close();
+            }
+            try {
+                var items = new com.tns.AppConfig(dir).getRemoteModuleAllowlistArray();
+                if (items === null) {
+                    return null;
+                }
+                var result = [];
+                for (var i = 0; i < items.length; i++) {
+                    result.push(items[i]);
+                }
+                return result;
+            } finally {
+                new java.io.File(appDir, "package.json")["delete"]();
+                appDir["delete"]();
+                dir["delete"]();
+            }
+        }
+
+        it("is not in force when absent, not an array, or empty", function() {
+            expect(readAllowlist(undefined)).toBeNull();
+            expect(readAllowlist('"https://cdn.example/"')).toBeNull();
+            expect(readAllowlist("[]")).toBeNull();
+        });
+
+        it("keeps every item, with a null slot for one that is not a string", function() {
+            expect(readAllowlist('[42, null, true, "", "https://cdn.example/"]'))
+                .toEqual([null, null, null, "", "https://cdn.example/"]);
+        });
+
+        it("keeps a string item exactly, U+0000 and lone surrogates included", function() {
+            expect(readAllowlist('["https://cdn.example\\u0000/private/", "\\ud800"]'))
+                .toEqual(["https://cdn.example\u0000/private/", "\ud800"]);
+        });
+    });
+
     describe("URL Allowlist Matching", function() {
         
         it("should match URLs in the allowlist (esm.sh)", function() {
@@ -132,10 +183,10 @@ describe("Remote Module Security", function() {
         });
 
         it("should refuse lookalike-host prefixes at a URL-component boundary (Java helper)", function() {
-            // The Java helper is the production-path twin of the native gate.
-            // Debug still short-circuits to true, so this only asserts the
-            // helper exists and debug bypass still holds; production matching
-            // is covered by the native RemoteUrlMatchesAllowlistEntry logic.
+            // The Java helper answers through the native gate. Debug still
+            // short-circuits to true, so this only asserts the helper exists
+            // and debug bypass still holds; the release rule is covered by
+            // the remoteUrlMatchesAllowlist specs below.
             expect(typeof com.tns.Runtime.isRemoteUrlAllowed).toBe("function");
             expect(com.tns.Runtime.isRemoteUrlAllowed("https://cdn.example.com.attacker.com/x.js")).toBe(true);
         });
@@ -258,6 +309,41 @@ describe("Remote Module Security", function() {
             expectRows("cdn.example/", [
                 ["https://cdn.example/x.js", false],
             ]);
+        });
+
+        function expectLists(url, rows) {
+            rows.forEach(function (row) {
+                var actual = matches(url, row[0]);
+                if (actual === undefined) {
+                    return;
+                }
+                var label = JSON.stringify(row[0]) + " vs " + JSON.stringify(url) + ": ";
+                expect(label + actual).toBe(label + row[1]);
+            });
+        }
+
+        it("allows every URL only when the list is empty", function() {
+            expectLists("https://cdn.example/x.js", [
+                [[], true],
+                [[""], false],
+                [["", "https://cdn.example/"], true],
+                [["", "https://other.example/"], false],
+                [["https://other.example/", "https://cdn.example/lib/"], false],
+            ]);
+        });
+
+        it("lets an item with no exact UTF-8 form match nothing", function() {
+            expectLists("https://cdn.example/x.js", [
+                [["\uD800"], false],
+                [["\uD800", "https://cdn.example/"], true],
+            ]);
+        });
+
+        it("keeps an entry with an embedded U+0000 whole", function() {
+            var entry = "https://cdn.example\u0000/private/";
+            expectLists("https://cdn.example/other.js", [[[entry], false]]);
+            expectLists("https://cdn.example/private/x.js", [[[entry], false]]);
+            expectLists(entry + "x.js", [[[entry], true]]);
         });
 
         it("rejects arguments that are not a URL string and an array of strings", function() {
