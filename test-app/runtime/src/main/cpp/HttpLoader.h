@@ -133,7 +133,8 @@ void SetForcePlatformModuleTransport(bool force);
 // nor writes the cache and sends `Cache-Control: no-cache` and
 // `Pragma: no-cache`, on either transport.
 //
-// Enabled = the setting (app config `moduleHttpCache`, then ns:module
+// Enabled = the setting (app config `moduleHttpCache`, the
+// nativescript-no-module-cache launch option, then ns:module
 // setHttpCacheEnabled) AND no inspector client has the cache disabled.
 bool ModuleHttpCacheEnabled();
 void SetModuleHttpCacheEnabled(bool enabled);

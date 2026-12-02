@@ -547,6 +547,12 @@ public class Runtime {
         return new File(new File(config.rootDir, "cache"), name);
     }
 
+    /** Whether this is the process named after the package rather than another process of the app. */
+    static boolean isMainProcess(String appName) {
+        String process = currentProcessName();
+        return process == null || process.equals(appName);
+    }
+
     // Below API 28, ActivityThread.currentProcessName() (no hidden-API
     // restrictions there) gives the full name. argv[0] is only the fallback:
     // the platform truncates it to the zygote's argument block, so processes

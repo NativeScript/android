@@ -1,12 +1,15 @@
 package com.tns;
 
+import android.util.Log;
+
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 
 /**
  * The HTTP module loader's cache controls on the Java side: the startup state
- * and wiping the cache. The live on/off switch is native (HttpLoader.cpp),
- * which reads {@link #isEnabledAtStartup()} once.
+ * (app config + launch options) and wiping the cache. The live on/off switch
+ * is native (HttpLoader.cpp), which reads {@link #isEnabledAtStartup()} once.
  *
  * Only the OkHttp transport has a cache. Wipes still clear the on-disk
  * directory when OkHttp is absent or its client was never created, since an
@@ -22,6 +25,14 @@ final class ModuleHttpCache {
      */
     static final Object LOCK = new Object();
 
+    // Launch options are files the CLI creates empty in /data/local/tmp, the
+    // convention of <appId>-debugbreak: the app can open such a file but not
+    // delete it, so it consumes an option by writing to it, and only an empty
+    // file is in effect.
+    static final String NO_CACHE_LAUNCH_OPTION = "nativescript-no-module-cache";
+    static final String CLEAR_CACHE_LAUNCH_OPTION = "nativescript-clear-module-cache";
+    private static final File LAUNCH_OPTION_DIR = new File("/data/local/tmp");
+
     private static volatile boolean enabledAtStartup = true;
 
     /** Read through JNI by HttpLoader, once per process. */
@@ -30,11 +41,44 @@ final class ModuleHttpCache {
     }
 
     /**
-     * Applies the app config. Runs once, on the main thread, before the
-     * runtime can fetch anything.
+     * Applies the app config and consumes the launch options. Runs once, on the
+     * main thread, before the runtime can fetch anything: a later read could
+     * consume an option the CLI wrote for the next launch.
      */
     static void readStartupOptions(StaticConfiguration config) {
-        enabledAtStartup = config.appConfig == null || config.appConfig.getModuleHttpCache();
+        boolean enabled = config.appConfig == null || config.appConfig.getModuleHttpCache();
+        // A release app without allowRemoteModules loads no HTTP module, so it
+        // skips looking for launch options at every start.
+        boolean loadsHttpModules = config.isDebuggable
+                || (config.appConfig != null && config.appConfig.getAllowRemoteModules());
+        if (loadsHttpModules && config.appName != null && Runtime.isMainProcess(config.appName)) {
+            if (consumeLaunchOption(config.appName, NO_CACHE_LAUNCH_OPTION)) {
+                enabled = false;
+            }
+            if (consumeLaunchOption(config.appName, CLEAR_CACHE_LAUNCH_OPTION)) {
+                try {
+                    clear();
+                } catch (IOException e) {
+                    Log.w("JS", "HTTP modules: could not clear the module cache at launch: " + e);
+                }
+            }
+        }
+        enabledAtStartup = enabled;
+    }
+
+    private static boolean consumeLaunchOption(String appName, String option) {
+        File file = new File(LAUNCH_OPTION_DIR, appName + "-" + option);
+        if (!file.isFile() || file.length() != 0) {
+            return false;
+        }
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write('1');
+        } catch (IOException | SecurityException e) {
+            // Applied anyway; it stays in effect at later launches until the
+            // CLI removes or rewrites the file.
+            Log.w("JS", "HTTP modules: could not consume launch option " + file + ": " + e);
+        }
+        return true;
     }
 
     /** Wipes the whole module cache. Durable once this returns. */

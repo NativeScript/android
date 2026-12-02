@@ -1051,11 +1051,15 @@ The cache is **on** unless something turns it off:
 | control | effect |
 |---|---|
 | app config `"moduleHttpCache": false` (top level, next to `security`) | the process starts with the cache off |
+| launch option `--nativescript-no-module-cache` | this launch starts with the cache off |
+| launch option `--nativescript-clear-module-cache` | wipes the cache before the launch's first fetch |
 | `setHttpCacheEnabled(enabled)` from `ns:module` | turns it on or off from then on |
 | `clearHttpCache()` from `ns:module` | wipes it |
 
-The app config is read once per process; a `moduleHttpCache` that is not a
-boolean logs a warning and leaves the cache on. `setHttpCacheEnabled` and
+The app config and the launch options are read once per process, at startup;
+a `moduleHttpCache` that is not a boolean logs a warning and leaves the cache
+on. The process starts with the cache off when either the app config or the
+launch option says so; `setHttpCacheEnabled` overrides both from then on. `setHttpCacheEnabled` and
 `clearHttpCache` exist in debug and release builds.
 
 While the cache is off, a module fetch neither reads from nor writes to it,
@@ -1072,6 +1076,24 @@ killed right after the call. Without OkHttp, or before the loader's OkHttp
 client exists, it deletes the cache directory's contents, so it also clears
 what an earlier run stored. It does not touch the module registry: a module
 already loaded stays loaded until `invalidateModules` evicts it.
+
+On Android a launch option is a file in `/data/local/tmp`, named after the
+application id, that the CLI creates **empty** before it starts the app, the
+way it requests `--debug-brk` with `<appId>-debugbreak`:
+
+```sh
+adb shell "cat /dev/null > /data/local/tmp/<appId>-nativescript-no-module-cache"
+adb shell "cat /dev/null > /data/local/tmp/<appId>-nativescript-clear-module-cache"
+adb shell am start -n <appId>/<activity>
+```
+
+Only an empty file is in effect. The runtime consumes it at startup by
+writing to it (an app cannot delete a file there), so it applies to one launch
+and the CLI recreates it for the next. When the write fails the option still
+applies, and keeps applying until the file is removed. Only the app's default
+process reads the options, in debug builds and in release builds that set
+`security.allowRemoteModules`; other release builds load no HTTP module and
+never look.
 
 ### Fetch concurrency
 
