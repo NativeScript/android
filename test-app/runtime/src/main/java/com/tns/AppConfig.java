@@ -56,6 +56,11 @@ class AppConfig {
     // Items are kept raw: the native gate decides what each one matches.
     private String[] remoteModuleAllowlist = null;
 
+    private final static String ModuleFetchConcurrencyKey = "moduleFetchConcurrency";
+    private final static int MaxModuleFetchConcurrency = 64;
+    // { loopback, remote }; 0 leaves the runtime's default for that host class.
+    private final int[] moduleFetchConcurrency = {0, 0};
+
     public AppConfig(File appDir) {
         values = makeDefaultOptions();
         File packageInfo = new File(appDir, "/app/package.json");
@@ -118,6 +123,11 @@ class AppConfig {
                 }
                 if (rootObject.has(AndroidKey)) {
                     JSONObject androidObject = rootObject.getJSONObject(AndroidKey);
+                    // First, and never throwing: a malformed key further down
+                    // ends the whole read.
+                    if (androidObject.has(ModuleFetchConcurrencyKey)) {
+                        readModuleFetchConcurrency(androidObject.opt(ModuleFetchConcurrencyKey));
+                    }
                     if (androidObject.has(KnownKeys.V8FlagsKey.getName())) {
                         values[KnownKeys.V8FlagsKey.ordinal()] = androidObject.getString(KnownKeys.V8FlagsKey.getName());
                     }
@@ -192,6 +202,46 @@ class AppConfig {
                 Log.w("JS", String.format("Unknown wrapperLifetime scope %s; using \"extended\".", JSONObject.quote(String.valueOf(scope))));
             }
         }
+    }
+
+    private void readModuleFetchConcurrency(Object config) {
+        if (!(config instanceof JSONObject)) {
+            Log.w("JS", "android.moduleFetchConcurrency must be an object like { \"loopback\": 6, \"remote\": 32 }; using the defaults.");
+            return;
+        }
+        JSONObject object = (JSONObject) config;
+        moduleFetchConcurrency[0] = readModuleFetchConcurrencyValue(object, "loopback");
+        moduleFetchConcurrency[1] = readModuleFetchConcurrencyValue(object, "remote");
+    }
+
+    private static int readModuleFetchConcurrencyValue(JSONObject object, String key) {
+        if (!object.has(key)) {
+            return 0;
+        }
+        Object value = object.opt(key);
+        long count = 0;
+        if (value instanceof Integer || value instanceof Long) {
+            count = ((Number) value).longValue();
+        } else if (value instanceof Number) {
+            double d = ((Number) value).doubleValue();
+            if (d == Math.rint(d) && !Double.isInfinite(d)) {
+                count = (long) d;
+            }
+        }
+        if (count <= 0) {
+            Log.w("JS", String.format("android.moduleFetchConcurrency.%s must be a positive integer, not %s; using the default.", key, JSONObject.quote(String.valueOf(value))));
+            return 0;
+        }
+        if (count > MaxModuleFetchConcurrency) {
+            Log.w("JS", String.format("android.moduleFetchConcurrency.%s is %d; using the maximum, %d.", key, count, MaxModuleFetchConcurrency));
+            return MaxModuleFetchConcurrency;
+        }
+        return (int) count;
+    }
+
+    /** { loopback, remote }, each 0 when not configured. */
+    public int[] getModuleFetchConcurrency() {
+        return moduleFetchConcurrency.clone();
     }
 
     public String getWrapperLifetimeMode() {

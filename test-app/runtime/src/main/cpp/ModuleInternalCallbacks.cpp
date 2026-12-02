@@ -4358,6 +4358,31 @@ void GetLoadedModuleUrlsCallback(const v8::FunctionCallbackInfo<v8::Value>& info
     }
 }
 
+// Debug-only: how the loader would fetch `url` — its host class and that
+// class's concurrency cap.
+void HttpFetchDiagnosticsCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    v8::Isolate* isolate = info.GetIsolate();
+    v8::Local<v8::Context> context = isolate->GetCurrentContext();
+    if (info.Length() < 1 || !info[0]->IsString()) {
+        isolate->ThrowException(v8::Exception::TypeError(
+                ToV8String(isolate, "httpFetchDiagnostics expects a URL string")));
+        return;
+    }
+    const ModuleFetchHostClass hostClass =
+            ModuleFetchHostClassOf(ArgConverter::ToString(isolate, info[0]));
+    v8::Local<v8::Object> result = v8::Object::New(isolate);
+    if (!result->CreateDataProperty(context, ToV8String(isolate, "hostClass"),
+                                    ToV8String(isolate, ModuleFetchHostClassName(hostClass)))
+                 .FromMaybe(false) ||
+        !result->CreateDataProperty(
+                        context, ToV8String(isolate, "concurrency"),
+                        v8::Number::New(isolate, (double) ModuleFetchConcurrency(hostClass)))
+                 .FromMaybe(false)) {
+        return;
+    }
+    info.GetReturnValue().Set(result);
+}
+
 }  // namespace
 
 bool BuildNsModuleBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> binding) {
@@ -4373,6 +4398,9 @@ bool BuildNsModuleBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> 
     }
 
     if (IsDebuggable()) {
+        InstallDevFunction(isolate, context, binding, "httpFetchDiagnostics",
+                           HttpFetchDiagnosticsCallback);
+
         auto canonicalizeCb = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
             v8::Isolate* iso = info.GetIsolate();
             try {

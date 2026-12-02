@@ -492,6 +492,21 @@ public class Runtime {
         return null;
     }
 
+    /**
+     * android.moduleFetchConcurrency for JNI: { loopback, remote }, each 0 when
+     * the app config leaves that host class at the runtime's default.
+     */
+    public static int[] getModuleFetchConcurrency() {
+        Runtime runtime = com.tns.Runtime.getCurrentRuntime();
+        if (runtime != null && runtime.config != null && runtime.config.appConfig != null) {
+            return runtime.config.appConfig.getModuleFetchConcurrency();
+        }
+        if (staticConfiguration != null && staticConfiguration.appConfig != null) {
+            return staticConfiguration.appConfig.getModuleFetchConcurrency();
+        }
+        return new int[] {0, 0};
+    }
+
     private static final int NO_OWNING_RUNTIME = -1;
 
     /*

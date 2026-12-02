@@ -515,8 +515,12 @@ otherwise, and `streamedCompileStats()`, which returns process-wide counts of
 how HTTP module bodies large enough for a background compile were compiled
 (`finalized`, `discarded` after another walk registered the same key first,
 `fellBack` to the JS thread), the background compiles `running` now, and the
-isolate teardowns that waited one out (`teardownWaits`); release builds omit
-all three. Missing members are simply absent — never
+isolate teardowns that waited one out (`teardownWaits`), and
+`httpFetchDiagnostics(url)`, which returns how the loader would fetch `url`:
+its `hostClass` (`"loopback"` or `"remote"`, see
+[Fetch concurrency](#fetch-concurrency)) and that class's `concurrency`, and
+throws `httpFetchDiagnostics expects a URL string` otherwise; release builds
+omit all four. Missing members are simply absent — never
 present-but-throwing — so feature checks work. The module is registered in
 every build: the security boundary for remote module loading sits at the
 network layer (`security.allowRemoteModules` in nativescript.config, enforced
@@ -1005,6 +1009,40 @@ The request they cause is an ordinary one.
 On Android, module fetches use `HttpURLConnection` with caching turned off: a
 `ResponseCache` the app installs is neither read nor written, and every module
 request reaches the origin.
+
+### Fetch concurrency
+
+The module-graph walk fetches modules concurrently, up to a cap shared by
+every isolate in the process. The cap depends on the module URL's host:
+
+| host class | hosts | default |
+|---|---|---|
+| `loopback` | `127.0.0.1`, `[::1]`, `localhost`, and the emulator host aliases `10.0.2.2` (Android Emulator) and `10.0.3.2` (Genymotion) | 6 |
+| `remote` | any other | 32 |
+
+A loopback host on a device or emulator is almost always an `adb reverse`
+tunnel (the Vite plugin sets one up for both), and adbd's listener overflows
+when too many connections open at once; each overflow costs the client about
+a second of SYN retry. The emulator host aliases go through the emulator's
+NAT, which loads large graphs faster with few connections. A remote host is bound by its round trip instead, so
+more fetches in flight load a graph faster. Fetches over the cap wait in a
+queue for their class, and that wait counts against the graph walk's fetch
+deadline.
+
+An app can override either value in its app config:
+
+```json
+{
+  "android": {
+    "moduleFetchConcurrency": { "loopback": 6, "remote": 32 }
+  }
+}
+```
+
+Both keys are optional. Each must be a positive integer; a larger value than
+64 is clamped to 64. Anything else (a non-object `moduleFetchConcurrency`, a
+non-integer, zero or a negative number) logs a warning and keeps the default.
+The values are read once, at the first module fetch.
 
 ### App entries and bootstraps
 

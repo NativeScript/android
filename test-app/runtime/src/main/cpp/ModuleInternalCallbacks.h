@@ -285,6 +285,8 @@ void SetCanonicalizationConfig(CanonicalizationConfig config);
 //   - streamedCompileStats()          (debug builds only; test diagnostic:
 //                                      process-wide counts of the paths large
 //                                      HTTP module bodies took)
+//   - httpFetchDiagnostics(url)       (debug builds only; test diagnostic:
+//                                      the fetch's host class and cap)
 //
 // Worker teardown across HMR cycles is userland: the dev client intercepts
 // the global `Worker` constructor and terminates tracked instances

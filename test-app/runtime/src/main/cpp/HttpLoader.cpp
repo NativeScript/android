@@ -816,6 +816,98 @@ static bool PerformHttpFetchOnceSync(const std::string& url, int timeoutMs, std:
     }
 }
 
+// ── Fetch concurrency ────────────────────────────────────────
+
+// The defaults per host class (see ModuleFetchHostClass). adbd's reverse
+// listener has a backlog of 4, so a burst of new connections overflows it, and
+// each overflow costs the client a 1 s SYN retry. Remote hosts are
+// bound by their round trip, so more fetches in flight load faster.
+static constexpr size_t kLoopbackModuleFetchConcurrency = 6;
+static constexpr size_t kRemoteModuleFetchConcurrency = 32;
+
+static std::once_flag s_fetchConcurrencyInitFlag;
+// 0 = not configured.
+static size_t s_configuredLoopbackConcurrency = 0;
+static size_t s_configuredRemoteConcurrency = 0;
+
+static void InitializeFetchConcurrencyConfig() {
+    std::call_once(s_fetchConcurrencyInitFlag, []() {
+        try {
+            JEnv env;
+            jclass runtimeClass = env.FindClass("com/tns/Runtime");
+            if (runtimeClass == nullptr) {
+                return;
+            }
+            jmethodID getter =
+                    env.GetStaticMethodID(runtimeClass, "getModuleFetchConcurrency", "()[I");
+            if (getter == nullptr) {
+                return;
+            }
+            jintArray values =
+                    static_cast<jintArray>(env.CallStaticObjectMethod(runtimeClass, getter));
+            if (values == nullptr) {
+                return;
+            }
+            if (env.GetArrayLength(values) == 2) {
+                jint pair[2] = {0, 0};
+                env.GetIntArrayRegion(values, 0, 2, pair);
+                s_configuredLoopbackConcurrency = pair[0] > 0 ? static_cast<size_t>(pair[0]) : 0;
+                s_configuredRemoteConcurrency = pair[1] > 0 ? static_cast<size_t>(pair[1]) : 0;
+            }
+            env.DeleteLocalRef(values);
+        } catch (...) {
+            // Keep the defaults.
+        }
+    });
+}
+
+static std::string LowercaseHostOf(const std::string& url) {
+    const size_t schemeEnd = url.find("://");
+    if (schemeEnd == std::string::npos) return "";
+    const size_t start = schemeEnd + 3;
+    const size_t end = url.find_first_of("/?#", start);
+    std::string authority =
+            url.substr(start, end == std::string::npos ? std::string::npos : end - start);
+    const size_t at = authority.rfind('@');
+    if (at != std::string::npos) authority.erase(0, at + 1);
+    std::string host;
+    if (!authority.empty() && authority[0] == '[') {
+        const size_t close = authority.find(']');
+        host = close == std::string::npos ? authority : authority.substr(0, close + 1);
+    } else {
+        host = authority.substr(0, authority.find(':'));
+    }
+    for (char& c : host) {
+        c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    }
+    return host;
+}
+
+ModuleFetchHostClass ModuleFetchHostClassOf(const std::string& url) {
+    const std::string host = LowercaseHostOf(url);
+    // 10.0.2.2 and 10.0.3.2 are the development machine as seen from the
+    // Android emulator and Genymotion.
+    if (host == "127.0.0.1" || host == "[::1]" || host == "localhost" || host == "10.0.2.2" ||
+        host == "10.0.3.2") {
+        return ModuleFetchHostClass::kLoopback;
+    }
+    return ModuleFetchHostClass::kRemote;
+}
+
+const char* ModuleFetchHostClassName(ModuleFetchHostClass hostClass) {
+    return hostClass == ModuleFetchHostClass::kLoopback ? "loopback" : "remote";
+}
+
+size_t ModuleFetchConcurrency(ModuleFetchHostClass hostClass) {
+    InitializeFetchConcurrencyConfig();
+    if (hostClass == ModuleFetchHostClass::kLoopback) {
+        return s_configuredLoopbackConcurrency > 0 ? s_configuredLoopbackConcurrency
+                                                   : kLoopbackModuleFetchConcurrency;
+    }
+    return s_configuredRemoteConcurrency > 0 ? s_configuredRemoteConcurrency
+                                             : kRemoteModuleFetchConcurrency;
+}
+
 // ── Bounded async fetch ──────────────────────────────────────
 //
 // One module fetch, with everything the fetch thread needs; nothing here
@@ -824,6 +916,7 @@ namespace {
 
 struct ModuleFetchJob {
     std::string url;
+    ModuleFetchHostClass hostClass;
     ModuleFetchDeadline deadline;
     std::function<void(ModuleFetchResult)> completion;
 };
@@ -845,13 +938,18 @@ bool RetryFitsDeadline(const ModuleFetchDeadline& deadline) {
     return !deadline || *deadline - std::chrono::steady_clock::now() > kModuleFetchRetryDelay;
 }
 
-// See the cap's rationale in HttpLoader.h. 16 matches iOS's
-// HTTPMaximumConnectionsPerHost.
-constexpr size_t kMaxConcurrentModuleFetches = 16;
+// One queue and thread count per ModuleFetchHostClass, all under one mutex.
+struct ModuleFetchLane {
+    std::deque<ModuleFetchJob> queue;
+    size_t threadCount = 0;
+};
 
 std::mutex g_fetchQueueMutex;
-std::deque<ModuleFetchJob> g_fetchQueue;
-size_t g_fetchThreadCount = 0;
+ModuleFetchLane g_fetchLanes[2];
+
+ModuleFetchLane& LaneFor(ModuleFetchHostClass hostClass) {
+    return g_fetchLanes[hostClass == ModuleFetchHostClass::kLoopback ? 0 : 1];
+}
 
 void RunModuleFetchJob(const ModuleFetchJob& job) {
     // Nothing may escape this function: it runs at the top of a detached
@@ -959,16 +1057,17 @@ void ModuleFetchThreadMain(ModuleFetchJob job) {
         }
     } detachGuard{jvm, attachedHere};
 
+    ModuleFetchLane& lane = LaneFor(job.hostClass);
     for (;;) {
         RunModuleFetchJob(job);
 
         std::lock_guard<std::mutex> lock(g_fetchQueueMutex);
-        if (g_fetchQueue.empty()) {
-            g_fetchThreadCount--;
+        if (lane.queue.empty()) {
+            lane.threadCount--;
             return;
         }
-        job = std::move(g_fetchQueue.front());
-        g_fetchQueue.pop_front();
+        job = std::move(lane.queue.front());
+        lane.queue.pop_front();
     }
 }
 
@@ -987,14 +1086,18 @@ void FetchModuleBodyAsync(const std::string& url, ModuleFetchDeadline fetchDeadl
         return;
     }
 
-    ModuleFetchJob job{url, fetchDeadline, std::move(completion)};
+    const ModuleFetchHostClass hostClass = ModuleFetchHostClassOf(url);
+    // Outside the lock: the first call reads the app config over JNI.
+    const size_t cap = ModuleFetchConcurrency(hostClass);
+    ModuleFetchLane& lane = LaneFor(hostClass);
+    ModuleFetchJob job{url, hostClass, fetchDeadline, std::move(completion)};
     {
         std::lock_guard<std::mutex> lock(g_fetchQueueMutex);
-        if (g_fetchThreadCount >= kMaxConcurrentModuleFetches) {
-            g_fetchQueue.push_back(std::move(job));
+        if (lane.threadCount >= cap) {
+            lane.queue.push_back(std::move(job));
             return;
         }
-        g_fetchThreadCount++;
+        lane.threadCount++;
     }
 
     // Copied, not moved: a throwing std::thread constructor leaves its
@@ -1012,9 +1115,9 @@ void FetchModuleBodyAsync(const std::string& url, ModuleFetchDeadline fetchDeadl
     std::deque<ModuleFetchJob> orphaned;
     {
         std::lock_guard<std::mutex> lock(g_fetchQueueMutex);
-        g_fetchThreadCount--;
-        if (g_fetchThreadCount == 0) {
-            orphaned.swap(g_fetchQueue);
+        lane.threadCount--;
+        if (lane.threadCount == 0) {
+            orphaned.swap(lane.queue);
         }
     }
 

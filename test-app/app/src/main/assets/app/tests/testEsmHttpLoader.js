@@ -1379,6 +1379,58 @@ describe("HTTP ESM Loader", function () {
             });
         });
 
+        // package.json sets android.moduleFetchConcurrency to { "remote": 24 },
+        // so the loopback cap is the built-in default and the remote one is
+        // the app's override.
+        describe("fetch concurrency", function () {
+            useHttpTimeout();
+
+            var nsModule = require("ns:module");
+            var server = com.tns.tests.ModuleTestServer;
+
+            it("classifies loopback hosts apart from every other host", function () {
+                [origin + "/esm/a.mjs", "http://localhost:5173/a.mjs",
+                 "http://[::1]:5173/a.mjs", "HTTP://LocalHost/a.mjs",
+                 "http://user@127.0.0.1:5173/a.mjs", "http://10.0.2.2:5173/a.mjs",
+                 "http://10.0.3.2:5173/a.mjs"].forEach(function (url) {
+                    expect(nsModule.httpFetchDiagnostics(url).hostClass).toBe("loopback");
+                });
+                ["http://10.0.2.3:5173/a.mjs", "http://192.168.1.20:5173/a.mjs",
+                 "https://esm.sh/a.mjs", "http://localhost.example.com/a.mjs",
+                 "http://127.0.0.1.example.com/a.mjs"].forEach(function (url) {
+                    expect(nsModule.httpFetchDiagnostics(url).hostClass).toBe("remote");
+                });
+            });
+
+            it("caps each host class at its default unless the app config overrides it", function () {
+                expect(nsModule.httpFetchDiagnostics(origin + "/esm/a.mjs").concurrency).toBe(6);
+                expect(nsModule.httpFetchDiagnostics("https://esm.sh/a.mjs").concurrency).toBe(24);
+            });
+
+            it("rejects a non-string URL", function () {
+                expect(function () {
+                    nsModule.httpFetchDiagnostics(42);
+                }).toThrowError(TypeError, "httpFetchDiagnostics expects a URL string");
+            });
+
+            it("never has more loopback fetches in flight than the loopback cap", function (done) {
+                var cap = nsModule.httpFetchDiagnostics(origin + "/esm/a.mjs").concurrency;
+                var imports = [];
+                server.resetPeakConcurrentRequests();
+                for (var i = 0; i < cap * 2 + 2; i++) {
+                    imports.push(import(origin + "/esm/concurrency.mjs?k=cap-" + i + "&delayMs=300"));
+                }
+                Promise.all(imports).then(function () {
+                    var peak = server.peakConcurrentRequests();
+                    expect(peak).toBeGreaterThan(1);
+                    expect(peak).not.toBeGreaterThan(cap);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+        });
+
         describe("volatile patterns", function () {
             useHttpTimeout();
 

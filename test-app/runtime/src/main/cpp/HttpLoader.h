@@ -106,15 +106,32 @@ using ModuleFetchDeadline = std::optional<std::chrono::steady_clock::time_point>
 // `completion(result)` is invoked exactly once, on an arbitrary thread —
 // callers must hop to their JS thread before touching V8.
 //
-// Concurrency is capped (kMaxConcurrentModuleFetches). iOS gets the same cap
-// per host from NSURLSession; here it is process-wide, because the fetch
-// threads are a process resource and a dev session's modules all come from
-// one origin anyway. Over the cap the request is queued and picked up by a
-// fetch thread as one frees — the CALLER never blocks, so this stays safe to
-// call from the JS thread.
+// Concurrency is capped per host class (ModuleFetchConcurrency), process-wide
+// rather than per host as NSURLSession does on iOS: the fetch threads are a
+// process resource, and a dev session's modules all come from one origin. Over
+// the cap the request is queued and picked up by a fetch thread of its class
+// as one frees — the CALLER never blocks, so this stays safe to call from the
+// JS thread.
 void FetchModuleBodyAsync(
     const std::string& url, ModuleFetchDeadline fetchDeadline,
     std::function<void(ModuleFetchResult result)> completion);
+
+// Which concurrency cap a module URL's fetches share.
+//   kLoopback: the host is 127.0.0.1, [::1] or localhost. On a device that
+//     is almost always `adb reverse`, whose listener overflows under a burst
+//     of connects; every overflow costs the client a ~1 s SYN retry.
+//   kRemote: any other host, where a fetch is bound by its round trip and
+//     more connections in flight hide more of it.
+enum class ModuleFetchHostClass { kLoopback, kRemote };
+
+ModuleFetchHostClass ModuleFetchHostClassOf(const std::string& url);
+
+const char* ModuleFetchHostClassName(ModuleFetchHostClass hostClass);
+
+// How many fetches of `hostClass` run at once: `android.moduleFetchConcurrency`
+// from the app config when set (validated by AppConfig.java), otherwise the
+// built-in default for the class. Read from the config once per process.
+size_t ModuleFetchConcurrency(ModuleFetchHostClass hostClass);
 
 // ─────────────────────────────────────────────────────────────
 // Remote-module security gate
