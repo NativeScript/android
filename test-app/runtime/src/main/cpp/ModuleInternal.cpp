@@ -1443,12 +1443,14 @@ EntryEvaluationState ModuleInternal::PollEntryEvaluation(Isolate* isolate, const
 Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& path,
                                           const ModuleEvaluationOptions& options) {
     auto context = isolate->GetCurrentContext();
-    const bool isHttpModule = IsHttpModulePath(path);
+    const std::string httpUrl = NormalizeHttpModuleUrl(path);
+    const bool isHttpModule = !httpUrl.empty();
     // The key the resolver would derive for this same module as someone's
     // dependency. Keying the root by anything else mints a second identity for
     // one file, so a cycle back to the root would not terminate on its entry.
-    const std::string canonicalPath = CanonicalizeRegistryKey(path);
-    const std::string requestPath = isHttpModule ? NormalizeHttpModuleUrl(path) : canonicalPath;
+    const std::string canonicalPath = isHttpModule ? CanonicalizeNormalizedHttpUrlKey(httpUrl)
+                                                   : CanonicalizeRegistryKey(path);
+    const std::string requestPath = isHttpModule ? httpUrl : canonicalPath;
 
     auto logPhase = [&canonicalPath](const char* phase, const char* status,
                                      const char* classification = "", const char* extra = "") {

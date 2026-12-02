@@ -124,6 +124,8 @@ v8::MaybeLocal<v8::Module> GetOrCreateRequireFacade(
 
 // Authoritative HTTP URL loader for dev-served ESM. This compiles and
 // registers the module under its canonical URL key without evaluating it.
+// `requestedUrl` must be spelled by NormalizeHttpModuleUrl: it is fetched as is
+// and its key derives from it without spelling it again.
 // Returns empty with a V8 exception scheduled on `isolate` — the fetch
 // classifier's reason, or the compile error — so a caller that is not a V8
 // resolve callback must consume it through its own TryCatch and route the text

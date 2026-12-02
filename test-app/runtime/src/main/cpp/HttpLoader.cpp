@@ -156,9 +156,10 @@ bool IsRemoteUrlAllowed(const std::string& url) {
 
 std::string CanonicalizeHttpUrlKey(const std::string& url) {
     const std::string normalizedUrl = NormalizeHttpModuleUrl(url);
-    if (normalizedUrl.empty()) {
-        return url;
-    }
+    return normalizedUrl.empty() ? url : CanonicalizeNormalizedHttpUrlKey(normalizedUrl);
+}
+
+std::string CanonicalizeNormalizedHttpUrlKey(const std::string& normalizedUrl) {
     size_t hashPos = normalizedUrl.find('#');
     std::string noHash =
             (hashPos == std::string::npos) ? normalizedUrl : normalizedUrl.substr(0, hashPos);
