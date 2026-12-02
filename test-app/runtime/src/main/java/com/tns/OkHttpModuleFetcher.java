@@ -71,14 +71,15 @@ final class OkHttpModuleFetcher {
     }
 
     /**
-     * Empties the client's cache, or only its entries for {@code origin}
-     * (see {@link ModuleHttpCache#originOf}) when that is not null. False when
-     * there is no client yet, or no cache to clear through it; the caller then
-     * deletes the files itself. Call under {@link ModuleHttpCache#LOCK}.
+     * Empties the client's cache, or only its entries with the same scheme, host
+     * and port as {@code sameOriginAs} when that is not null. False when there is
+     * no client yet, no cache to clear through it, or {@code sameOriginAs} is not
+     * an HTTP URL; the caller then deletes the files itself. Call under
+     * {@link ModuleHttpCache#LOCK}.
      */
-    static boolean clearClientCache(String origin) throws IOException {
+    static boolean clearClientCache(String sameOriginAs) throws IOException {
         try {
-            return Client.clearCache(origin);
+            return Client.clearCache(sameOriginAs);
         } catch (LinkageError e) {
             available = false;
             return false;
@@ -123,10 +124,19 @@ final class OkHttpModuleFetcher {
             clientTimeoutMs = timeoutMs;
         }
 
-        static boolean clearCache(String origin) throws IOException {
+        static boolean clearCache(String sameOriginAs) throws IOException {
             okhttp3.Cache cache = client != null ? ((okhttp3.OkHttpClient) client).cache() : null;
             if (cache == null) {
                 return false;
+            }
+            // Cache keys are HttpUrl strings, which can hold characters
+            // java.net.URI rejects, such as a raw | in the query.
+            okhttp3.HttpUrl origin = null;
+            if (sameOriginAs != null) {
+                origin = okhttp3.HttpUrl.parse(sameOriginAs);
+                if (origin == null) {
+                    return false;
+                }
             }
             // Removing an entry deletes its files at once, so the wipe outlives
             // a process kill; the flush also persists the journal's record of it.
@@ -134,7 +144,10 @@ final class OkHttpModuleFetcher {
                 cache.evictAll();
             } else {
                 for (java.util.Iterator<String> urls = cache.urls(); urls.hasNext(); ) {
-                    if (origin.equals(ModuleHttpCache.originOf(urls.next()))) {
+                    okhttp3.HttpUrl entry = okhttp3.HttpUrl.parse(urls.next());
+                    if (entry != null && entry.port() == origin.port()
+                            && entry.scheme().equals(origin.scheme())
+                            && entry.host().equals(origin.host())) {
                         urls.remove();
                     }
                 }

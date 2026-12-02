@@ -1718,34 +1718,51 @@ describe("HTTP ESM Loader", function () {
                     return import(url);
                 }
 
+                // Caches `kept` from another origin and `cleared` from the
+                // carrier's, imports the carrier, then re-imports all three:
+                // only `cleared` and the carrier reach the server again.
+                function expectCarrierClearsItsOrigin(kept, cleared, carrier, done) {
+                    Promise.all([import(localhostOrigin + kept), import(origin + cleared)]).then(function () {
+                        return import(origin + carrier);
+                    }).then(function () {
+                        return reimportFrom(origin, cleared);
+                    }).then(function () {
+                        return reimportFrom(localhostOrigin, kept);
+                    }).then(function () {
+                        return reimportFrom(origin, carrier);
+                    }).then(function () {
+                        return Promise.all([requestStats(cleared), requestStats(kept),
+                                            requestStats(carrier)]);
+                    }).then(function (stats) {
+                        expect(stats[0].count).toBe(2);
+                        expect(stats[1].count).toBe(1);
+                        expect(stats[2].count).toBe(2);
+                        done();
+                    }).catch(function (error) {
+                        reportRejection(error, done);
+                    });
+                }
+
                 ['"cache"', '"*"'].forEach(function (types) {
                     it("with " + types + " clears its origin's entries and its own", function (done) {
                         requireOkHttp();
                         var tag = runTag + "-" + (types === '"*"' ? "star" : "cache");
-                        var kept = "/esm/cached.mjs?k=csd-other-origin-" + tag;
-                        var cleared = "/esm/cached.mjs?k=csd-same-origin-" + tag;
-                        var carrier = "/esm/clear-site-data.mjs?k=csd-" + tag +
-                                      "&types=" + encodeURIComponent(types);
-                        Promise.all([import(localhostOrigin + kept), import(origin + cleared)]).then(function () {
-                            return import(origin + carrier);
-                        }).then(function () {
-                            return reimportFrom(origin, cleared);
-                        }).then(function () {
-                            return reimportFrom(localhostOrigin, kept);
-                        }).then(function () {
-                            return reimportFrom(origin, carrier);
-                        }).then(function () {
-                            return Promise.all([requestStats(cleared), requestStats(kept),
-                                                requestStats(carrier)]);
-                        }).then(function (stats) {
-                            expect(stats[0].count).toBe(2);
-                            expect(stats[1].count).toBe(1);
-                            expect(stats[2].count).toBe(2);
-                            done();
-                        }).catch(function (error) {
-                            reportRejection(error, done);
-                        });
+                        expectCarrierClearsItsOrigin("/esm/cached.mjs?k=csd-other-origin-" + tag,
+                                                     "/esm/cached.mjs?k=csd-same-origin-" + tag,
+                                                     "/esm/clear-site-data.mjs?k=csd-" + tag +
+                                                     "&types=" + encodeURIComponent(types),
+                                                     done);
                     });
+                });
+
+                // OkHttp keeps a raw | in a query, which java.net.URI rejects.
+                it("matches origins of URLs with a raw | in the query", function (done) {
+                    requireOkHttp();
+                    var tag = runTag + "-pipe";
+                    expectCarrierClearsItsOrigin("/esm/cached.mjs?k=csd-pipe-other-origin|" + tag,
+                                                 "/esm/cached.mjs?k=csd-pipe-same-origin|" + tag,
+                                                 "/esm/clear-site-data.mjs?k=csd-pipe|" + tag,
+                                                 done);
                 });
 
                 it("ignores an unquoted type", function (done) {

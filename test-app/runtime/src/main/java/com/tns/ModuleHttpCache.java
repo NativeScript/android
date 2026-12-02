@@ -6,10 +6,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.HttpURLConnection;
-import java.net.URI;
-import java.net.URISyntaxException;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -106,10 +103,8 @@ final class ModuleHttpCache {
      * when there is no open cache to pick one origin's entries from.
      */
     static void clearOrigin(String url) throws IOException {
-        String origin = originOf(url);
         synchronized (LOCK) {
-            if (origin != null && OkHttpModuleFetcher.isAvailable()
-                    && OkHttpModuleFetcher.clearClientCache(origin)) {
+            if (OkHttpModuleFetcher.isAvailable() && OkHttpModuleFetcher.clearClientCache(url)) {
                 return;
             }
             clear();
@@ -167,26 +162,6 @@ final class ModuleHttpCache {
             }
         }
         return false;
-    }
-
-    /** "scheme://host:port", the port spelled out even when it is the default, or null. */
-    static String originOf(String url) {
-        try {
-            URI uri = new URI(url);
-            String scheme = uri.getScheme();
-            String host = uri.getHost();
-            if (scheme == null || host == null) {
-                return null;
-            }
-            scheme = scheme.toLowerCase(Locale.ROOT);
-            int port = uri.getPort();
-            if (port < 0) {
-                port = "https".equals(scheme) ? 443 : "http".equals(scheme) ? 80 : -1;
-            }
-            return scheme + "://" + host.toLowerCase(Locale.ROOT) + ":" + port;
-        } catch (URISyntaxException e) {
-            return null;
-        }
     }
 
     private static void deleteContents(File dir) throws IOException {
