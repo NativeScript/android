@@ -288,3 +288,180 @@ describe("import() resolution table", function () {
         });
     });
 });
+
+// A file module's query is part of its identity, as in browsers and Node; its
+// fragment is not, as for an http(s) module here.
+describe("file module instances per query", function () {
+    var nsModule = require("ns:module");
+    var dir = "~/esm/query-identity/";
+    var appRoot = __dirname.slice(0, __dirname.length - "/tests".length);
+    var urlBase = "file://" + appRoot + "/esm/query-identity/";
+
+    function evaluations(url) {
+        var counts = globalThis.__queryIdentityEvaluations || {};
+        return counts[url] || 0;
+    }
+
+    function load(spec) {
+        return import(dir + "importer.mjs").then(function (m) { return m.load(spec); });
+    }
+
+    function fail(done) {
+        return function (e) {
+            expect("rejected: " + String((e && e.message) || e)).toBe("resolved");
+            done();
+        };
+    }
+
+    afterEach(function () {
+        nsModule.configureLoader({ importMap: { imports: {} } });
+    });
+
+    it("gives a static import and an import() with one query one instance", function (done) {
+        Promise.all([import(dir + "static-v1.mjs"), load("./counted.mjs?v=1")]).then(function (r) {
+            expect(r[0].dep).toBe(r[1]);
+            expect(r[1].url).toBe(urlBase + "counted.mjs?v=1");
+            expect(evaluations(urlBase + "counted.mjs?v=1")).toBe(1);
+            done();
+        }, fail(done));
+    });
+
+    it("gives two queries, an empty query and none four instances, each evaluated once",
+       function (done) {
+        Promise.all([load("./counted.mjs?v=1"), load("./counted.mjs?v=2"), load("./counted.mjs?"),
+                     load("./counted.mjs")]).then(function (r) {
+            expect(r.map(function (ns) { return ns.url; })).toEqual([
+                urlBase + "counted.mjs?v=1",
+                urlBase + "counted.mjs?v=2",
+                urlBase + "counted.mjs?",
+                urlBase + "counted.mjs",
+            ]);
+            expect([r[0] === r[1], r[0] === r[3], r[1] === r[3], r[2] === r[3]])
+                .toEqual([false, false, false, false]);
+            expect(r.map(function (ns) { return evaluations(ns.url); })).toEqual([1, 1, 1, 1]);
+            done();
+        }, fail(done));
+    });
+
+    it("keeps the query of an import-map target in the module's identity", function (done) {
+        nsModule.configureLoader({
+            importMap: { imports: { "ns-query-identity-mapped": dir + "counted.mjs?v=map" } },
+        });
+        Promise.all([import(dir + "static-mapped.mjs"), load("ns-query-identity-mapped"),
+                     load("./counted.mjs?v=map")]).then(function (r) {
+            expect([r[0].dep === r[1], r[1] === r[2]]).toEqual([true, true]);
+            expect(r[1].url).toBe(urlBase + "counted.mjs?v=map");
+            expect(evaluations(urlBase + "counted.mjs?v=map")).toBe(1);
+            done();
+        }, fail(done));
+    });
+
+    it("does not split instances by fragment", function (done) {
+        Promise.all([load("./counted.mjs#a"), load("./counted.mjs#b"), load("./counted.mjs"),
+                     load("./counted.mjs?v=1#c"), load("./counted.mjs?v=1")]).then(function (r) {
+            expect([r[0] === r[2], r[1] === r[2], r[3] === r[4]]).toEqual([true, true, true]);
+            expect([r[0].url, r[3].url]).toEqual([urlBase + "counted.mjs", urlBase + "counted.mjs?v=1"]);
+            done();
+        }, fail(done));
+    });
+
+    it("gives require() of the file the instance without a query", function (done) {
+        Promise.all([load("./counted.mjs"), load("./counted.mjs?v=1")]).then(function (r) {
+            var required = require("../esm/query-identity/counted.mjs");
+            expect([required === r[0], required === r[1]]).toEqual([true, false]);
+            done();
+        }, fail(done));
+    });
+
+    it("invalidates the instance a file:// URL's query names and no other", function (done) {
+        var invalidated = urlBase + "counted.mjs?v=inv";
+        Promise.all([load("./counted.mjs?v=inv"), load("./counted.mjs")]).then(function (first) {
+            nsModule.invalidateModules([invalidated]);
+            return Promise.all([load("./counted.mjs?v=inv"), load("./counted.mjs")]).then(function (second) {
+                expect([first[0] === second[0], first[1] === second[1]]).toEqual([false, true]);
+                expect(evaluations(invalidated)).toBe(2);
+                done();
+            });
+        }).catch(fail(done));
+    });
+
+    describe("inside a module imported with a query containing '/', '..' and '://'", function () {
+        var query = "?a=/../../y&u=http://h/z";
+        var probe;
+
+        function scopeOnFixtureDir() {
+            var scopes = {};
+            scopes[appRoot + "/esm/query-identity/"] = {
+                "ns-query-identity-scoped": dir + "scoped-target.mjs",
+            };
+            nsModule.configureLoader({ importMap: { imports: {}, scopes: scopes } });
+        }
+
+        beforeAll(function (done) {
+            scopeOnFixtureDir();
+            load("./probe.mjs" + query).then(function (ns) {
+                probe = ns;
+                done();
+            }, function (e) {
+                probe = { error: String((e && e.message) || e) };
+                done();
+            });
+        });
+
+        it("loads", function () {
+            expect(probe.error).toBeUndefined();
+        });
+
+        it("reports the query in import.meta.url and not in import.meta.dirname", function () {
+            expect(probe.url).toBe(urlBase + "probe.mjs" + query);
+            expect(probe.search).toBe(query);
+            expect(probe.dirname).toBe(appRoot + "/esm/query-identity");
+        });
+
+        it("resolves relative imports against the module's directory", function (done) {
+            expect(probe.staticSibling).toBe("sibling");
+            expect(probe.required).toBe("sibling-cjs");
+            probe.dynamicSibling().then(function (name) {
+                expect(name).toBe("sibling");
+                done();
+            }, fail(done));
+        });
+
+        it("matches an import-map scope on the module's directory", function (done) {
+            scopeOnFixtureDir();
+            probe.scopedImport().then(function (name) {
+                expect(name).toBe("scoped-target");
+                done();
+            }, fail(done));
+        });
+
+        it("starts a relative worker from the module's directory", function (done) {
+            var worker = probe.startWorker();
+            var timer = setTimeout(function () {
+                worker.terminate();
+                expect("no message").toBe("query-worker-ready");
+                done();
+            }, 10000);
+            worker.onerror = function (e) {
+                clearTimeout(timer);
+                worker.terminate();
+                expect("error: " + String((e && e.message) || e)).toBe("query-worker-ready");
+                done();
+            };
+            worker.onmessage = function (msg) {
+                clearTimeout(timer);
+                worker.terminate();
+                expect(msg.data).toBe("query-worker-ready");
+                done();
+            };
+        }, 15000);
+
+        it("is not listed by getLoadedModuleUrls, like any file module", function () {
+            var listed = nsModule.getLoadedModuleUrls().filter(function (u) {
+                return u.indexOf("query-identity") >= 0;
+            });
+            expect(listed).toEqual([]);
+        });
+    });
+});
+

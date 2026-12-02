@@ -1794,6 +1794,12 @@ void CallbackHandlers::NewThreadCallback(const v8::FunctionCallbackInfo<v8::Valu
             auto currentExecutingScriptName = stack->GetFrame(isolate, 0)->GetScriptName();
             auto currentExecutingScriptNameStr = ArgConverter::ConvertToString(
                     currentExecutingScriptName);
+            // A file module's script URL carries its query, whose slashes are
+            // not path syntax.
+            const std::string callerPath = FileModulePath(currentExecutingScriptNameStr);
+            if (!callerPath.empty()) {
+                currentExecutingScriptNameStr = callerPath;
+            }
             auto lastForwardSlash = currentExecutingScriptNameStr.find_last_of("/");
             if (lastForwardSlash != std::string::npos) {
                 auto callerDir = currentExecutingScriptNameStr.substr(0, lastForwardSlash + 1);

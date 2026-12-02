@@ -20,6 +20,7 @@
 #include "Constants.h"
 #include "File.h"
 #include "HttpLoader.h"
+#include "ModuleUrl.h"
 #include "Util.h"
 #include "Utils.h"
 #include "WorkerInspectorClient.h"
@@ -316,7 +317,7 @@ std::string MaybeRewriteSourceMapURL(const std::string& message) {
 
     std::string path;
     if (sourceMapURL.rfind("file://", 0) == 0) {
-        path = sourceMapURL.substr(strlen("file://"));
+        path = FileModulePath(sourceMapURL);
     } else if (sourceMapURL[0] == '/') {
         path = sourceMapURL;
     } else {
@@ -325,7 +326,7 @@ std::string MaybeRewriteSourceMapURL(const std::string& message) {
         if (scriptUrl.rfind("file://", 0) != 0) {
             return message;
         }
-        std::string scriptPath = scriptUrl.substr(strlen("file://"));
+        std::string scriptPath = FileModulePath(scriptUrl);
         auto lastSlash = scriptPath.rfind('/');
         if (lastSlash == std::string::npos) {
             return message;
@@ -995,7 +996,7 @@ std::string JsV8InspectorClient::HandleLoadNetworkResource(long long msgId, cons
     if (url.rfind(kSourceMapScheme, 0) == 0) {
         path = url.substr(strlen(kSourceMapScheme));
     } else if (url.rfind("file://", 0) == 0) {
-        path = url.substr(strlen("file://"));
+        path = FileModulePath(url);
     } else {
         // Reply with a protocol error (not success:false) so DevTools falls
         // back to loading the resource from the frontend host, which is the

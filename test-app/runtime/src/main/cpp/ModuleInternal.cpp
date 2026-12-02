@@ -1053,7 +1053,8 @@ Local<Object> ModuleInternal::LoadData(Isolate* isolate, const string& path) {
     return json;
 }
 
-MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const std::string& path) {
+MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const std::string& path,
+                                                       const std::string& query) {
     // The resolver only ever hands over a path it already probed, but the ENTRY
     // routes (app main, worker main) reach here straight from the caller's
     // specifier — so the existence check has to live here, or a missing entry
@@ -1063,7 +1064,7 @@ MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const s
         throw NativeScriptException("Cannot find module " + path);
     }
 
-    string url = ReportedModuleUrl(path);
+    string url = ReportedModuleUrl(path + query);
     // An exists-but-unreadable file, or one deleted between the stat above and
     // the open, reads as "" — which compiles into a perfectly valid empty
     // module unless the failure is told apart from an empty file here.

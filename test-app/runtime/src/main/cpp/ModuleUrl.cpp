@@ -171,4 +171,34 @@ std::string ReportedModuleUrl(const std::string& keyOrPath) {
   return "file://" + keyOrPath;
 }
 
+std::string ModuleQuery(const std::string& specifier) {
+  if (specifier.find('?') == std::string::npos) {
+    return std::string();
+  }
+  static const auto base = ada::parse<ada::url_aggregator>("file:///", nullptr);
+  auto url = ada::parse<ada::url_aggregator>(specifier, &base.value());
+  if (!url || !url->has_search()) {
+    return std::string();
+  }
+  const std::string_view search = url->get_search();
+  return search.empty() ? std::string("?") : std::string(search);
+}
+
+std::string FileModulePath(const std::string& keyOrUrl) {
+  if (StartsWith(keyOrUrl, "file://")) {
+    std::string rest = keyOrUrl.substr(std::char_traits<char>::length("file://"));
+    // file://host/path names /path; the runtime never spells a host.
+    if (!rest.empty() && rest[0] != '/') {
+      const size_t slash = rest.find('/');
+      rest = slash == std::string::npos ? std::string() : rest.substr(slash);
+    }
+    return rest.substr(0, rest.find('?'));
+  }
+  if (keyOrUrl.empty() || HasUrlScheme(keyOrUrl) ||
+      IsHttpRegistryKey(keyOrUrl)) {
+    return std::string();
+  }
+  return keyOrUrl.substr(0, keyOrUrl.find('?'));
+}
+
 }  // namespace tns
