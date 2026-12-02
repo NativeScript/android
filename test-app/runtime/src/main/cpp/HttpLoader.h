@@ -128,6 +128,23 @@ const char* ActiveModuleTransportName();
 // testable in an app that ships OkHttp.
 void SetForcePlatformModuleTransport(bool force);
 
+// The HTTP module cache switch, process-wide: every isolate and both fetch
+// paths. A fetch reads it once, when it is issued. Off, a fetch neither reads
+// nor writes the cache and sends `Cache-Control: no-cache` and
+// `Pragma: no-cache`, on either transport.
+//
+// Enabled = the setting (app config `moduleHttpCache`, then ns:module
+// setHttpCacheEnabled) AND no inspector client has the cache disabled.
+bool ModuleHttpCacheEnabled();
+void SetModuleHttpCacheEnabled(bool enabled);
+// +1 when an inspector client disables the cache, -1 when it re-enables it or
+// disconnects.
+void AddModuleHttpCacheInspectorDisable(int delta);
+
+// Wipes the module cache (ModuleHttpCache.clear()), durably, before returning.
+// Throws NativeScriptException when Java reports a failure.
+void ClearModuleHttpCache();
+
 // Which concurrency cap a module URL's fetches share.
 //   kLoopback: the host is 127.0.0.1, [::1] or localhost. On a device that
 //     is almost always `adb reverse`, whose listener overflows under a burst

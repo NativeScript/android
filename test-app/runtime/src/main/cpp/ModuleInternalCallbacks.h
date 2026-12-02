@@ -279,6 +279,9 @@ void SetCanonicalizationConfig(CanonicalizationConfig config);
 //   - invalidateModules(urls)         (registry + cache eviction)
 //   - getLoadedModuleUrls()           (registry introspection)
 //   - createRequire(path)             (a CommonJS require for `path`)
+//   - setHttpCacheEnabled(enabled)    (the process-wide HTTP module cache
+//                                      switch; see HttpLoader.h)
+//   - clearHttpCache()                (wipes the HTTP module cache)
 //   - canonicalizeHttpUrlKey(url)     (debug builds only; test diagnostic)
 //   - remoteUrlMatchesAllowlist(url, entries)
 //                                     (debug builds only; test diagnostic)

@@ -7,14 +7,17 @@ describe("ns:module", function () {
         expect(typeof nsModule.getLoadedModuleUrls).toBe("function");
         expect(typeof nsModule.createRequire).toBe("function");
         expect(typeof nsModule.createPumpingRequire).toBe("function");
+        expect(typeof nsModule.setHttpCacheEnabled).toBe("function");
+        expect(typeof nsModule.clearHttpCache).toBe("function");
         expect(nsModule.terminateAllWorkers).toBeUndefined();
         expect(global.__NS_DEV__).toBeUndefined();
     });
 
     it("exposes exactly the declared surface", function () {
         var nsModule = require("ns:module");
-        var expected = ["configureLoader", "createPumpingRequire", "createRequire",
-                        "getLoadedModuleUrls", "invalidateModules"];
+        var expected = ["clearHttpCache", "configureLoader", "createPumpingRequire",
+                        "createRequire", "getLoadedModuleUrls", "invalidateModules",
+                        "setHttpCacheEnabled"];
         if (typeof nsModule.canonicalizeHttpUrlKey === "function") {
             expected.push("canonicalizeHttpUrlKey", "remoteUrlMatchesAllowlist",
                           "streamedCompileStats", "httpFetchDiagnostics",

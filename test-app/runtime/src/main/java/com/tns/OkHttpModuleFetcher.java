@@ -54,17 +54,33 @@ final class OkHttpModuleFetcher {
      * One GET of {@code url}, following redirects within the same protocol.
      * {@code timeoutMs} bounds the connect and each read; {@code defaultTimeoutMs}
      * and {@code maxIdleConnections} configure the shared client on the first call
-     * only. Null, without throwing, when this OkHttp version is missing a call used
-     * here; {@link #isAvailable()} is false from then on.
+     * only. {@code useCache} false neither reads nor writes the cache and asks
+     * every cache on the way for a fresh response. Null, without throwing, when
+     * this OkHttp version is missing a call used here; {@link #isAvailable()} is
+     * false from then on.
      */
-    static Result fetch(String url, int timeoutMs, int defaultTimeoutMs, int maxIdleConnections)
-            throws IOException {
+    static Result fetch(String url, int timeoutMs, int defaultTimeoutMs, int maxIdleConnections,
+                        boolean useCache) throws IOException {
         try {
-            return Client.fetch(url, timeoutMs, defaultTimeoutMs, maxIdleConnections);
+            return Client.fetch(url, timeoutMs, defaultTimeoutMs, maxIdleConnections, useCache);
         } catch (LinkageError e) {
             available = false;
             android.util.Log.w("JS", "HTTP modules: the app's OkHttp is incompatible; using HttpURLConnection instead: " + e);
             return null;
+        }
+    }
+
+    /**
+     * Empties the client's cache. False when there is no client yet, or no
+     * cache to clear through it; the caller then deletes the files itself.
+     * Call under {@link ModuleHttpCache#LOCK}.
+     */
+    static boolean clearClientCache() throws IOException {
+        try {
+            return Client.clearCache();
+        } catch (LinkageError e) {
+            available = false;
+            return false;
         }
     }
 
@@ -73,45 +89,71 @@ final class OkHttpModuleFetcher {
         // signatures. Never an app-configured client: its interceptors, cache
         // or pool would change what a module fetch does.
         private static Object client;
+        // The same client without the cache, sharing its pool: a fetch with the
+        // cache off. A per-request no-store directive would also keep a response
+        // out of the cache, but it would put no-store on the wire.
+        private static Object uncachedClient;
         private static int clientTimeoutMs;
 
-        private static synchronized okhttp3.OkHttpClient base(int timeoutMs, int maxIdleConnections) {
-            if (client == null) {
-                okhttp3.OkHttpClient.Builder builder = new okhttp3.OkHttpClient.Builder()
-                        .connectionPool(new okhttp3.ConnectionPool(maxIdleConnections, 5, TimeUnit.MINUTES))
-                        .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-                        .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
-                        .followRedirects(true)
-                        // HttpURLConnection never follows a redirect that changes protocol.
-                        .followSslRedirects(false);
-                File cacheDir = Runtime.getModuleHttpCacheDir();
-                if (cacheDir != null) {
-                    builder.cache(new okhttp3.Cache(cacheDir, CACHE_MAX_BYTES));
+        private static okhttp3.OkHttpClient base(int timeoutMs, int maxIdleConnections, boolean useCache) {
+            synchronized (ModuleHttpCache.LOCK) {
+                if (client == null) {
+                    create(timeoutMs, maxIdleConnections);
                 }
-                client = builder.build();
-                clientTimeoutMs = timeoutMs;
+                return (okhttp3.OkHttpClient) (useCache ? client : uncachedClient);
             }
-            return (okhttp3.OkHttpClient) client;
         }
 
-        static Result fetch(String url, int timeoutMs, int defaultTimeoutMs, int maxIdleConnections)
-                throws IOException {
-            okhttp3.OkHttpClient http = base(defaultTimeoutMs, maxIdleConnections);
+        private static void create(int timeoutMs, int maxIdleConnections) {
+            okhttp3.OkHttpClient.Builder builder = new okhttp3.OkHttpClient.Builder()
+                    .connectionPool(new okhttp3.ConnectionPool(maxIdleConnections, 5, TimeUnit.MINUTES))
+                    .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                    .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+                    .followRedirects(true)
+                    // HttpURLConnection never follows a redirect that changes protocol.
+                    .followSslRedirects(false);
+            File cacheDir = Runtime.getModuleHttpCacheDir();
+            if (cacheDir != null) {
+                builder.cache(new okhttp3.Cache(cacheDir, CACHE_MAX_BYTES));
+            }
+            okhttp3.OkHttpClient built = builder.build();
+            uncachedClient = built.newBuilder().cache(null).build();
+            client = built;
+            clientTimeoutMs = timeoutMs;
+        }
+
+        static boolean clearCache() throws IOException {
+            okhttp3.Cache cache = client != null ? ((okhttp3.OkHttpClient) client).cache() : null;
+            if (cache == null) {
+                return false;
+            }
+            // Removing an entry deletes its files at once, so the wipe outlives
+            // a process kill; the flush also persists the journal's record of it.
+            cache.evictAll();
+            cache.flush();
+            return true;
+        }
+
+        static Result fetch(String url, int timeoutMs, int defaultTimeoutMs, int maxIdleConnections,
+                            boolean useCache) throws IOException {
+            okhttp3.OkHttpClient http = base(defaultTimeoutMs, maxIdleConnections, useCache);
             if (timeoutMs != clientTimeoutMs) {
-                // Shares the pool and the cache with the base client.
+                // Shares the pool, and the cache if any, with the base client.
                 http = http.newBuilder()
                         .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
                         .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
                         .build();
             }
-            okhttp3.Request request = new okhttp3.Request.Builder()
+            okhttp3.Request.Builder request = new okhttp3.Request.Builder()
                     .url(url)
                     .header("Accept", "application/javascript, text/javascript, */*;q=0.1")
                     // Also turns off OkHttp's transparent gzip.
                     .header("Accept-Encoding", "identity")
-                    .header("User-Agent", "NativeScript-HTTP-ESM")
-                    .build();
-            okhttp3.Response response = http.newCall(request).execute();
+                    .header("User-Agent", "NativeScript-HTTP-ESM");
+            if (!useCache) {
+                request.header("Cache-Control", "no-cache").header("Pragma", "no-cache");
+            }
+            okhttp3.Response response = http.newCall(request.build()).execute();
             try {
                 byte[] body;
                 okhttp3.ResponseBody responseBody = response.body();

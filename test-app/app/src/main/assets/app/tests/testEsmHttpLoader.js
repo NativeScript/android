@@ -1568,6 +1568,201 @@ describe("HTTP ESM Loader", function () {
             });
         });
 
+        // Specs that flip the switch restore it: it is process-wide.
+        describe("HTTP cache controls", function () {
+            useHttpTimeout();
+
+            var nsModule = require("ns:module");
+            var runTag = Date.now().toString(36);
+            var appShipsOkHttp = (function () {
+                try {
+                    java.lang.Class.forName("okhttp3.OkHttpClient");
+                    return true;
+                } catch (e) {
+                    return false;
+                }
+            })();
+
+            function requireOkHttp() {
+                if (!appShipsOkHttp) {
+                    pending("the app does not ship OkHttp");
+                }
+            }
+
+            afterEach(function () {
+                nsModule.setHttpCacheEnabled(true);
+                nsModule.forcePlatformHttpTransport(false);
+            });
+
+            // The server's view of `target`: { count, cacheControl, pragma },
+            // the last two from the latest request (null when absent).
+            function requestStats(target) {
+                return import(origin + "/esm/request-stats.json?target=" +
+                              encodeURIComponent(target) + "&n=" + (++requestStatsQueries))
+                    .then(function (m) {
+                        return m.default;
+                    });
+            }
+
+            // Evicts `target` from the registry and imports it again; resolves
+            // to its revision.
+            function reimport(target) {
+                var url = origin + target;
+                nsModule.invalidateModules([url]);
+                return import(url).then(function (m) {
+                    return m.revision;
+                });
+            }
+
+            it("rejects a non-boolean switch", function () {
+                expect(function () {
+                    nsModule.setHttpCacheEnabled("no");
+                }).toThrowError(TypeError, "setHttpCacheEnabled expects a boolean");
+                expect(function () {
+                    nsModule.setHttpCacheEnabled();
+                }).toThrowError(TypeError, "setHttpCacheEnabled expects a boolean");
+            });
+
+            it("sends no cache directives while the cache is on", function (done) {
+                var target = "/esm/revision.mjs?k=directives-on-" + runTag;
+                import(origin + target).then(function () {
+                    return requestStats(target);
+                }).then(function (stats) {
+                    expect(stats.count).toBe(1);
+                    expect(stats.cacheControl).toBeNull();
+                    expect(stats.pragma).toBeNull();
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("makes the next import reach the origin after clearHttpCache()", function (done) {
+                requireOkHttp();
+                var target = "/esm/cached.mjs?k=clear-" + runTag;
+                var revisions = [];
+                import(origin + target).then(function (m) {
+                    revisions.push(m.revision);
+                    return reimport(target);
+                }).then(function (revision) {
+                    revisions.push(revision);
+                    nsModule.clearHttpCache();
+                    return reimport(target);
+                }).then(function (revision) {
+                    revisions.push(revision);
+                    // The cache still stores after a wipe.
+                    return reimport(target);
+                }).then(function (revision) {
+                    revisions.push(revision);
+                    return requestStats(target);
+                }).then(function (stats) {
+                    expect(revisions).toEqual([1, 1, 2, 2]);
+                    expect(stats.count).toBe(2);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("clears without throwing when the platform transport is in use", function () {
+                nsModule.forcePlatformHttpTransport(true);
+                expect(function () {
+                    nsModule.clearHttpCache();
+                }).not.toThrow();
+            });
+
+            ["okhttp", "platform"].forEach(function (transport) {
+                it("reaches the origin every time and stores nothing while off, over " + transport, function (done) {
+                    if (transport === "okhttp") {
+                        requireOkHttp();
+                    }
+                    nsModule.forcePlatformHttpTransport(transport === "platform");
+                    var target = "/esm/cached.mjs?k=off-" + transport + "-" + runTag;
+                    var revisions = [];
+                    nsModule.setHttpCacheEnabled(false);
+                    import(origin + target).then(function (m) {
+                        revisions.push(m.revision);
+                        return reimport(target);
+                    }).then(function (revision) {
+                        revisions.push(revision);
+                        return requestStats(target);
+                    }).then(function (stats) {
+                        expect(stats.count).toBe(2);
+                        expect(stats.cacheControl).toBe("no-cache");
+                        expect(stats.pragma).toBe("no-cache");
+                        // Nothing was stored while off, so the next fetch with
+                        // the cache back on reaches the origin too.
+                        nsModule.setHttpCacheEnabled(true);
+                        return reimport(target);
+                    }).then(function (revision) {
+                        revisions.push(revision);
+                        return requestStats(target);
+                    }).then(function (stats) {
+                        expect(revisions).toEqual([1, 2, 3]);
+                        expect(stats.count).toBe(3);
+                        expect(stats.cacheControl).toBeNull();
+                        expect(stats.pragma).toBeNull();
+                        done();
+                    }).catch(function (error) {
+                        reportRejection(error, done);
+                    });
+                });
+            });
+
+            describe("in workers", function () {
+                // Imports `url` in a new worker and resolves once that import
+                // settled, terminating the worker.
+                function importInWorker(url) {
+                    return new Promise(function (resolve, reject) {
+                        var worker = new Worker("./httpImportSettleWorker.js");
+                        worker.onmessage = function (msg) {
+                            if (msg.data === "settled") {
+                                worker.terminate();
+                                resolve();
+                            }
+                        };
+                        worker.onerror = function (error) {
+                            worker.terminate();
+                            reject(error);
+                        };
+                        worker.postMessage(url);
+                    });
+                }
+
+                it("share the main isolate's cache", function (done) {
+                    requireOkHttp();
+                    var target = "/esm/cached.mjs?k=worker-shared-" + runTag;
+                    import(origin + target).then(function () {
+                        return importInWorker(origin + target);
+                    }).then(function () {
+                        return requestStats(target);
+                    }).then(function (stats) {
+                        expect(stats.count).toBe(1);
+                        done();
+                    }).catch(function (error) {
+                        reportRejection(error, done);
+                    });
+                });
+
+                it("see the switch the main isolate turned off", function (done) {
+                    var target = "/esm/cached.mjs?k=worker-off-" + runTag;
+                    import(origin + target).then(function () {
+                        nsModule.setHttpCacheEnabled(false);
+                        return importInWorker(origin + target);
+                    }).then(function () {
+                        return requestStats(target);
+                    }).then(function (stats) {
+                        expect(stats.count).toBe(2);
+                        expect(stats.cacheControl).toBe("no-cache");
+                        expect(stats.pragma).toBe("no-cache");
+                        done();
+                    }).catch(function (error) {
+                        reportRejection(error, done);
+                    });
+                });
+            });
+        });
+
         // Each present configureLoader section replaces its state wholesale, so
         // an empty array is explicit policy — "nothing is volatile any more" —
         // not a no-op.

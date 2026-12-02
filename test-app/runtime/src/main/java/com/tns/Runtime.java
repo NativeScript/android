@@ -725,6 +725,7 @@ public class Runtime {
      */
     public static Runtime initializeRuntimeWithConfiguration(StaticConfiguration config) {
         staticConfiguration = config;
+        ModuleHttpCache.readStartupOptions(config);
         WorkThreadScheduler mainThreadScheduler = new WorkThreadScheduler(new Handler(Looper.myLooper()));
         DynamicConfiguration dynamicConfiguration = new DynamicConfiguration(0, mainThreadScheduler, null);
         Runtime runtime = initRuntime(dynamicConfiguration);

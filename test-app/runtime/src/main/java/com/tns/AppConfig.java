@@ -46,6 +46,8 @@ class AppConfig {
     private final static String SecurityKey = "security";
     // Top level, like iOS, so one app config selects the mode on both platforms.
     private final static String WrapperLifetimeKey = "wrapperLifetime";
+    // Top level, next to security, like iOS.
+    private final static String ModuleHttpCacheKey = "moduleHttpCache";
 
     private final Object[] values;
     
@@ -55,6 +57,8 @@ class AppConfig {
     // otherwise one slot per item, null for an item that is not a string.
     // Items are kept raw: the native gate decides what each one matches.
     private String[] remoteModuleAllowlist = null;
+
+    private boolean moduleHttpCache = true;
 
     private final static String ModuleFetchConcurrencyKey = "moduleFetchConcurrency";
     private final static int MaxModuleFetchConcurrency = 64;
@@ -76,6 +80,14 @@ class AppConfig {
                 // the whole read.
                 if (rootObject.has(WrapperLifetimeKey)) {
                     readWrapperLifetime(rootObject.opt(WrapperLifetimeKey));
+                }
+                if (rootObject.has(ModuleHttpCacheKey)) {
+                    Object value = rootObject.opt(ModuleHttpCacheKey);
+                    if (value instanceof Boolean) {
+                        moduleHttpCache = (Boolean) value;
+                    } else {
+                        Log.w("JS", String.format("moduleHttpCache must be a boolean, not %s; the HTTP module cache stays enabled.", JSONObject.quote(String.valueOf(value))));
+                    }
                 }
 
                 // Parse security configuration
@@ -237,6 +249,11 @@ class AppConfig {
             return MaxModuleFetchConcurrency;
         }
         return (int) count;
+    }
+
+    /** The top-level moduleHttpCache: false starts the HTTP module cache disabled. */
+    public boolean getModuleHttpCache() {
+        return moduleHttpCache;
     }
 
     /** { loopback, remote }, each 0 when not configured. */

@@ -429,6 +429,8 @@ apply, worker teardown) belongs to whatever tooling drives it.
 | `configureLoader(config)` | Installs loader policy for the calling isolate. Sections: `importMap` (`imports` + `scopes`), `volatilePatterns` (URL substrings re-requested on every import instead of reused from the registry; see [HTTP caching](#http-caching)), `canonicalization` (registry-keying vocabulary). Each **present** section replaces its state wholesale, an empty array included. Throws `TypeError` on any malformed input, having validated the whole config first, so a rejected call installs nothing. |
 | `invalidateModules(urls)` | Evicts the given URLs (canonicalized) from the module registry, so the next import of each requests it again. That request is an ordinary one: the server's caching headers decide whether a cache may answer it; see [HTTP caching](#http-caching). Takes an array of strings; throws `TypeError` otherwise. |
 | `getLoadedModuleUrls()` | The URL-like keys currently in the module registry, as an array of strings (used to compute full-reload eviction sets). |
+| `setHttpCacheEnabled(enabled)` | Turns the HTTP module cache on or off for the whole process: every isolate, workers included, from each one's next fetch on. Throws `TypeError` unless `enabled` is a boolean. See [Turning the cache off and clearing it](#turning-the-cache-off-and-clearing-it). |
+| `clearHttpCache()` | Wipes the HTTP module cache before returning. See [Turning the cache off and clearing it](#turning-the-cache-off-and-clearing-it). |
 | `createRequire(filenameOrURL)` | A `require` resolving against `filenameOrURL`'s directory (a trailing slash names the directory itself). Accepts an absolute path string, a `file:` URL string, or a URL object; anything else throws `TypeError`, and an `http(s)` base is refused outright because `require()` of a dev-served module is not supported — import those. ES module graphs load under Node's `require(esm)` rule: a graph containing top-level await is refused before it evaluates. |
 | `createPumpingRequire(filenameOrURL, options?)` | Same argument contract and same resolution, but an ES module graph with top-level await is evaluated by driving the loop until it settles, instead of being refused. **Callable only from a task context.** See [Pumping requires](#pumping-requires). |
 
@@ -453,6 +455,7 @@ becoming a config that quietly does nothing.
 | a non-string in a `canonicalization` sub-key | `configureLoader: canonicalization.<key>[<index>] must be a string` |
 | `invalidateModules` argument not an array | `invalidateModules expects an array of URL strings` |
 | a non-string in that array | `invalidateModules: urls[<index>] must be a string` |
+| `setHttpCacheEnabled` argument not a boolean | `setHttpCacheEnabled expects a boolean` |
 
 `configureLoader` validates the **entire** config — every section plus the key
 names — before installing any of it. A call that throws therefore leaves all
@@ -990,9 +993,9 @@ not the raw header.
 
 ### HTTP caching
 
-The loader fetches modules the way a browser fetches module scripts: the
-request carries no cache directives of its own (no `Cache-Control`, no
-`Pragma`), the URL is requested exactly as resolved, and connections are
+The loader fetches modules the way a browser fetches module scripts: while the
+cache is on, the request carries no cache directives of its own (no
+`Cache-Control`, no `Pragma`), the URL is requested exactly as resolved, and connections are
 persistent. Whether a stored response may answer a request is decided by the
 **response** headers, so a dev server must send:
 
@@ -1036,6 +1039,39 @@ remain:
 The OkHttp cache can answer a fresh response without a request, even after an
 app restart, and revalidates a stored response with its validator. The
 synchronous fallback fetch uses the same transport as the graph walk.
+
+#### Turning the cache off and clearing it
+
+These controls act on the cache the module loader keeps for `http(s)` modules
+and nothing else: never on an HTTP cache the app uses for its own requests,
+and never on V8's code cache.
+
+The cache is **on** unless something turns it off:
+
+| control | effect |
+|---|---|
+| app config `"moduleHttpCache": false` (top level, next to `security`) | the process starts with the cache off |
+| `setHttpCacheEnabled(enabled)` from `ns:module` | turns it on or off from then on |
+| `clearHttpCache()` from `ns:module` | wipes it |
+
+The app config is read once per process; a `moduleHttpCache` that is not a
+boolean logs a warning and leaves the cache on. `setHttpCacheEnabled` and
+`clearHttpCache` exist in debug and release builds.
+
+While the cache is off, a module fetch neither reads from nor writes to it,
+and its request carries `Cache-Control: no-cache` and `Pragma: no-cache` (what
+Fetch's `no-store` mode sends) on either transport, so a cache between the app
+and the server revalidates too. The switch is process-wide: the main isolate
+and every worker share it, the graph walk and the synchronous fallback fetch
+alike. Each fetch reads it when it is issued; fetches already in flight keep
+the value they started with.
+
+`clearHttpCache()` empties the cache before it returns, durably: the next
+fetch reaches the origin, and so does the first fetch after the process is
+killed right after the call. Without OkHttp, or before the loader's OkHttp
+client exists, it deletes the cache directory's contents, so it also clears
+what an earlier run stored. It does not touch the module registry: a module
+already loaded stays loaded until `invalidateModules` evicts it.
 
 ### Fetch concurrency
 

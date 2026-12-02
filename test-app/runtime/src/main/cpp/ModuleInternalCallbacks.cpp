@@ -4398,6 +4398,30 @@ void ForcePlatformHttpTransportCallback(const v8::FunctionCallbackInfo<v8::Value
     SetForcePlatformModuleTransport(info[0]->BooleanValue(isolate));
 }
 
+void SetHttpCacheEnabledCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    v8::Isolate* isolate = info.GetIsolate();
+    if (info.Length() < 1 || !info[0]->IsBoolean()) {
+        isolate->ThrowException(v8::Exception::TypeError(
+                ToV8String(isolate, "setHttpCacheEnabled expects a boolean")));
+        return;
+    }
+    SetModuleHttpCacheEnabled(info[0]->BooleanValue(isolate));
+}
+
+void ClearHttpCacheCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    try {
+        ClearModuleHttpCache();
+    } catch (NativeScriptException& e) {
+        e.ReThrowToV8();
+    } catch (std::exception& e) {
+        NativeScriptException nsEx(std::string("Error: c++ exception: ") + e.what() + "\n");
+        nsEx.ReThrowToV8();
+    } catch (...) {
+        NativeScriptException nsEx(std::string("Error: c++ exception!"));
+        nsEx.ReThrowToV8();
+    }
+}
+
 }  // namespace
 
 bool BuildNsModuleBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> binding) {
@@ -4407,6 +4431,9 @@ bool BuildNsModuleBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> 
     InstallDevFunction(isolate, context, binding, "invalidateModules", InvalidateModulesCallback);
     InstallDevFunction(isolate, context, binding, "getLoadedModuleUrls",
                        GetLoadedModuleUrlsCallback);
+    InstallDevFunction(isolate, context, binding, "setHttpCacheEnabled",
+                       SetHttpCacheEnabledCallback);
+    InstallDevFunction(isolate, context, binding, "clearHttpCache", ClearHttpCacheCallback);
 
     if (!ModuleInternal::InstallCreateRequireBinding(context, binding)) {
         return false;
