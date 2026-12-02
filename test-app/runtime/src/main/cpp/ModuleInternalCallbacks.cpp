@@ -28,6 +28,7 @@
 #include "Runtime.h"
 #include "RuntimeState.h"
 #include "TraceLog.h"
+#include "ada/ada.h"
 #include "robin_hood.h"
 
 using namespace v8;
@@ -42,6 +43,17 @@ namespace tns {
 static inline bool StartsWith(const std::string& s, const char* prefix) {
   size_t n = strlen(prefix);
   return s.size() >= n && s.compare(0, n, prefix) == 0;
+}
+
+// Whether `key` is spelled the way the loader keys an HTTP module: a lowercase
+// `http://` or `https://` prefix, file modules being keyed by absolute paths.
+// Deliberately not a URL parse: it gates the rule that an HTTP importer never
+// reaches the filesystem implicitly, so a key the URL parser would reject (an
+// IPv6 zone id, say) must still count as HTTP.
+static bool IsHttpRegistryKey(const std::string& key) {
+  if (key.compare(0, 4, "http") != 0) return false;
+  const size_t schemeEnd = key.size() > 4 && key[4] == 's' ? 5 : 4;
+  return key.compare(schemeEnd, 3, "://") == 0;
 }
 
 static inline bool EndsWith(const std::string& value, const std::string& suffix) {
@@ -147,58 +159,6 @@ static std::string FileURLToPath(const std::string& url) {
   size_t cut = tail.find_first_of("?#");
   if (cut != std::string::npos) tail = tail.substr(0, cut);
   return NormalizePath(tail);
-}
-
-// Resolve a relative or root-absolute spec against an HTTP(S) referrer URL.
-// Returns empty string if resolution is not applicable.
-static std::string ResolveHttpRelative(const std::string& referrerUrl,
-                                       const std::string& spec) {
-  if (referrerUrl.empty()) return std::string();
-  if (!(StartsWith(referrerUrl, "http://") || StartsWith(referrerUrl, "https://"))) {
-    return std::string();
-  }
-  // Normalize referrer: drop fragment and query.
-  std::string base = referrerUrl;
-  size_t hashPos = base.find('#');
-  if (hashPos != std::string::npos) base = base.substr(0, hashPos);
-  size_t qPos = base.find('?');
-  if (qPos != std::string::npos) base = base.substr(0, qPos);
-
-  size_t schemePos = base.find("://");
-  if (schemePos == std::string::npos) return std::string();
-  size_t pathStart = base.find('/', schemePos + 3);
-  std::string origin = (pathStart == std::string::npos) ? base : base.substr(0, pathStart);
-  std::string path = (pathStart == std::string::npos) ? std::string("/")
-                                                      : base.substr(pathStart);
-
-  std::string specPath = spec;
-  std::string specSuffix;
-  size_t specQ = specPath.find('?');
-  size_t specH = specPath.find('#');
-  size_t cut = std::string::npos;
-  if (specQ != std::string::npos && specH != std::string::npos) {
-    cut = std::min(specQ, specH);
-  } else if (specQ != std::string::npos) {
-    cut = specQ;
-  } else if (specH != std::string::npos) {
-    cut = specH;
-  }
-  if (cut != std::string::npos) {
-    specSuffix = specPath.substr(cut);
-    specPath = specPath.substr(0, cut);
-  }
-
-  std::string newPath;
-  if (!specPath.empty() && specPath[0] == '/') {
-    newPath = specPath;
-  } else {
-    size_t lastSlash = path.find_last_of('/');
-    std::string baseDir = (lastSlash == std::string::npos)
-                              ? std::string("/")
-                              : path.substr(0, lastSlash + 1);
-    newPath = baseDir + specPath;
-  }
-  return origin + NormalizeDotSegments(newPath) + specSuffix;
 }
 
 // Forward declarations for helpers referenced before their definitions.
@@ -635,7 +595,7 @@ std::string CanonicalizeRegistryKey(const std::string& key) {
   // loader registers a module under a key the probes and evictions of the
   // raw string can never find.
   const std::string repaired = NormalizeHttpModuleUrl(key);
-  if (StartsWith(repaired, "http://") || StartsWith(repaired, "https://")) {
+  if (IsHttpRegistryKey(repaired)) {
     registryKey = CanonicalizeHttpUrlKey(repaired);
     classification = "http";
   } else if (StartsWith(key, "file://")) {
@@ -1095,7 +1055,126 @@ struct ModuleResolution {
   std::string path;       // kFile
   std::string specifier;  // the specifier after import-map rewriting
   std::string attempted;  // kUnresolved: the last candidate tried
+  // kUnresolved: non-empty when a rule forbids the specifier outright. It is
+  // the complete error message, and nothing was probed on disk for it.
+  std::string blocked;
 };
+
+static std::string UnresolvedModuleMessage(const ModuleResolution& resolution) {
+  if (!resolution.blocked.empty()) return resolution.blocked;
+  return "Cannot find module '" + resolution.specifier + "' (tried " +
+         resolution.attempted + ")";
+}
+
+static bool HasHttpScheme(const ada::url_aggregator& url) {
+  return url.type == ada::scheme::type::HTTP ||
+         url.type == ada::scheme::type::HTTPS;
+}
+
+// The authority (userinfo, host, port) of an absolute or scheme-relative URL
+// exactly as written, or empty when `url` does not spell one plainly.
+static std::string WrittenAuthority(const std::string& url) {
+  size_t start = 0;
+  if (StartsWith(url, "//")) {
+    start = 2;
+  } else {
+    const size_t colon = url.find(':');
+    if (colon == std::string::npos || url.compare(colon, 3, "://") != 0) {
+      return std::string();
+    }
+    start = colon + 3;
+  }
+  const size_t end = url.find_first_of("/?#", start);
+  std::string authority =
+      url.substr(start, end == std::string::npos ? end : end - start);
+  for (const char c : authority) {
+    if (static_cast<unsigned char>(c) <= 0x20 || c == '\\') {
+      return std::string();
+    }
+  }
+  return authority;
+}
+
+struct ModuleUrl {
+  bool parsed = false;
+  bool http = false;  // the scheme is http or https
+  std::string href;
+};
+
+// `input` parsed with the WHATWG URL parser (the one behind JS `new URL()`):
+// as an absolute URL when `base` is empty, otherwise as a path- or
+// scheme-relative reference against `base`.
+//
+// An http(s) result keeps its authority as written by whichever string
+// supplied it: tooling compares module URLs against the origin string it was
+// configured with, so that spelling is part of a module's identity until every
+// loader entry point canonicalizes. The parser's own href is used whenever the
+// written authority would not name the same URL.
+static ModuleUrl ParseModuleUrl(const std::string& input, const std::string& base) {
+  ModuleUrl result;
+  ada::result<ada::url_aggregator> url;
+  if (base.empty()) {
+    url = ada::parse<ada::url_aggregator>(input, nullptr);
+  } else {
+    auto baseUrl = ada::parse<ada::url_aggregator>(base, nullptr);
+    if (!baseUrl) return result;
+    url = ada::parse<ada::url_aggregator>(input, &baseUrl.value());
+  }
+  if (!url) return result;
+  result.parsed = true;
+  result.http = HasHttpScheme(*url);
+  result.href = std::string(url->get_href());
+  if (!result.http) return result;
+
+  const std::string authority =
+      WrittenAuthority(base.empty() || StartsWith(input, "//") ? input : base);
+  if (authority.empty()) return result;
+  const std::string written = std::string(url->get_protocol()) + "//" + authority +
+                              std::string(url->get_pathname()) +
+                              std::string(url->get_search()) +
+                              std::string(url->get_hash());
+  auto reparsed = ada::parse<ada::url_aggregator>(written, nullptr);
+  if (reparsed && reparsed->get_href() == url->get_href()) {
+    result.href = written;
+  }
+  return result;
+}
+
+struct UrlSpecifier {
+  enum class Kind {
+    kHttpUrl,   // an http(s) URL
+    kOtherUrl,  // an absolute URL with another scheme
+    kInvalid,   // a relative form that does not parse against the base
+    kBare,      // neither relative nor an absolute URL
+  };
+  Kind kind = Kind::kBare;
+  std::string href;  // kHttpUrl, kOtherUrl
+};
+
+// HTML "resolve a module specifier", import map aside, against an importer
+// whose URL is `baseUrl`. Only '/', './' and '../' prefixes are relative
+// ('//host/x' is a '/' form); '.x', '.' and '..' are bare.
+static UrlSpecifier ResolveModuleSpecifierAgainstUrl(const std::string& spec,
+                                                     const std::string& baseUrl) {
+  UrlSpecifier result;
+  const bool relative =
+      StartsWith(spec, "/") || StartsWith(spec, "./") || StartsWith(spec, "../");
+  const ModuleUrl url = ParseModuleUrl(spec, relative ? baseUrl : std::string());
+  result.href = url.href;
+  if (!url.parsed) {
+    result.kind = relative ? UrlSpecifier::Kind::kInvalid : UrlSpecifier::Kind::kBare;
+  } else {
+    result.kind = url.http ? UrlSpecifier::Kind::kHttpUrl : UrlSpecifier::Kind::kOtherUrl;
+  }
+  return result;
+}
+
+static std::string BlockedFromHttpMessage(const std::string& rawSpec,
+                                          const std::string& referrerKey,
+                                          const char* reason) {
+  return "Cannot resolve module specifier \"" + rawSpec + "\" imported from " +
+         referrerKey + ": " + reason;
+}
 
 // Rebuild an HTTP URL a path join swallowed ('/app/http:/host/x' →
 // 'http://host/x'), or empty when the path embeds none.
@@ -1111,7 +1190,7 @@ static std::string HttpUrlEmbeddedInPath(const std::string& p) {
   } else if (StartsWith(tail, "https:/") && !StartsWith(tail, "https://")) {
     tail.insert(6, "/");
   }
-  if (!(StartsWith(tail, "http://") || StartsWith(tail, "https://"))) return "";
+  if (!IsHttpRegistryKey(tail)) return "";
   return tail;
 }
 
@@ -1153,6 +1232,7 @@ static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
   // resolve through it to vendor or HTTP URLs. A client that rewrites
   // specifiers must map every form it emits — keys are matched literally.
   const LoaderVocabulary* vocabularyPtr = VocabularyForCurrentIsolate();
+  bool mappedByImportMap = false;
   if (vocabularyPtr != nullptr && !vocabularyPtr->importMap.empty()) {
     const LoaderVocabulary& vocabulary = *vocabularyPtr;
     std::string mapped = LookupImportMap(vocabulary, spec, referrerKey);
@@ -1160,10 +1240,11 @@ static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
       TNS_DEBUG(Esm, "[resolver][import-map] rewrite: %s -> %s", spec.c_str(),
                      mapped.c_str());
       spec = mapped;
+      mappedByImportMap = true;
     } else {
-      // A bare-looking specifier the map didn't match is about to fall back to
-      // filesystem resolution and almost certainly fail; surface the missing
-      // entry before the more cryptic `Cannot find module` follow-on.
+      // A bare-looking specifier the map didn't match either falls back to
+      // filesystem resolution and almost certainly fails, or — from an HTTP
+      // importer — is refused; surface the missing entry before that error.
       bool looksBare = spec[0] != '/' && spec[0] != '.' &&
                        spec.find("://") == std::string::npos &&
                        spec.find('\\') == std::string::npos;
@@ -1177,7 +1258,47 @@ static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
 
   result.specifier = spec;
 
-  if (StartsWith(spec, "http://") || StartsWith(spec, "https://")) {
+  // An HTTP importer resolves the way a browser does and reaches the
+  // filesystem only explicitly: through an import-map entry (whatever its
+  // target, handled below) or a file:// URL. Every other form is refused
+  // here, before anything is probed on disk.
+  const bool referrerIsHttp = IsHttpRegistryKey(referrerKey);
+  if (referrerIsHttp && !mappedByImportMap) {
+    const UrlSpecifier url = ResolveModuleSpecifierAgainstUrl(spec, referrerKey);
+    switch (url.kind) {
+      case UrlSpecifier::Kind::kHttpUrl:
+        TNS_DEBUG(Esm, "[resolver][http-importer] base=%s spec=%s -> %s",
+                       referrerKey.c_str(), spec.c_str(), url.href.c_str());
+        result.kind = ModuleResolution::Kind::kHttp;
+        result.url = url.href;
+        return result;
+      case UrlSpecifier::Kind::kInvalid:
+        result.blocked = BlockedFromHttpMessage(
+            rawSpec, referrerKey,
+            "it does not form an http(s) URL against the importer's URL.");
+        return result;
+      case UrlSpecifier::Kind::kBare:
+        if (spec[0] == '~') {
+          result.blocked = BlockedFromHttpMessage(
+              rawSpec, referrerKey,
+              "app-relative \"~/\" paths are not available to modules loaded over "
+              "HTTP (use a file:// URL, an import-map entry, or createRequire).");
+        } else {
+          result.blocked = BlockedFromHttpMessage(
+              rawSpec, referrerKey,
+              "it is not in the import map (bare specifiers from an HTTP module "
+              "must be mapped).");
+        }
+        return result;
+      case UrlSpecifier::Kind::kOtherUrl:
+        if (StartsWith(spec, "file://")) break;
+        // Not a file (data:, …); import() serves blob: itself.
+        result.attempted = spec;
+        return result;
+    }
+  }
+
+  if (IsHttpRegistryKey(spec)) {
     result.kind = ModuleResolution::Kind::kHttp;
     result.url = spec;
     return result;
@@ -1197,18 +1318,15 @@ static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
   const std::string baseDir =
       slash == std::string::npos ? "" : referrer.substr(0, slash + 1);
 
-  // A referrer fetched over HTTP makes its relative and root-absolute imports
-  // HTTP too, the way a browser resolves them.
-  const bool referrerIsHttp = StartsWith(referrer, "http://") ||
-                              StartsWith(referrer, "https://");
+  // An HTTP importer's relative or root-absolute import-map target resolves
+  // against the importer's URL.
   if (referrerIsHttp && (specIsRelative || specIsRootAbs)) {
-    std::string resolvedHttp = ResolveHttpRelative(referrer, spec);
-    if (StartsWith(resolvedHttp, "http://") ||
-        StartsWith(resolvedHttp, "https://")) {
+    const ModuleUrl resolved = ParseModuleUrl(spec, referrerKey);
+    if (resolved.http) {
       TNS_DEBUG(Esm, "[resolver][http-rel] base=%s spec=%s -> %s",
-                     referrer.c_str(), spec.c_str(), resolvedHttp.c_str());
+                     referrerKey.c_str(), spec.c_str(), resolved.href.c_str());
       result.kind = ModuleResolution::Kind::kHttp;
-      result.url = resolvedHttp;
+      result.url = resolved.href;
       return result;
     }
   }
@@ -1475,11 +1593,12 @@ static void AsyncGraphWalkModuleRequests(
     v8::String::Utf8Value specUtf8(isolate, specV8);
     if (!*specUtf8) continue;
     // Builtins are served by the resolver from the builtin registry, and an
-    // unresolved specifier (typically a bare name with no import-map entry)
-    // stays on the resolver's lazy path — where it either resolves later or
-    // fails with the resolver's own message. An unmapped bare specifier's
-    // subtree is therefore not discovered here; any HTTP edge inside it is
-    // pathological and lands on the synchronous anomaly guard.
+    // unresolved specifier (typically a bare name with no import-map entry,
+    // or one an HTTP importer may not use) stays on the resolver's lazy path —
+    // where it either resolves later or fails with the resolver's own
+    // message. An unmapped bare specifier's subtree is therefore not
+    // discovered here; any HTTP edge inside it is pathological and lands on
+    // the synchronous anomaly guard.
     const ModuleResolution resolution =
         ResolveSpecifierToPath(*specUtf8, moduleKey);
     if (resolution.kind != ModuleResolution::Kind::kHttp &&
@@ -1720,7 +1839,7 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
 static ModuleResolution ResolutionForRoot(const std::string& root) {
   ModuleResolution resolution;
   resolution.specifier = root;
-  if (StartsWith(root, "http://") || StartsWith(root, "https://")) {
+  if (IsHttpRegistryKey(root)) {
     resolution.kind = ModuleResolution::Kind::kHttp;
     resolution.url = root;
   } else if (IsFile(root)) {
@@ -1827,7 +1946,7 @@ void RemoveModuleFromRegistry(v8::Isolate* isolate,
 
   const LoaderVocabulary& vocabulary = moduleState->vocabulary;
   auto classify = [&vocabulary](const std::string& s) -> const char* {
-    bool http = StartsWith(s, "http://") || StartsWith(s, "https://");
+    bool http = IsHttpRegistryKey(s);
     if (http) {
       // `http:volatile` is client-configured, via volatilePatterns; every other
       // arm is derived from the URL's own shape, never from a client's
@@ -1852,8 +1971,7 @@ void RemoveModuleFromRegistry(v8::Isolate* isolate,
 
   auto it = registry.find(registryKey);
   if (it != registry.end()) {
-    bool isHttpKey =
-        StartsWith(registryKey, "http://") || StartsWith(registryKey, "https://");
+    bool isHttpKey = IsHttpRegistryKey(registryKey);
     if (!isHttpKey) {
       TNS_DEBUG(Esm, "[resolver] removing stale module %s", registryKey.c_str());
     }
@@ -2278,10 +2396,8 @@ static v8::MaybeLocal<v8::Module> LoadResolvedModule(
     case ModuleResolution::Kind::kUnresolved: {
       // Surfaced as an exception rather than left to ReadFileText, which would
       // abort trying to open a directory.
-      std::string msg = "Cannot find module '" + resolution.specifier +
-                        "' (tried " + resolution.attempted + ")";
-      isolate->ThrowException(
-          v8::Exception::Error(ArgConverter::ConvertToV8String(isolate, msg)));
+      isolate->ThrowException(v8::Exception::Error(ArgConverter::ConvertToV8String(
+          isolate, UnresolvedModuleMessage(resolution))));
       return v8::MaybeLocal<v8::Module>();
     }
     case ModuleResolution::Kind::kFile:
@@ -2570,6 +2686,13 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
   }
   const ModuleResolution dynamicResolution =
       ResolveSpecifierToPath(normalizedSpec, dynamicReferrerKey);
+  if (!dynamicResolution.blocked.empty()) {
+    resolver
+        ->Reject(context, v8::Exception::Error(ArgConverter::ConvertToV8String(
+                              isolate, UnresolvedModuleMessage(dynamicResolution))))
+        .FromMaybe(false);
+    return scope.Escape(resolver->GetPromise());
+  }
   if (!dynamicResolution.specifier.empty() &&
       dynamicResolution.specifier != normalizedSpec) {
     normalizedSpec = dynamicResolution.specifier;
@@ -2971,9 +3094,7 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
 
     // ── HTTP(S) fast path ──
     // Security: HttpFetchModule gates remote module access centrally.
-    if (!normalizedSpec.empty() &&
-        (StartsWith(normalizedSpec, "http://") ||
-         StartsWith(normalizedSpec, "https://"))) {
+    if (!normalizedSpec.empty() && IsHttpRegistryKey(normalizedSpec)) {
       TNS_DEBUG(Esm, "[dyn-import][http-loader] trying URL %s",
                      normalizedSpec.c_str());
       std::string key = CanonicalizeHttpUrlKey(normalizedSpec);
