@@ -539,6 +539,34 @@ describe("HTTP ESM Loader", function () {
             });
         });
 
+        it("matches an http(s) scope the way the URL parser spells it", function (done) {
+            var base = origin + "/esm/resolve/scope-norm";
+            var scopes = {};
+            scopes[base + "/x/../dots/"] = { "ns-scope-norm": base + "/target.mjs?k=dots" };
+            scopes[base + "/m\u00f6dir/"] = { "ns-scope-norm": base + "/target.mjs?k=nonascii" };
+            // No trailing slash: still a plain prefix, here inside a segment.
+            scopes[base + "/pla"] = { "ns-scope-norm": base + "/target.mjs?k=plain" };
+            scopes[origin] = { "ns-scope-norm-origin": base + "/target.mjs?k=origin" };
+            nsModule.configureLoader({ importMap: { imports: {}, scopes: scopes } });
+            function load(dir, spec) {
+                return importer(origin, "scope-norm/" + dir).then(function (mod) {
+                    return mod.load(spec);
+                });
+            }
+            Promise.all([
+                load("dots", "ns-scope-norm"),
+                load("m\u00f6dir", "ns-scope-norm"),
+                load("plain", "ns-scope-norm"),
+                load("dots", "ns-scope-norm-origin"),
+            ]).then(function (mods) {
+                expect(mods.map(function (m) { return m.query; }))
+                    .toEqual(["k=dots", "k=nonascii", "k=plain", "k=origin"]);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
         it("rejects an import() whose import-map target resolves to nothing", function (done) {
             nsModule.configureLoader({
                 importMap: {

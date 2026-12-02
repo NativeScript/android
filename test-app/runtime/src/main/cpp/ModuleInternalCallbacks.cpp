@@ -757,6 +757,21 @@ static bool ParseImportMapEntries(v8::Isolate* isolate, v8::Local<v8::Context> c
   return true;
 }
 
+// A scope key matches referrer registry keys by plain prefix, and an http(s)
+// referrer key is spelled by NormalizeHttpModuleUrl, so an http(s) scope key
+// is spelled the same way. Whether it ends in '/' stays as written: the parser
+// gives a path-less URL the path "/", which would narrow the prefix.
+static std::string ImportMapScopePrefix(const std::string& scopeKey) {
+  std::string prefix = NormalizeHttpModuleUrl(scopeKey);
+  if (prefix.empty()) {
+    return scopeKey;
+  }
+  if (scopeKey.back() != '/' && prefix.back() == '/') {
+    prefix.pop_back();
+  }
+  return prefix;
+}
+
 // Parse without touching the live map. On any failure `error` explains what is
 // wrong and `out` is meaningless — the caller keeps whatever it already had.
 // V8's JSON parser stands in for iOS's NSJSONSerialization: escapes, nesting
@@ -862,7 +877,7 @@ static bool ParseImportMap(v8::Isolate* isolate, const std::string& json,
                                  "scope '" + scopePrefix + "'", &entries, error)) {
         return false;
       }
-      out->scopes.emplace_back(scopePrefix, std::move(entries));
+      out->scopes.emplace_back(ImportMapScopePrefix(scopePrefix), std::move(entries));
     }
   }
 
