@@ -18,6 +18,12 @@ import java.util.Map;
  * Loopback HTTP/1.1 fixture server for the in-app Jasmine suite. Mirrors the
  * module-serving routes of the iOS TestRunnerTests ModuleTestServer so the
  * HTTP ESM loader specs can run identically on both platforms.
+ *
+ * Connections are persistent unless the client sends `Connection: close`, so
+ * specs can observe the loader reusing sockets. Like a dev server, every
+ * response carries `Cache-Control: no-cache` unless its route sets its own: a
+ * cacheable answer could otherwise reach a later spec, or a later run through
+ * the loader's on-disk cache, instead of a request.
  */
 public final class ModuleTestServer {
     private static final String JS_MIME = "application/javascript; charset=utf-8";
@@ -31,6 +37,22 @@ public final class ModuleTestServer {
     // /esm/request-stats.json so a spec can prove how often a module was
     // fetched, or that it never was.
     private static final Map<String, Integer> requestCounts = new HashMap<String, Integer>();
+
+    private static final List<Socket> openSockets = new ArrayList<Socket>();
+    private static final Object connectionStatsLock = new Object();
+    private static int connectionsAccepted = 0;
+    // Counted module requests (the ones requestCounts sees) being served now,
+    // and the most seen at once since the last resetPeakConcurrentRequests().
+    private static int requestsInFlight = 0;
+    private static int peakRequestsInFlight = 0;
+
+    /** Per connection: what the current request asked for and whether it was answered. */
+    private static final class Exchange {
+        boolean clientWantsClose;
+        boolean responded;
+    }
+
+    private static final ThreadLocal<Exchange> currentExchange = new ThreadLocal<Exchange>();
 
     private ModuleTestServer() {
     }
@@ -76,12 +98,42 @@ public final class ModuleTestServer {
             }
             workers.clear();
         }
+        // A worker parked reading an idle persistent connection ignores interrupts.
+        synchronized (openSockets) {
+            for (Socket socket : openSockets) {
+                try {
+                    socket.close();
+                } catch (IOException ignored) {
+                }
+            }
+            openSockets.clear();
+        }
         acceptThread = null;
         boundPort = -1;
     }
 
     public static synchronized int getPort() {
         return boundPort;
+    }
+
+    /** TCP connections accepted since the server started. */
+    public static int connectionCount() {
+        synchronized (connectionStatsLock) {
+            return connectionsAccepted;
+        }
+    }
+
+    /** The most counted requests served at once since the last reset. */
+    public static int peakConcurrentRequests() {
+        synchronized (connectionStatsLock) {
+            return peakRequestsInFlight;
+        }
+    }
+
+    public static void resetPeakConcurrentRequests() {
+        synchronized (connectionStatsLock) {
+            peakRequestsInFlight = requestsInFlight;
+        }
     }
 
     private static void acceptLoop(ServerSocket listener) {
@@ -91,6 +143,12 @@ public final class ModuleTestServer {
                 socket = listener.accept();
             } catch (IOException e) {
                 return;
+            }
+            synchronized (connectionStatsLock) {
+                connectionsAccepted++;
+            }
+            synchronized (openSockets) {
+                openSockets.add(socket);
             }
             // A thread per connection: the /esm/timeout.mjs route parks its own
             // thread for delayMs, and the module-graph walk fetches concurrently.
@@ -104,6 +162,9 @@ public final class ModuleTestServer {
                         try {
                             socket.close();
                         } catch (IOException ignored) {
+                        }
+                        synchronized (openSockets) {
+                            openSockets.remove(socket);
                         }
                         synchronized (workers) {
                             workers.remove(Thread.currentThread());
@@ -123,10 +184,46 @@ public final class ModuleTestServer {
         socket.setSoTimeout(30000);
         socket.setTcpNoDelay(true);
 
-        String head = readHead(socket.getInputStream());
-        if (head == null) {
-            return;
+        Exchange exchange = new Exchange();
+        currentExchange.set(exchange);
+        try {
+            InputStream in = socket.getInputStream();
+            while (true) {
+                String head = readHead(in);
+                if (head == null) {
+                    return;
+                }
+                exchange.clientWantsClose = requestsClose(head);
+                exchange.responded = false;
+                handleRequest(socket, head);
+                // A route that returned without answering (an interrupted
+                // delay) leaves nothing that could frame the next response.
+                if (!exchange.responded || exchange.clientWantsClose) {
+                    return;
+                }
+            }
+        } finally {
+            currentExchange.remove();
         }
+    }
+
+    private static boolean requestsClose(String head) {
+        String[] lines = head.split("\r\n");
+        for (int i = 1; i < lines.length; i++) {
+            int colon = lines[i].indexOf(':');
+            if (colon < 0) {
+                continue;
+            }
+            String name = lines[i].substring(0, colon).trim();
+            String value = lines[i].substring(colon + 1).trim();
+            if ("connection".equalsIgnoreCase(name) && "close".equalsIgnoreCase(value)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void handleRequest(Socket socket, String head) throws IOException {
         int lineEnd = head.indexOf("\r\n");
         String requestLine = lineEnd < 0 ? head : head.substring(0, lineEnd);
         String[] parts = requestLine.split(" ");
@@ -152,12 +249,50 @@ public final class ModuleTestServer {
     }
 
     private static void route(Socket socket, String path, String query) throws IOException {
-        if (path.startsWith("/esm/") && !"/esm/request-stats.json".equals(path)) {
-            String target = query.isEmpty() ? path : path + "?" + query;
-            synchronized (requestCounts) {
-                Integer count = requestCounts.get(target);
-                requestCounts.put(target, count == null ? 1 : count + 1);
+        if (!path.startsWith("/esm/") || "/esm/request-stats.json".equals(path)) {
+            routeCounted(socket, path, query, 0);
+            return;
+        }
+        String target = query.isEmpty() ? path : path + "?" + query;
+        int ordinal;
+        synchronized (requestCounts) {
+            Integer count = requestCounts.get(target);
+            ordinal = count == null ? 1 : count + 1;
+            requestCounts.put(target, ordinal);
+        }
+        synchronized (connectionStatsLock) {
+            requestsInFlight++;
+            if (requestsInFlight > peakRequestsInFlight) {
+                peakRequestsInFlight = requestsInFlight;
             }
+        }
+        try {
+            routeCounted(socket, path, query, ordinal);
+        } finally {
+            synchronized (connectionStatsLock) {
+                requestsInFlight--;
+            }
+        }
+    }
+
+    /** `ordinal` is how many times this target has been requested, this one included. */
+    private static void routeCounted(Socket socket, String path, String query, int ordinal)
+            throws IOException {
+        if ("/esm/revision.mjs".equals(path)) {
+            String body = "export const revision = " + ordinal + ";\n";
+            respond(socket, "200 OK", JS_MIME, body.getBytes(UTF8), "Cache-Control", "no-cache");
+            return;
+        }
+
+        // Answers after `delayMs` (default 150), so a burst of these overlaps
+        // on the server and peakConcurrentRequests() shows how many the loader
+        // let through at once.
+        if ("/esm/concurrency.mjs".equals(path)) {
+            if (!sleepFor(intParam(query, "delayMs=", 150))) {
+                return;
+            }
+            respond(socket, "200 OK", JS_MIME, "export const ok = true;\n".getBytes(UTF8));
+            return;
         }
 
         if ("/esm/request-stats.json".equals(path)) {
@@ -429,8 +564,7 @@ public final class ModuleTestServer {
 
     /**
      * Value of the first `&`-separated query component starting with `prefix`,
-     * undecoded. Unknown components (the loader appends cache-bust nonces) are
-     * ignored.
+     * undecoded. Unknown components are ignored.
      */
     private static String param(String query, String prefix) {
         if (query == null || query.length() == 0) {
@@ -490,17 +624,31 @@ public final class ModuleTestServer {
                 .replace("\u0000", "\\u0000");
     }
 
-    private static void respond(Socket socket, String status, String contentType, byte[] body)
-            throws IOException {
+    /** `extraHeaders` alternates names and values. */
+    private static void respond(Socket socket, String status, String contentType, byte[] body,
+                                String... extraHeaders) throws IOException {
         StringBuilder headers = new StringBuilder();
         headers.append("HTTP/1.1 ").append(status).append("\r\n");
         if (contentType != null) {
             headers.append("Content-Type: ").append(contentType).append("\r\n");
         }
+        boolean hasCacheControl = false;
+        for (int i = 0; i + 1 < extraHeaders.length; i += 2) {
+            headers.append(extraHeaders[i]).append(": ").append(extraHeaders[i + 1]).append("\r\n");
+            hasCacheControl |= "cache-control".equalsIgnoreCase(extraHeaders[i]);
+        }
+        if (!hasCacheControl) {
+            headers.append("Cache-Control: no-cache\r\n");
+        }
         headers.append("Content-Length: ").append(body.length).append("\r\n");
-        // One request per connection: the client is HttpURLConnection, which
-        // would otherwise pool a socket this server never services again.
-        headers.append("Connection: close\r\n\r\n");
+        Exchange exchange = currentExchange.get();
+        if (exchange == null || exchange.clientWantsClose) {
+            headers.append("Connection: close\r\n");
+        }
+        headers.append("\r\n");
+        if (exchange != null) {
+            exchange.responded = true;
+        }
 
         OutputStream out = socket.getOutputStream();
         out.write(headers.toString().getBytes(UTF8));

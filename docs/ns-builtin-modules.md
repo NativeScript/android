@@ -426,8 +426,8 @@ apply, worker teardown) belongs to whatever tooling drives it.
 
 | export | description |
 |---|---|
-| `configureLoader(config)` | Installs loader policy for the calling isolate. Sections: `importMap` (`imports` + `scopes`), `volatilePatterns` (URL substrings always re-fetched), `canonicalization` (registry-keying vocabulary). Each **present** section replaces its state wholesale, an empty array included. Throws `TypeError` on any malformed input, having validated the whole config first, so a rejected call installs nothing. |
-| `invalidateModules(urls)` | Evicts the given URLs (canonicalized) from the module registry and marks them bust-next-fetch, so the next network fetch bypasses every HTTP cache layer. Takes an array of strings; throws `TypeError` otherwise. |
+| `configureLoader(config)` | Installs loader policy for the calling isolate. Sections: `importMap` (`imports` + `scopes`), `volatilePatterns` (URL substrings re-requested on every import instead of reused from the registry; see [HTTP caching](#http-caching)), `canonicalization` (registry-keying vocabulary). Each **present** section replaces its state wholesale, an empty array included. Throws `TypeError` on any malformed input, having validated the whole config first, so a rejected call installs nothing. |
+| `invalidateModules(urls)` | Evicts the given URLs (canonicalized) from the module registry, so the next import of each requests it again. That request is an ordinary one: the server's caching headers decide whether a cache may answer it; see [HTTP caching](#http-caching). Takes an array of strings; throws `TypeError` otherwise. |
 | `getLoadedModuleUrls()` | The URL-like keys currently in the module registry, as an array of strings (used to compute full-reload eviction sets). |
 | `createRequire(filenameOrURL)` | A `require` resolving against `filenameOrURL`'s directory (a trailing slash names the directory itself). Accepts an absolute path string, a `file:` URL string, or a URL object; anything else throws `TypeError`, and an `http(s)` base is refused outright because `require()` of a dev-served module is not supported — import those. ES module graphs load under Node's `require(esm)` rule: a graph containing top-level await is refused before it evaluates. |
 | `createPumpingRequire(filenameOrURL, options?)` | Same argument contract and same resolution, but an ES module graph with top-level await is evaluated by driving the loop until it settles, instead of being refused. **Callable only from a task context.** See [Pumping requires](#pumping-requires). |
@@ -979,6 +979,32 @@ as such even when it carries a JavaScript Content-Type — the web likewise
 treats it as a network error for a module script rather than as an empty
 module. The `<essence>` in the foreign-MIME message is the normalized essence,
 not the raw header.
+
+### HTTP caching
+
+The loader fetches modules the way a browser fetches module scripts: the
+request carries no cache directives of its own (no `Cache-Control`, no
+`Pragma`), the URL is requested exactly as resolved, and connections are
+persistent. Whether a stored response may answer a request is decided by the
+**response** headers, so a dev server must send:
+
+- `Cache-Control: no-cache` (ideally with an `ETag` or `Last-Modified`
+  validator, so an unchanged module costs a `304`) or `Cache-Control: no-store`
+  for source modules. Either guarantees that a module re-requested after
+  `invalidateModules` reflects what the server serves now.
+- A long `max-age` with `immutable` only for content-addressed URLs (a hash in
+  the path or query).
+
+A response with neither `Cache-Control` nor `Expires` but with a
+`Last-Modified` header is heuristically cacheable under HTTP and **can** be
+served stale wherever a cache is in play: send explicit cache headers instead.
+
+`invalidateModules` and `volatilePatterns` act on the module registry only.
+The request they cause is an ordinary one.
+
+On Android, module fetches use `HttpURLConnection` with caching turned off: a
+`ResponseCache` the app installs is neither read nor written, and every module
+request reaches the origin.
 
 ### App entries and bootstraps
 

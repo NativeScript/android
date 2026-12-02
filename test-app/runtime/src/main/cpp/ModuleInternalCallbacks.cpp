@@ -869,7 +869,7 @@ v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(v8::Isolate* isolate,
       requestedUrl.c_str());
 
   ModuleFetchResult fetched;
-  if (!HttpFetchModule(requestedUrl, registryKey, fetched)) {
+  if (!HttpFetchModule(requestedUrl, fetched)) {
     TNS_DEBUG(Esm, "[http-esm][load][fetch-fail] request=%s key=%s status=%d",
                    requestedUrl.c_str(), registryKey.c_str(), fetched.status);
     // The classifier's reason names the URL and the cause (status, MIME or
@@ -2312,10 +2312,8 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
   std::shared_ptr<AsyncGraphLoad> loadRef = load;
   const std::string url = target;
   std::shared_ptr<StreamTicket> ticket = BeginStreamedCompile(isolate, *moduleState);
-  // The canonical key is computed here, on the isolate's thread; the fetch
-  // carries it so background threads never touch per-isolate vocabulary.
   const ModuleFetchDeadline deadline = load->fetchDeadline;
-  FetchModuleBodyAsync(url, key, deadline, [loadRef, url, ticket](ModuleFetchResult result) {
+  FetchModuleBodyAsync(url, deadline, [loadRef, url, ticket](ModuleFetchResult result) {
     // Arbitrary thread. Hop to the isolate's home thread as a nestable v8
     // foreground task — delivery is a property of the isolate, not of the
     // thread that started the fetch, and the pumped walk's
@@ -2560,14 +2558,6 @@ void InvalidateModules(v8::Isolate* isolate, v8::Local<v8::Context> context,
     RejectAndClearInvalidatedModuleState(isolate, context, url);
     RemoveModuleFromRegistry(isolate, url);
   }
-
-  // Second layer: the OS HTTP cache is outside our control and may serve
-  // a previous save's body even with no-store headers. Mark every
-  // invalidated key so the NEXT network fetch carries a unique
-  // `__ns_dev_nonce` query param — the network sees a URL it has never
-  // cached and must go to origin. The nonce is transport-only; module
-  // identity stays the canonical URL.
-  MarkKeysForCacheBust(uniqueUrls);
 
   TNS_DEBUG(Registry, "invalidate summary unique=%lu hits=%lu misses=%lu "
                       "(registry now=%lu)",
@@ -3638,8 +3628,8 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
       std::string key = CanonicalizeNormalizedHttpUrlKey(normalizedSpec);
 
       // Volatile-pattern eviction: if the URL matches any configured volatile
-      // pattern, evict the cached module so we always re-fetch. Policy is
-      // supplied exclusively by JS via ns:module `configureLoader({
+      // pattern, evict the registered module so every import requests it
+      // again. Policy is supplied exclusively by JS via ns:module `configureLoader({
       // volatilePatterns })` — the runtime carries no framework or server URL
       // vocabulary of its own.
       bool isVolatile = IsVolatileUrl(vocabulary, normalizedSpec);

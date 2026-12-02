@@ -18,8 +18,6 @@ namespace tns {
 //   - the async background-thread fetch behind the phase-1 module-graph
 //     walk (StartModuleGraphLoad), which is how module bodies
 //     normally arrive,
-//   - eviction plumbing (an eviction-driven fetch nonce that defeats
-//     any HTTP cache layer between the runtime and the origin),
 //   - the remote-module security gate, seeded once from nativescript.config
 //     at boot and never exposed on ns:runtime getConfig/setConfig.
 
@@ -35,9 +33,7 @@ namespace tns {
 // client via ns:module `configureLoader({ canonicalization: {...} })`. It is
 // per-isolate loader vocabulary — installed through SetCanonicalizationConfig
 // in ModuleInternalCallbacks.h — so CanonicalizeHttpUrlKey runs on the
-// isolate's own thread only. The transport never canonicalizes: every entry
-// point takes the canonical key as a parameter, so an off-thread key is
-// impossible to produce by construction.
+// isolate's own thread only. The transport never canonicalizes.
 //
 // When unconfigured, canonicalization is purely mechanical (fragment strip).
 struct CanonicalizationConfig {
@@ -87,11 +83,7 @@ struct ModuleFetchResult {
 // Synchronous module fetch with one retry on transport error — the fallback
 // path for anything the module-graph walk missed. Blocks the calling thread.
 // Returns `result.ok`.
-// `canonicalKey` is the module's canonical registry key, computed by the
-// caller on its isolate's thread — the transport must never canonicalize,
-// since that reads per-isolate loader vocabulary.
-bool HttpFetchModule(const std::string& url, const std::string& canonicalKey,
-                     ModuleFetchResult& result);
+bool HttpFetchModule(const std::string& url, ModuleFetchResult& result);
 
 // An absolute bound on an async module fetch, retries included; nullopt =
 // unbounded.
@@ -102,8 +94,8 @@ using ModuleFetchDeadline = std::optional<std::chrono::steady_clock::time_point>
 // Same response policy as HttpFetchModule, minus the JS-thread block:
 //   - security gate (IsRemoteUrlAllowed) checked up front,
 //   - a JNI HttpURLConnection GET on a background thread with the same
-//     request shape as the sync path (cache-bust nonce, zero-cache headers)
-//     and one retry on transport error.
+//     request shape as the sync path, over persistent connections, and one
+//     retry on transport error.
 // `fetchDeadline` is the enclosing graph load's fetch budget: each attempt
 // clamps its connect and read timeouts to the time remaining, the
 // transport-error retry is skipped once the budget cannot fit it, and an
@@ -113,9 +105,6 @@ using ModuleFetchDeadline = std::optional<std::chrono::steady_clock::time_point>
 // trickling in can still finish past the deadline.
 // `completion(result)` is invoked exactly once, on an arbitrary thread —
 // callers must hop to their JS thread before touching V8.
-// `canonicalKey` as for HttpFetchModule: computed on the calling isolate's
-// thread and carried, because the fetch and its completion run on background
-// threads that cannot read per-isolate vocabulary.
 //
 // Concurrency is capped (kMaxConcurrentModuleFetches). iOS gets the same cap
 // per host from NSURLSession; here it is process-wide, because the fetch
@@ -124,25 +113,8 @@ using ModuleFetchDeadline = std::optional<std::chrono::steady_clock::time_point>
 // fetch thread as one frees — the CALLER never blocks, so this stays safe to
 // call from the JS thread.
 void FetchModuleBodyAsync(
-    const std::string& url, const std::string& canonicalKey, ModuleFetchDeadline fetchDeadline,
+    const std::string& url, ModuleFetchDeadline fetchDeadline,
     std::function<void(ModuleFetchResult result)> completion);
-
-// Mark a set of canonical registry keys so that the NEXT network fetch of
-// each carries a unique `__ns_dev_nonce` query parameter, guaranteeing no
-// HTTP cache layer between the runtime and the origin can satisfy the
-// request. Called by `InvalidateModules` for the eviction set; marks are
-// consumed when a fresh body arrives.
-// The keys are inserted verbatim: canonicalization belongs to the caller's
-// isolate thread (see CanonicalizeHttpUrlKey), and the transport's own
-// background threads have no isolate to read the vocabulary from.
-// The nonce is transport-only and never affects module identity.
-void MarkKeysForCacheBust(const std::vector<std::string>& canonicalKeys);
-
-// Clear the transport's process-wide state (cache-bust marks). MUST be
-// called inside Runtime::DestroyRuntime() before isolate
-// disposal — and only for the MAIN isolate (worker teardown must not wipe
-// shared state the main isolate still uses).
-void CleanupHttpLoaderGlobals();
 
 // ─────────────────────────────────────────────────────────────
 // Remote-module security gate

@@ -1334,6 +1334,51 @@ describe("HTTP ESM Loader", function () {
         // Each present configureLoader section replaces its state wholesale, so
         // an empty array is explicit policy — "nothing is volatile any more" —
         // not a no-op.
+        describe("connections and revalidation", function () {
+            useHttpTimeout();
+
+            var nsModule = require("ns:module");
+            var server = com.tns.tests.ModuleTestServer;
+
+            // The revision route answers `Cache-Control: no-cache`, as a dev
+            // server does for source modules, and numbers each response, so a
+            // re-import answered without reaching the server would repeat
+            // revision 1.
+            it("re-imports the server's current body after invalidateModules", function (done) {
+                var url = origin + "/esm/revision.mjs?k=invalidate";
+                import(url).then(function (first) {
+                    nsModule.invalidateModules([url]);
+                    return import(url).then(function (second) {
+                        expect([first.revision, second.revision]).toEqual([1, 2]);
+                        done();
+                    });
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("fetches consecutive modules over persistent connections", function (done) {
+                var count = 6;
+                var before = server.connectionCount();
+                var chain = Promise.resolve();
+                for (var i = 0; i < count; i++) {
+                    (function (url) {
+                        chain = chain.then(function () {
+                            return import(url);
+                        });
+                    })(origin + "/esm/revision.mjs?k=reuse-" + i);
+                }
+                chain.then(function () {
+                    // One new connection would be exact; the margin covers a
+                    // pooled socket the server's idle timeout closed meanwhile.
+                    expect(server.connectionCount() - before).toBeLessThan(count - 2);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+        });
+
         describe("volatile patterns", function () {
             useHttpTimeout();
 

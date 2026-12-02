@@ -46,9 +46,10 @@ struct LoaderVocabulary {
     // code is served as-is.
     ParsedImportMap importMap;
 
-    // URLs matching any of these substrings are always re-fetched (the cache is
-    // evicted before loading). The vocabulary is server/framework policy, so
-    // the runtime carries no framework-specific URL strings of its own.
+    // URLs matching any of these substrings are re-requested on every import
+    // instead of being reused from the registry. The vocabulary is
+    // server/framework policy, so the runtime carries no framework-specific URL
+    // strings of its own.
     std::vector<std::string> volatilePatterns;
 
     CanonicalizationConfig canonicalization;
@@ -243,7 +244,7 @@ void InitializeImportMetaObject(v8::Local<v8::Context> context,
 // through the copy taken at spawn.
 bool SetImportMap(const std::string& json, std::string* error);
 
-// Set URL patterns that should bypass module cache (e.g. "?v=", "/hot/")
+// Set URL patterns that should bypass the module registry (e.g. "?v=", "/hot/")
 // on the calling isolate.
 void SetVolatilePatterns(const std::vector<std::string>& patterns);
 
