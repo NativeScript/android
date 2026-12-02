@@ -101,9 +101,10 @@ join by adding a row to `kLazyGlobals`.
 Two neighbours of that set are deliberately not in it. `worker-events.js` is
 **eager**: it defines the handler attributes on `Worker.prototype` and the
 worker global scope, which have to exist before app code assigns one.
-`node-worker-threads.js` is a **public builtin module** (`node:worker_threads`)
-rather than a lazy global — it is reached by specifier, so nothing places a
-name for it.
+`node-worker-threads.js` (`node:worker_threads`) and `ns-worker-threads.js`
+(`ns:worker_threads`, the runtime's own `Worker`, which the shim wraps) are
+**public builtin modules** rather than lazy globals — they are reached by
+specifier, so nothing places a name for them.
 
 An **eager** file can also feed the tier: `events.js` (eager, `Events::Init`)
 exports `CustomEvent`, and the `CustomEvent` row reads it through the same

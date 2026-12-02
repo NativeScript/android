@@ -165,6 +165,22 @@ namespace tns {
         static void NewThreadCallback(const v8::FunctionCallbackInfo<v8::Value> &args);
 
         /*
+         * Installs the `Worker` constructor on `globalTemplate` and keeps its
+         * template for WorkerConstructor.
+         */
+        static void InitWorkerConstructor(v8::Isolate *isolate,
+                                          v8::Local<v8::ObjectTemplate> globalTemplate);
+
+        /*
+         * The Worker constructor of `context`: the function the template
+         * InitWorkerConstructor installed produces for it, which is the object
+         * the global of that name was created with, whatever
+         * `globalThis.Worker` names by now. Empty, with an exception pending,
+         * when the runtime is tearing down.
+         */
+        static v8::MaybeLocal<v8::Function> WorkerConstructor(v8::Local<v8::Context> context);
+
+        /*
          * parent -> worker messaging
          * Fired when a Worker instance's postMessage is called.
          * Serializes the payload (structured clone) and queues it on the

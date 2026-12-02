@@ -39,6 +39,7 @@ MaybeLocal<Object> NsInteropAndroidBinding(Local<Context> context);
 MaybeLocal<Object> NsModuleBinding(Local<Context> context);
 MaybeLocal<Object> NsRuntimeBinding(Local<Context> context);
 MaybeLocal<Object> NsUtilBinding(Local<Context> context);
+MaybeLocal<Object> NsWorkerThreadsBinding(Local<Context> context);
 
 struct Registration {
     const char* specifier;
@@ -68,6 +69,7 @@ constexpr Registration kRegistry[] = {
         {"ns:module", BuiltinId::kNsModule, NsModuleBinding},
         {"ns:runtime", BuiltinId::kNsRuntime, NsRuntimeBinding},
         {"ns:util", BuiltinId::kNsUtil, NsUtilBinding},
+        {"ns:worker_threads", BuiltinId::kNsWorkerThreads, NsWorkerThreadsBinding},
         {"node:module", BuiltinId::kNodeModule, nullptr},
         {"node:url", BuiltinId::kNodeUrl, nullptr},
         {"node:util", BuiltinId::kNodeUtil, nullptr},
@@ -326,6 +328,23 @@ MaybeLocal<Object> NsRuntimeBinding(Local<Context> context) {
                  .FromMaybe(false) ||
         !binding->Set(context, ArgConverter::ConvertToV8String(isolate, "findLeakCycles"),
                       findLeakCycles)
+                 .FromMaybe(false)) {
+        return MaybeLocal<Object>();
+    }
+    return binding;
+}
+
+/*
+ * The Worker constructor for ns:worker_threads: the context's own, from the
+ * template CallbackHandlers::InitWorkerConstructor installed, rather than
+ * whatever `globalThis.Worker` names by the time the module is first required.
+ */
+MaybeLocal<Object> NsWorkerThreadsBinding(Local<Context> context) {
+    Isolate* isolate = v8::Isolate::GetCurrent();
+    Local<Object> binding = Object::New(isolate);
+    Local<v8::Function> worker;
+    if (!CallbackHandlers::WorkerConstructor(context).ToLocal(&worker) ||
+        !binding->Set(context, ArgConverter::ConvertToV8String(isolate, "Worker"), worker)
                  .FromMaybe(false)) {
         return MaybeLocal<Object>();
     }
