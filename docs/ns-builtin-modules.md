@@ -517,10 +517,14 @@ how HTTP module bodies large enough for a background compile were compiled
 `fellBack` to the JS thread), the background compiles `running` now, and the
 isolate teardowns that waited one out (`teardownWaits`), and
 `httpFetchDiagnostics(url)`, which returns how the loader would fetch `url`:
-its `hostClass` (`"loopback"` or `"remote"`, see
-[Fetch concurrency](#fetch-concurrency)) and that class's `concurrency`, and
-throws `httpFetchDiagnostics expects a URL string` otherwise; release builds
-omit all four. Missing members are simply absent — never
+the active `transport` (`"okhttp"` or `"platform"`, see
+[HTTP caching](#http-caching)), its `hostClass` (`"loopback"` or `"remote"`,
+see [Fetch concurrency](#fetch-concurrency)) and that class's `concurrency`, and
+throws `httpFetchDiagnostics expects a URL string` otherwise, and
+`forcePlatformHttpTransport(force)`, which makes every isolate's later module
+fetches use the platform transport even when the app ships OkHttp (`false`
+undoes it) and throws `forcePlatformHttpTransport expects a boolean`
+otherwise; release builds omit all five. Missing members are simply absent — never
 present-but-throwing — so feature checks work. The module is registered in
 every build: the security boundary for remote module loading sits at the
 network layer (`security.allowRemoteModules` in nativescript.config, enforced
@@ -1006,9 +1010,32 @@ served stale wherever a cache is in play: send explicit cache headers instead.
 `invalidateModules` and `volatilePatterns` act on the module registry only.
 The request they cause is an ordinary one.
 
-On Android, module fetches use `HttpURLConnection` with caching turned off: a
-`ResponseCache` the app installs is neither read nor written, and every module
-request reaches the origin.
+On Android, which of the two transports fetches modules depends on whether the
+app ships OkHttp (`com.squareup.okhttp3:okhttp`, 3.x to 5.x):
+
+| | OkHttp in the app | no OkHttp |
+|---|---|---|
+| client | a dedicated `OkHttpClient`, never one the app configured | `HttpURLConnection` |
+| HTTP cache | its own, on disk: `ns-module-http-cache` in the app's cache directory, 256 MB | none: a `ResponseCache` the app installs is neither read nor written, and every request reaches the origin |
+
+Both send the same request headers, follow redirects within the same
+protocol, apply the same timeouts and fetch deadline, pass the same security
+gate and classify responses the same way. Besides caching, these differences
+remain:
+
+- Process-wide `java.net` defaults reach only `HttpURLConnection`: a default
+  `CookieHandler`, `Authenticator`, and
+  `HttpsURLConnection.setDefaultSSLSocketFactory` /
+  `setDefaultHostnameVerifier`. The loader's OkHttp client uses none of them,
+  so an https dev server trusted only through those defaults loads modules
+  over `HttpURLConnection` but not over OkHttp.
+- The platform connection pool keeps only a few idle connections, so after a
+  burst of fetches fewer of them are reused than with OkHttp.
+- OkHttp negotiates HTTP/2 with https servers that offer it, and then runs
+  concurrent fetches as streams on one connection.
+The OkHttp cache can answer a fresh response without a request, even after an
+app restart, and revalidates a stored response with its validator. The
+synchronous fallback fetch uses the same transport as the graph walk.
 
 ### Fetch concurrency
 

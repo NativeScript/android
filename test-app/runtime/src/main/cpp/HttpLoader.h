@@ -93,9 +93,9 @@ using ModuleFetchDeadline = std::optional<std::chrono::steady_clock::time_point>
 // module-graph walk (see StartModuleGraphLoad in ModuleInternalCallbacks.h).
 // Same response policy as HttpFetchModule, minus the JS-thread block:
 //   - security gate (IsRemoteUrlAllowed) checked up front,
-//   - a JNI HttpURLConnection GET on a background thread with the same
-//     request shape as the sync path, over persistent connections, and one
-//     retry on transport error.
+//   - a GET on a background thread through the active transport (see
+//     ActiveModuleTransportName) with the same request shape as the sync
+//     path, over persistent connections, and one retry on transport error.
 // `fetchDeadline` is the enclosing graph load's fetch budget: each attempt
 // clamps its connect and read timeouts to the time remaining, the
 // transport-error retry is skipped once the budget cannot fit it, and an
@@ -115,6 +115,18 @@ using ModuleFetchDeadline = std::optional<std::chrono::steady_clock::time_point>
 void FetchModuleBodyAsync(
     const std::string& url, ModuleFetchDeadline fetchDeadline,
     std::function<void(ModuleFetchResult result)> completion);
+
+// The transport both fetch paths use: "okhttp" when the app ships OkHttp
+// (com.tns.OkHttpModuleFetcher: a dedicated client with an on-disk HTTP cache
+// under <cacheDir>/ns-module-http-cache), otherwise "platform"
+// (HttpURLConnection, uncached). Request headers, timeouts, redirects, the
+// security gate and response classification are the same on both.
+const char* ActiveModuleTransportName();
+
+// Debug builds only (ns:module forcePlatformHttpTransport): fetch through the
+// platform transport even when OkHttp is available, so that fallback stays
+// testable in an app that ships OkHttp.
+void SetForcePlatformModuleTransport(bool force);
 
 // Which concurrency cap a module URL's fetches share.
 //   kLoopback: the host is 127.0.0.1, [::1] or localhost. On a device that

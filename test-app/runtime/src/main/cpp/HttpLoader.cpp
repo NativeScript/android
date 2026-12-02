@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstring>
@@ -572,6 +573,136 @@ bool HttpFetchModule(const std::string& url, ModuleFetchResult& result) {
     return true;
 }
 
+// ── OkHttp transport (see ActiveModuleTransportName) ─────────
+
+struct OkHttpBridge {
+    jclass fetcher = nullptr;
+    jmethodID fetch = nullptr;
+    jfieldID status = nullptr;
+    jfieldID contentType = nullptr;
+    jfieldID body = nullptr;
+};
+
+static std::atomic<bool> s_forcePlatformTransport{false};
+static std::atomic<bool> s_okHttpIncompatible{false};
+
+// Null when the app does not ship OkHttp. isAvailable() is the first call into
+// the bridge: nothing else there may run without okhttp3.
+static const OkHttpBridge* OkHttpBridgeIfAvailable() {
+    static std::once_flag once;
+    static OkHttpBridge bridge;
+    static bool available = false;
+    std::call_once(once, [] {
+        try {
+            JEnv env;
+            JNIEnv* raw = env;
+            jclass fetcher = env.FindClass("com/tns/OkHttpModuleFetcher");
+            jclass result = fetcher ? env.FindClass("com/tns/OkHttpModuleFetcher$Result") : nullptr;
+            if (!fetcher || !result) {
+                raw->ExceptionClear();
+                return;
+            }
+            jmethodID isAvailable = raw->GetStaticMethodID(fetcher, "isAvailable", "()Z");
+            if (!isAvailable) {
+                raw->ExceptionClear();
+                return;
+            }
+            const jboolean okhttp = raw->CallStaticBooleanMethod(fetcher, isAvailable);
+            if (raw->ExceptionCheck() || okhttp != JNI_TRUE) {
+                raw->ExceptionClear();
+                return;
+            }
+            bridge.fetch = raw->GetStaticMethodID(
+                    fetcher, "fetch", "(Ljava/lang/String;III)Lcom/tns/OkHttpModuleFetcher$Result;");
+            bridge.status = bridge.fetch ? raw->GetFieldID(result, "status", "I") : nullptr;
+            bridge.contentType = bridge.status ? raw->GetFieldID(result, "contentType",
+                                                                 "Ljava/lang/String;")
+                                               : nullptr;
+            bridge.body = bridge.contentType ? raw->GetFieldID(result, "body", "[B") : nullptr;
+            if (!bridge.body) {
+                raw->ExceptionClear();
+                return;
+            }
+            bridge.fetcher = fetcher;
+            available = true;
+        } catch (...) {
+            // Platform transport.
+        }
+    });
+    return available ? &bridge : nullptr;
+}
+
+static const OkHttpBridge* ActiveOkHttpBridge() {
+    if (s_forcePlatformTransport.load(std::memory_order_relaxed) ||
+        s_okHttpIncompatible.load(std::memory_order_relaxed)) {
+        return nullptr;
+    }
+    return OkHttpBridgeIfAvailable();
+}
+
+const char* ActiveModuleTransportName() {
+    return ActiveOkHttpBridge() != nullptr ? "okhttp" : "platform";
+}
+
+void SetForcePlatformModuleTransport(bool force) {
+    s_forcePlatformTransport.store(force, std::memory_order_relaxed);
+}
+
+// The OkHttp counterpart of the HttpURLConnection exchange in
+// PerformHttpFetchOnceSync, with the same contract: false for a transport
+// failure, true once a status arrived. A failed body read only fails the
+// transport when the status is 2xx, since otherwise the status alone decides.
+// Empty when the app's OkHttp turned out to lack a call the bridge makes; the
+// caller then fetches through HttpURLConnection.
+template <typename OnFailure>
+static std::optional<bool> PerformOkHttpFetch(JEnv& env, const OkHttpBridge& bridge,
+                                              const std::string& url, int timeoutMs,
+                                              std::string& out, std::string& contentType,
+                                              int& status, OnFailure recordStageFailure) {
+    JNIEnv* raw = env;
+    // The pool keeps at least as many idle connections as the most fetches
+    // that can run at once, so a burst's connections all survive to be reused.
+    const size_t maxIdle = std::max(ModuleFetchConcurrency(ModuleFetchHostClass::kLoopback),
+                                    ModuleFetchConcurrency(ModuleFetchHostClass::kRemote));
+    jstring jUrl = raw->NewStringUTF(url.c_str());
+    if (jUrl == nullptr) {
+        raw->ExceptionClear();
+        return false;
+    }
+    jobject result = raw->CallStaticObjectMethod(bridge.fetcher, bridge.fetch, jUrl,
+                                                 static_cast<jint>(timeoutMs),
+                                                 static_cast<jint>(ModuleFetchTimeoutMs()),
+                                                 static_cast<jint>(maxIdle));
+    {
+        std::string excClass, excMsg;
+        if (DrainPendingJniException(env, excClass, excMsg)) {
+            recordStageFailure("okhttp-execute", excClass, excMsg);
+            return false;
+        }
+    }
+    if (result == nullptr) {
+        s_okHttpIncompatible.store(true, std::memory_order_relaxed);
+        return std::nullopt;
+    }
+
+    status = raw->GetIntField(result, bridge.status);
+    auto jct = static_cast<jstring>(raw->GetObjectField(result, bridge.contentType));
+    if (jct != nullptr) {
+        contentType = ArgConverter::jstringToString(jct);
+    }
+    auto bytes = static_cast<jbyteArray>(raw->GetObjectField(result, bridge.body));
+    if (bytes == nullptr) {
+        recordStageFailure("read-body", "", "the response body could not be read");
+        return !(status >= 200 && status < 300);
+    }
+    const jsize len = raw->GetArrayLength(bytes);
+    out.resize(static_cast<size_t>(len));
+    if (len > 0) {
+        raw->GetByteArrayRegion(bytes, 0, len, reinterpret_cast<jbyte*>(&out[0]));
+    }
+    return true;
+}
+
 // Runs on whichever thread drives the fetch — the JS thread for the sync path,
 // a detached background thread for the async one.
 //
@@ -618,6 +749,13 @@ static bool PerformHttpFetchOnceSync(const std::string& url, int timeoutMs, std:
 
     try {
         StrictModeScope strictMode(env);
+
+        if (const OkHttpBridge* okhttp = ActiveOkHttpBridge()) {
+            if (std::optional<bool> fetched = PerformOkHttpFetch(
+                        env, *okhttp, url, timeoutMs, out, contentType, status, recordStageFailure)) {
+                return *fetched;
+            }
+        }
 
         jclass clsURL = env.FindClass("java/net/URL");
         if (!clsURL) return false;

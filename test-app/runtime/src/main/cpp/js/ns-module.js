@@ -7,8 +7,9 @@
 //
 // Membership varies by build:
 //   - `canonicalizeHttpUrlKey`, `remoteUrlMatchesAllowlist`,
-//     `streamedCompileStats` and `httpFetchDiagnostics` exist only in debug
-//     builds (test diagnostics).
+//     `streamedCompileStats`, `httpFetchDiagnostics` and
+//     `forcePlatformHttpTransport` exist only in debug builds (test
+//     diagnostics and switches).
 // Missing members are simply absent — never present-but-throwing — so
 // feature checks work.
 
@@ -189,6 +190,9 @@ if (binding.streamedCompileStats !== undefined) {
 }
 if (binding.httpFetchDiagnostics !== undefined) {
   surface.httpFetchDiagnostics = binding.httpFetchDiagnostics;
+}
+if (binding.forcePlatformHttpTransport !== undefined) {
+  surface.forcePlatformHttpTransport = binding.forcePlatformHttpTransport;
 }
 
 module.exports = ObjectFreeze(surface);

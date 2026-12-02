@@ -507,6 +507,48 @@ public class Runtime {
         return new int[] {0, 0};
     }
 
+    /**
+     * Where the HTTP module loader's OkHttp transport keeps its HTTP cache:
+     * {@code ns-module-http-cache} under the app's cache directory (the app's
+     * data directory's {@code cache}, which is what Context.getCacheDir()
+     * returns), or null before the runtime is configured. A secondary process
+     * ({@code package:name}) gets its own directory, since an OkHttp cache
+     * directory must not be shared between processes.
+     */
+    static File getModuleHttpCacheDir() {
+        Runtime runtime = com.tns.Runtime.getCurrentRuntime();
+        StaticConfiguration config = runtime != null && runtime.config != null
+                ? runtime.config
+                : staticConfiguration;
+        if (config == null || config.rootDir == null) {
+            return null;
+        }
+        String name = "ns-module-http-cache";
+        String process = currentProcessName();
+        int colon = process != null ? process.indexOf(':') : -1;
+        if (colon >= 0) {
+            name += "-" + process.substring(colon + 1).replaceAll("[^A-Za-z0-9._-]", "_");
+        }
+        return new File(new File(config.rootDir, "cache"), name);
+    }
+
+    private static String currentProcessName() {
+        try (java.io.FileInputStream in = new java.io.FileInputStream("/proc/self/cmdline")) {
+            byte[] buffer = new byte[256];
+            int length = in.read(buffer);
+            if (length <= 0) {
+                return null;
+            }
+            int end = 0;
+            while (end < length && buffer[end] != 0) {
+                end++;
+            }
+            return new String(buffer, 0, end, java.nio.charset.StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
     private static final int NO_OWNING_RUNTIME = -1;
 
     /*

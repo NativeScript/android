@@ -41,14 +41,15 @@ public final class ModuleTestServer {
     private static final List<Socket> openSockets = new ArrayList<Socket>();
     private static final Object connectionStatsLock = new Object();
     private static int connectionsAccepted = 0;
-    // Counted module requests (the ones requestCounts sees) being served now,
-    // and the most seen at once since the last resetPeakConcurrentRequests().
-    private static int requestsInFlight = 0;
+    // /esm/concurrency.mjs requests being served now, and the most seen at once
+    // since the last resetPeakConcurrentRequests().
+    private static int concurrencyRequestsInFlight = 0;
     private static int peakRequestsInFlight = 0;
 
     /** Per connection: what the current request asked for and whether it was answered. */
     private static final class Exchange {
         boolean clientWantsClose;
+        String ifNoneMatch;
         boolean responded;
     }
 
@@ -123,7 +124,7 @@ public final class ModuleTestServer {
         }
     }
 
-    /** The most counted requests served at once since the last reset. */
+    /** The most /esm/concurrency.mjs requests served at once since the last reset. */
     public static int peakConcurrentRequests() {
         synchronized (connectionStatsLock) {
             return peakRequestsInFlight;
@@ -132,7 +133,7 @@ public final class ModuleTestServer {
 
     public static void resetPeakConcurrentRequests() {
         synchronized (connectionStatsLock) {
-            peakRequestsInFlight = requestsInFlight;
+            peakRequestsInFlight = concurrencyRequestsInFlight;
         }
     }
 
@@ -181,7 +182,9 @@ public final class ModuleTestServer {
     }
 
     private static void handle(Socket socket) throws IOException {
-        socket.setSoTimeout(30000);
+        // Outlives both clients' 5-minute pooled-connection keep-alive, so a
+        // reused socket is never one the server already closed.
+        socket.setSoTimeout(330000);
         socket.setTcpNoDelay(true);
 
         Exchange exchange = new Exchange();
@@ -193,7 +196,8 @@ public final class ModuleTestServer {
                 if (head == null) {
                     return;
                 }
-                exchange.clientWantsClose = requestsClose(head);
+                exchange.clientWantsClose = "close".equalsIgnoreCase(requestHeader(head, "Connection"));
+                exchange.ifNoneMatch = requestHeader(head, "If-None-Match");
                 exchange.responded = false;
                 handleRequest(socket, head);
                 // A route that returned without answering (an interrupted
@@ -207,20 +211,16 @@ public final class ModuleTestServer {
         }
     }
 
-    private static boolean requestsClose(String head) {
+    /** The first value of request header `name`, or null. */
+    private static String requestHeader(String head, String name) {
         String[] lines = head.split("\r\n");
         for (int i = 1; i < lines.length; i++) {
             int colon = lines[i].indexOf(':');
-            if (colon < 0) {
-                continue;
-            }
-            String name = lines[i].substring(0, colon).trim();
-            String value = lines[i].substring(colon + 1).trim();
-            if ("connection".equalsIgnoreCase(name) && "close".equalsIgnoreCase(value)) {
-                return true;
+            if (colon >= 0 && name.equalsIgnoreCase(lines[i].substring(0, colon).trim())) {
+                return lines[i].substring(colon + 1).trim();
             }
         }
-        return false;
+        return null;
     }
 
     private static void handleRequest(Socket socket, String head) throws IOException {
@@ -260,17 +260,24 @@ public final class ModuleTestServer {
             ordinal = count == null ? 1 : count + 1;
             requestCounts.put(target, ordinal);
         }
-        synchronized (connectionStatsLock) {
-            requestsInFlight++;
-            if (requestsInFlight > peakRequestsInFlight) {
-                peakRequestsInFlight = requestsInFlight;
+        // Only the cap spec's route counts: a slow route an earlier spec gave
+        // up on can still hold a server thread.
+        final boolean tracked = "/esm/concurrency.mjs".equals(path);
+        if (tracked) {
+            synchronized (connectionStatsLock) {
+                concurrencyRequestsInFlight++;
+                if (concurrencyRequestsInFlight > peakRequestsInFlight) {
+                    peakRequestsInFlight = concurrencyRequestsInFlight;
+                }
             }
         }
         try {
             routeCounted(socket, path, query, ordinal);
         } finally {
-            synchronized (connectionStatsLock) {
-                requestsInFlight--;
+            if (tracked) {
+                synchronized (connectionStatsLock) {
+                    concurrencyRequestsInFlight--;
+                }
             }
         }
     }
@@ -281,6 +288,31 @@ public final class ModuleTestServer {
         if ("/esm/revision.mjs".equals(path)) {
             String body = "export const revision = " + ordinal + ";\n";
             respond(socket, "200 OK", JS_MIME, body.getBytes(UTF8), "Cache-Control", "no-cache");
+            return;
+        }
+
+        // Fresh for ten minutes, so an HTTP cache answers a repeat request
+        // without reaching the server; the body numbers the requests that did.
+        if ("/esm/cached.mjs".equals(path)) {
+            String body = "export const revision = " + ordinal + ";\n";
+            respond(socket, "200 OK", JS_MIME, body.getBytes(UTF8), "Cache-Control", "max-age=600");
+            return;
+        }
+
+        // `no-cache` with a validator: a conditional request that still holds
+        // the current ETag gets a bodiless 304, so a revalidated module keeps
+        // the revision of the response that was stored.
+        if ("/esm/etag.mjs".equals(path)) {
+            String etag = "\"" + path + "?" + query + "\"";
+            Exchange exchange = currentExchange.get();
+            if (exchange != null && etag.equals(exchange.ifNoneMatch)) {
+                respond(socket, "304 Not Modified", null, new byte[0],
+                        "Cache-Control", "no-cache", "ETag", etag);
+                return;
+            }
+            String body = "export const revision = " + ordinal + ";\n";
+            respond(socket, "200 OK", JS_MIME, body.getBytes(UTF8),
+                    "Cache-Control", "no-cache", "ETag", etag);
             return;
         }
 
