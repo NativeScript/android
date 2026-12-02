@@ -142,25 +142,6 @@ static std::string NormalizePath(const std::string& path) {
   return NormalizeDotSegments(path);
 }
 
-// Convert a file:// URL to a filesystem path. Handles both file:///a/b and
-// file:/a/b variants. Percent-decoding is deliberately omitted — the runtime
-// only emits ASCII file:// URLs internally.
-static std::string FileURLToPath(const std::string& url) {
-  if (url.empty()) return url;
-  if (!StartsWith(url, "file://")) return url;
-  std::string tail = url.substr(7);
-  // Strip host component when present (file://host/path → /path). NS never
-  // emits a host, but be tolerant.
-  if (!tail.empty() && tail[0] != '/') {
-    size_t slash = tail.find('/');
-    tail = (slash == std::string::npos) ? std::string() : tail.substr(slash);
-  }
-  // Drop query and fragment — these have no meaning for filesystem paths.
-  size_t cut = tail.find_first_of("?#");
-  if (cut != std::string::npos) tail = tail.substr(0, cut);
-  return NormalizePath(tail);
-}
-
 // Forward declarations for helpers referenced before their definitions.
 static const char* ModuleStatusToString(v8::Module::Status status);
 static void KillAsyncGraphLoadsForIsolate(v8::Isolate* isolate);
@@ -806,7 +787,12 @@ std::string CanonicalizeRegistryKey(const std::string& key) {
     registryKey = CanonicalizeNormalizedHttpUrlKey(httpUrl);
     classification = "http";
   } else if (StartsWith(key, "file://")) {
-    registryKey = NormalizePath(FileURLToPath(key)) + ModuleQuery(key);
+    // The path is spelled verbatim, so a '#' before the query is part of it;
+    // only after the query does one start a fragment.
+    const size_t queryAt = key.find('?');
+    registryKey = NormalizePath(FileModulePath(key)) +
+                  (queryAt == std::string::npos ? std::string()
+                                                : ModuleQuery(key.substr(queryAt)));
     classification = "file-url";
   } else if (StartsWith(key, "blob:")) {
     registryKey = key;

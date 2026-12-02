@@ -465,3 +465,120 @@ describe("file module instances per query", function () {
     });
 });
 
+
+// A script's URL spells its path verbatim, so a '#' in a directory name is part
+// of the path there, not a fragment. A specifier is a URL, so the fixtures are
+// reached through require(), which takes a path. Written at run time: the
+// fixture lives in the app's files directory only for the duration of the
+// specs.
+describe("a script in a directory whose name contains '#'", function () {
+    var appRoot = __dirname.slice(0, __dirname.length - "/tests".length);
+    var fixtureDir = appRoot + "/esm/hash#dir";
+
+    function writeFile(path, body) {
+        var writer = new java.io.OutputStreamWriter(new java.io.FileOutputStream(path), "UTF-8");
+        try {
+            writer.write(body);
+        } finally {
+            writer.close();
+        }
+    }
+
+    beforeAll(function () {
+        new java.io.File(fixtureDir).mkdirs();
+        writeFile(fixtureDir + "/spawner.js",
+                  "exports.start = function () { return new Worker(\"./w.js\"); };\n");
+        writeFile(fixtureDir + "/w.js", "postMessage(\"hash-dir-worker\");\n");
+        writeFile(fixtureDir + "/loader.js",
+                  "exports.loadSibling = function () {\n" +
+                  "    return import(\"./sibling.mjs\").then(function (m) { return m.name; });\n" +
+                  "};\n" +
+                  "exports.loadModule = function () { return import(\"./module.mjs\"); };\n");
+        writeFile(fixtureDir + "/module.mjs",
+                  "import { createRequire } from \"ns:module\";\n" +
+                  "export function loadSibling() {\n" +
+                  "    return import(\"./sibling.mjs\").then((m) => m.name);\n" +
+                  "}\n" +
+                  "export function requireSibling() {\n" +
+                  "    return createRequire(import.meta.url)(\"./sibling-cjs.js\").name;\n" +
+                  "}\n");
+        writeFile(fixtureDir + "/sibling.mjs", "export const name = \"hash-dir-sibling\";\n");
+        writeFile(fixtureDir + "/sibling-cjs.js", "exports.name = \"hash-dir-sibling-cjs\";\n");
+    });
+
+    function loader() {
+        return require(fixtureDir + "/loader.js");
+    }
+
+    function fail(done) {
+        return function (e) {
+            expect("rejected: " + String((e && e.message) || e)).toBe("resolved");
+            done();
+        };
+    }
+
+    it("resolves a relative import() from a script there", function (done) {
+        loader().loadSibling().then(function (name) {
+            expect(name).toBe("hash-dir-sibling");
+            done();
+        }, fail(done));
+    });
+
+    it("resolves a relative import() from a module there", function (done) {
+        loader().loadModule().then(function (m) {
+            return m.loadSibling();
+        }).then(function (name) {
+            expect(name).toBe("hash-dir-sibling");
+            done();
+        }, fail(done));
+    });
+
+    it("creates a require from a module's import.meta.url there", function (done) {
+        loader().loadModule().then(function (m) {
+            expect(m.requireSibling()).toBe("hash-dir-sibling-cjs");
+            done();
+        }, fail(done));
+    });
+
+    afterAll(function () {
+        var dirFile = new java.io.File(fixtureDir);
+        var names = dirFile.list();
+        if (names !== null) {
+            for (var i = 0; i < names.length; i++) {
+                new java.io.File(dirFile, names[i]).delete();
+            }
+        }
+        dirFile.delete();
+    });
+
+    it("starts a relative worker from that directory", function (done) {
+        var worker;
+        var timer = setTimeout(function () {
+            if (worker) {
+                worker.terminate();
+            }
+            expect("no message").toBe("hash-dir-worker");
+            done();
+        }, 10000);
+        function finish(actual) {
+            clearTimeout(timer);
+            if (worker) {
+                worker.terminate();
+            }
+            expect(actual).toBe("hash-dir-worker");
+            done();
+        }
+        try {
+            worker = require(fixtureDir + "/spawner.js").start();
+        } catch (e) {
+            finish("threw: " + String((e && e.message) || e));
+            return;
+        }
+        worker.onerror = function (e) {
+            finish("error: " + String((e && e.message) || e));
+        };
+        worker.onmessage = function (msg) {
+            finish(msg.data);
+        };
+    }, 15000);
+});
