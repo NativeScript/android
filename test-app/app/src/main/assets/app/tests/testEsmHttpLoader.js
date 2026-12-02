@@ -1664,48 +1664,53 @@ describe("HTTP ESM Loader", function () {
                 });
             });
 
-            it("clears without throwing when the platform transport is in use", function () {
-                nsModule.forcePlatformHttpTransport(true);
-                expect(function () {
-                    nsModule.clearHttpCache();
-                }).not.toThrow();
+            it("reaches the origin every time and stores nothing while off", function (done) {
+                requireOkHttp();
+                var target = "/esm/cached.mjs?k=off-" + runTag;
+                var revisions = [];
+                nsModule.setHttpCacheEnabled(false);
+                import(origin + target).then(function (m) {
+                    revisions.push(m.revision);
+                    return reimport(target);
+                }).then(function (revision) {
+                    revisions.push(revision);
+                    return requestStats(target);
+                }).then(function (stats) {
+                    expect(stats.count).toBe(2);
+                    expect(stats.cacheControl).toBe("no-cache");
+                    expect(stats.pragma).toBe("no-cache");
+                    // Nothing was stored while off, so the next fetch with
+                    // the cache back on reaches the origin too.
+                    nsModule.setHttpCacheEnabled(true);
+                    return reimport(target);
+                }).then(function (revision) {
+                    revisions.push(revision);
+                    return requestStats(target);
+                }).then(function (stats) {
+                    expect(revisions).toEqual([1, 2, 3]);
+                    expect(stats.count).toBe(3);
+                    expect(stats.cacheControl).toBeNull();
+                    expect(stats.pragma).toBeNull();
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
             });
 
-            ["okhttp", "platform"].forEach(function (transport) {
-                it("reaches the origin every time and stores nothing while off, over " + transport, function (done) {
-                    if (transport === "okhttp") {
-                        requireOkHttp();
-                    }
-                    nsModule.forcePlatformHttpTransport(transport === "platform");
-                    var target = "/esm/cached.mjs?k=off-" + transport + "-" + runTag;
-                    var revisions = [];
-                    nsModule.setHttpCacheEnabled(false);
-                    import(origin + target).then(function (m) {
-                        revisions.push(m.revision);
-                        return reimport(target);
-                    }).then(function (revision) {
-                        revisions.push(revision);
-                        return requestStats(target);
-                    }).then(function (stats) {
-                        expect(stats.count).toBe(2);
-                        expect(stats.cacheControl).toBe("no-cache");
-                        expect(stats.pragma).toBe("no-cache");
-                        // Nothing was stored while off, so the next fetch with
-                        // the cache back on reaches the origin too.
-                        nsModule.setHttpCacheEnabled(true);
-                        return reimport(target);
-                    }).then(function (revision) {
-                        revisions.push(revision);
-                        return requestStats(target);
-                    }).then(function (stats) {
-                        expect(revisions).toEqual([1, 2, 3]);
-                        expect(stats.count).toBe(3);
-                        expect(stats.cacheControl).toBeNull();
-                        expect(stats.pragma).toBeNull();
-                        done();
-                    }).catch(function (error) {
-                        reportRejection(error, done);
-                    });
+            // The platform transport has no cache; a cache on the way may.
+            it("sends no-cache directives while off, over the platform transport", function (done) {
+                nsModule.forcePlatformHttpTransport(true);
+                nsModule.setHttpCacheEnabled(false);
+                var target = "/esm/cached.mjs?k=off-platform-" + runTag;
+                import(origin + target).then(function () {
+                    return requestStats(target);
+                }).then(function (stats) {
+                    expect(stats.count).toBe(1);
+                    expect(stats.cacheControl).toBe("no-cache");
+                    expect(stats.pragma).toBe("no-cache");
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
                 });
             });
 
@@ -1804,23 +1809,29 @@ describe("HTTP ESM Loader", function () {
             });
 
             describe("in workers", function () {
-                // Imports `url` in a new worker and resolves once that import
-                // settled, terminating the worker.
-                function importInWorker(url) {
+                // Sends `request` (see httpCacheWorker.js) to a new worker and
+                // settles with its answer, terminating the worker.
+                function askWorker(request) {
                     return new Promise(function (resolve, reject) {
-                        var worker = new Worker("./httpImportSettleWorker.js");
+                        var worker = new Worker("./httpCacheWorker.js");
                         worker.onmessage = function (msg) {
-                            if (msg.data === "settled") {
-                                worker.terminate();
+                            worker.terminate();
+                            if (msg.data.ok) {
                                 resolve();
+                            } else {
+                                reject(new Error("in the worker: " + msg.data.error));
                             }
                         };
                         worker.onerror = function (error) {
                             worker.terminate();
                             reject(error);
                         };
-                        worker.postMessage(url);
+                        worker.postMessage(request);
                     });
+                }
+
+                function importInWorker(url) {
+                    return askWorker({ import: url });
                 }
 
                 it("share the main isolate's cache", function (done) {
@@ -1832,6 +1843,24 @@ describe("HTTP ESM Loader", function () {
                         return requestStats(target);
                     }).then(function (stats) {
                         expect(stats.count).toBe(1);
+                        done();
+                    }).catch(function (error) {
+                        reportRejection(error, done);
+                    });
+                });
+
+                it("turn the switch off for the main isolate too", function (done) {
+                    var target = "/esm/cached.mjs?k=worker-switch-" + runTag;
+                    import(origin + target).then(function () {
+                        return askWorker({ setHttpCacheEnabled: false });
+                    }).then(function () {
+                        return reimport(target);
+                    }).then(function () {
+                        return requestStats(target);
+                    }).then(function (stats) {
+                        expect(stats.count).toBe(2);
+                        expect(stats.cacheControl).toBe("no-cache");
+                        expect(stats.pragma).toBe("no-cache");
                         done();
                     }).catch(function (error) {
                         reportRejection(error, done);
