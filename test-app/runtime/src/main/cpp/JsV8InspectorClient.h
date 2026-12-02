@@ -187,7 +187,8 @@ class JsV8InspectorClient : V8InspectorClient, v8_inspector::V8Inspector::Channe
                                    v8::Local<v8::Function> domainMethodFunc,
                                    const v8::Local<v8::Object>& arg,
                                    v8::Local<v8::Object>& domainDebugger,
-                                   v8::Local<v8::Value>& result);
+                                   v8::Local<v8::Value>& result,
+                                   std::optional<std::string>& thrownMessage);
     std::string GetReturnMessageFromDomainHandlerResult(const v8::Local<v8::Value>& result, const v8::Local<v8::Value>& requestId);
 };
 }

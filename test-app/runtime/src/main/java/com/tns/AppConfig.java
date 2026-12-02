@@ -85,6 +85,9 @@ class AppConfig {
                     Object value = rootObject.opt(ModuleHttpCacheKey);
                     if (value instanceof Boolean) {
                         moduleHttpCache = (Boolean) value;
+                    } else if (value instanceof Number) {
+                        // As iOS reads it: 0 is false, any other number true.
+                        moduleHttpCache = ((Number) value).doubleValue() != 0;
                     } else {
                         Log.w("JS", String.format("moduleHttpCache must be a boolean, not %s; the HTTP module cache stays enabled.", JSONObject.quote(String.valueOf(value))));
                     }

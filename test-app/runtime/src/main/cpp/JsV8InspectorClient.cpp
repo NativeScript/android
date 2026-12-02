@@ -91,10 +91,11 @@ json NetworkCacheReply(long long id, const std::string& method, const json& mess
     return {{"id", id}, {"result", json::object()}};
 }
 
-// The runtime's reply to `message` when it is a Network.setCacheDisabled or
-// Network.clearBrowserCache command for the main session.
-std::optional<std::string> MainSessionNetworkCacheReply(const std::string& message) {
-    if (message.find("Network.") == std::string::npos) {
+// `message` parsed, when it is a Network.setCacheDisabled or
+// Network.clearBrowserCache command with an id for the main session.
+std::optional<json> ParseMainSessionNetworkCacheCommand(const std::string& message) {
+    if (message.find("Network.setCacheDisabled") == std::string::npos &&
+        message.find("Network.clearBrowserCache") == std::string::npos) {
         return std::nullopt;
     }
     auto parsed = json::parse(message, nullptr, false);
@@ -105,8 +106,24 @@ std::optional<std::string> MainSessionNetworkCacheReply(const std::string& messa
          !parsed["sessionId"].get<std::string>().empty())) {
         return std::nullopt;
     }
-    return JsonDump(NetworkCacheReply(parsed["id"].get<long long>(),
-                                      parsed["method"].get<std::string>(), parsed));
+    return parsed;
+}
+
+// The runtime's reply to `message` when it is a main-session
+// Network.setCacheDisabled or Network.clearBrowserCache command.
+std::optional<std::string> MainSessionNetworkCacheReply(const std::string& message) {
+    std::optional<json> parsed = ParseMainSessionNetworkCacheCommand(message);
+    if (!parsed) {
+        return std::nullopt;
+    }
+    return JsonDump(NetworkCacheReply((*parsed)["id"].get<long long>(),
+                                      (*parsed)["method"].get<std::string>(), *parsed));
+}
+
+json SessionNotFoundReply(long long id, const std::string& sessionId) {
+    return {{"id", id},
+            {"sessionId", sessionId},
+            {"error", {{"code", -32001}, {"message", "Session not found"}}}};
 }
 
 // Target.attachedToTarget event announcing a worker as a child target.
@@ -474,7 +491,9 @@ void JsV8InspectorClient::dispatchMessage(const std::string& message) {
         Local<v8::Function> domainMethodFunc = GetDebuggerFunctionFromObject(context, argObject, domainDebugger);
 
         Local<Value> result;
-        success = this->CallDomainHandlerFunction(context, domainMethodFunc, argObject, domainDebugger, result);
+        std::optional<std::string> thrownMessage;
+        success = this->CallDomainHandlerFunction(context, domainMethodFunc, argObject,
+                                                  domainDebugger, result, thrownMessage);
 
         if(success) {
             auto requestId = arg.As<Object>()->Get(context, tns::ArgConverter::ConvertToV8String(isolate_, "id")).ToLocalChecked();
@@ -489,6 +508,17 @@ void JsV8InspectorClient::dispatchMessage(const std::string& message) {
                 this->SendRawToFrontend(*reply);
             }
             return;
+        }
+
+        // The handler owns these commands, so the runtime's own reply in
+        // doDispatchMessage must not answer them as well.
+        if (thrownMessage) {
+            if (std::optional<json> command = ParseMainSessionNetworkCacheCommand(message)) {
+                json error = {{"id", (*command)["id"]},
+                              {"error", {{"code", -32000}, {"message", *thrownMessage}}}};
+                this->SendRawToFrontend(JsonDump(error));
+                return;
+            }
         }
     }
 
@@ -735,6 +765,20 @@ bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message
     // Network domain handler, if one is registered, for the response. Workers
     // have no JS domain handlers, so a worker session is answered here.
     if (IsNetworkCacheMethod(method)) {
+        if (!sessionId.empty()) {
+            bool knownSession;
+            {
+                std::lock_guard<std::mutex> lock(workerTargetsMutex_);
+                knownSession = workerTargets_.count(sessionId) != 0;
+            }
+            if (!knownSession) {
+                if (msgId >= 0) {
+                    json error = SessionNotFoundReply(msgId, sessionId);
+                    response = JsonDump(error);
+                }
+                return true;
+            }
+        }
         if (method == "Network.clearBrowserCache") {
             ClearModuleHttpCacheFromInspector();
         } else if (std::optional<bool> cacheDisabled = SetCacheDisabledParam(parsed)) {
@@ -825,10 +869,7 @@ void JsV8InspectorClient::RouteToWorker(const std::string& sessionId, const std:
             // The worker died (or never existed): answer commands so the
             // frontend does not wait forever.
             if (msgId >= 0) {
-                json error = {{"id", msgId},
-                              {"sessionId", sessionId},
-                              {"error", {{"code", -32001}, {"message", "Session not found"}}}};
-                errorPayload = JsonDump(error);
+                errorPayload = JsonDump(SessionNotFoundReply(msgId, sessionId));
             }
         } else {
             // The lock keeps the client alive against a concurrent
@@ -1372,7 +1413,7 @@ void JsV8InspectorClient::InspectorIsConnectedGetterCallback(v8::Local<v8::Strin
 std::atomic<JsV8InspectorClient*> JsV8InspectorClient::instance{nullptr};
 
 
-bool JsV8InspectorClient::CallDomainHandlerFunction(Local<Context> context, Local<Function> domainMethodFunc, const Local<Object>& arg, Local<Object>& domainDebugger, Local<Value>& result) {
+bool JsV8InspectorClient::CallDomainHandlerFunction(Local<Context> context, Local<Function> domainMethodFunc, const Local<Object>& arg, Local<Object>& domainDebugger, Local<Value>& result, std::optional<std::string>& thrownMessage) {
     if(domainMethodFunc.IsEmpty() || !domainMethodFunc->IsFunction()) {
         return false;
     }
@@ -1404,6 +1445,24 @@ bool JsV8InspectorClient::CallDomainHandlerFunction(Local<Context> context, Loca
 
         // log any other errors - they are caught, but still make them visible to the user.
        // tns::LogError(isolate, tc);
+
+        // The error's message, as Chromium reports a failed command; the whole
+        // text for anything else that was thrown.
+        if (!tc.HasTerminated()) {
+            Local<Value> exception = tc.Exception();
+            TryCatch messageTc(isolate);
+            Local<Value> message;
+            if (exception->IsNativeError() &&
+                exception.As<Object>()->Get(context, tns::ArgConverter::ConvertToV8String(isolate, "message")).ToLocal(&message) &&
+                message->IsString()) {
+                thrownMessage = tns::ArgConverter::ToString(isolate, message);
+            } else if (exception->ToString(context).ToLocal(&message)) {
+                thrownMessage = tns::ArgConverter::ToString(isolate, message);
+            }
+            if (!thrownMessage) {
+                thrownMessage = std::string();
+            }
+        }
 
         return false;
     }
