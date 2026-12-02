@@ -880,6 +880,381 @@ describe("HTTP ESM Loader", function () {
             });
         });
 
+        // Bodies of 32 KiB or more compile off the JS thread. Every module
+        // here comes from ModuleTestServer's /esm/big.mjs generator, has its
+        // own `k` (modules evaluate once per process) and asserts `bytes` so
+        // it is above that threshold by construction.
+        describe("large modules", function () {
+            var STREAMING_THRESHOLD = 32 * 1024;
+            var LINES = 1500;
+            var originalTimeout;
+            beforeEach(function () {
+                originalTimeout = jasmine.DEFAULT_TIMEOUT_INTERVAL;
+                jasmine.DEFAULT_TIMEOUT_INTERVAL = 30000;
+            });
+            afterEach(function () {
+                jasmine.DEFAULT_TIMEOUT_INTERVAL = originalTimeout;
+            });
+
+            function bigQuery(k, lines, extra) {
+                return "k=" + k + "&lines=" + lines + (extra || "");
+            }
+
+            // Process-wide counts of the paths large bodies took (debug builds).
+            function streamStats() {
+                return require("ns:module").streamedCompileStats();
+            }
+
+            function streamedSince(before) {
+                var now = streamStats();
+                return {
+                    finalized: now.finalized - before.finalized,
+                    discarded: now.discarded - before.discarded,
+                    fellBack: now.fellBack - before.fellBack,
+                    teardownWaits: now.teardownWaits - before.teardownWaits,
+                };
+            }
+
+            // `finalized` large bodies since `before`, all compiled off the JS
+            // thread.
+            function expectStreamed(before, finalized) {
+                var delta = streamedSince(before);
+                expect(delta.finalized).toBe(finalized);
+                expect(delta.discarded).toBe(0);
+                expect(delta.fellBack).toBe(0);
+            }
+
+            function requestCount(target) {
+                return import(origin + "/esm/request-stats.json?target=" +
+                              encodeURIComponent(target) + "&n=" + (++requestStatsQueries))
+                    .then(function (m) {
+                        return m.default.count;
+                    });
+            }
+
+            function bigUrl(k, lines, extra) {
+                return origin + "/esm/big.mjs?" + bigQuery(k, lines, extra);
+            }
+
+            function expectWholeBody(mod, k, lines) {
+                var total = 0;
+                for (var i = 0; i < lines; i++) {
+                    total += (i * 3 + i) % 1000;
+                }
+                expect(mod.id).toBe(k);
+                expect(mod.count).toBe(lines);
+                expect(mod.total).toBe(total);
+                expect(mod.bytes).toBeGreaterThan(STREAMING_THRESHOLD);
+                expect(globalThis.__nsBigModuleEvaluations[k]).toBe(1);
+            }
+
+            function rejectionOf(url) {
+                return import(url).then(function () {
+                    return "resolved";
+                }, function (error) {
+                    return formatError(error);
+                });
+            }
+
+            // The rejection names the module and the error position; strip the
+            // URL so a small and a large module's texts compare equal.
+            function withoutUrl(message, url) {
+                return message.split(url).join("<url>");
+            }
+
+            it("evaluates one loaded with import()", function (done) {
+                var before = streamStats();
+                import(bigUrl("big-dynamic", LINES)).then(function (mod) {
+                    expectWholeBody(mod, "big-dynamic", LINES);
+                    expectStreamed(before, 1);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("evaluates one reached through a static import", function (done) {
+                var before = streamStats();
+                var child = encodeURIComponent(bigQuery("big-static", LINES));
+                import(origin + "/esm/big-parent.mjs?k=big-static-parent&child=" + child)
+                    .then(function (mod) {
+                        expect(mod.parent).toBe("big-static-parent");
+                        expectWholeBody(mod.child, "big-static", LINES);
+                        expectStreamed(before, 1);
+                        done();
+                    }).catch(function (error) {
+                        reportRejection(error, done);
+                    });
+            });
+
+            it("evaluates one reached during a pumped require()", function () {
+                var nsModule = require("ns:module");
+                nsModule.configureLoader({
+                    importMap: {
+                        imports: { "ns-big-leaf": bigUrl("big-require", LINES) },
+                    },
+                });
+                try {
+                    var before = streamStats();
+                    var req = nsModule.createRequire(appRoot + "/anything.js");
+                    var mod = req("./esm/mixed/big-entry.mjs");
+                    expectWholeBody(mod.leaf, "big-require", LINES);
+                    expectStreamed(before, 1);
+                } finally {
+                    nsModule.configureLoader({ importMap: { imports: {} } });
+                }
+            });
+
+            it("evaluates non-ASCII string literals to the right values", function (done) {
+                var before = streamStats();
+                import(bigUrl("big-unicode", LINES, "&unicode=1")).then(function (mod) {
+                    expectWholeBody(mod, "big-unicode", LINES);
+                    expectStreamed(before, 1);
+                    var joinedLength = 0;
+                    for (var i = 0; i < LINES; i++) {
+                        joinedLength += ("café 日本語 😀 " + i).length;
+                    }
+                    expect(mod.first).toBe("café 日本語 😀 0");
+                    expect(mod.last).toBe("café 日本語 😀 " + (LINES - 1));
+                    expect(mod.joinedLength).toBe(joinedLength);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("rejects a syntax error with the text a small module produces", function (done) {
+                var smallUrl = bigUrl("small-syntax", 0, "&error=1");
+                var largeUrl = bigUrl("big-syntax", LINES, "&error=1");
+                var before = streamStats();
+                Promise.all([rejectionOf(smallUrl), rejectionOf(largeUrl)]).then(function (texts) {
+                    expectStreamed(before, 1);
+                    var position = /\(line (\d+):(\d+)\)/;
+                    var small = withoutUrl(texts[0], smallUrl);
+                    var large = withoutUrl(texts[1], largeUrl);
+                    expect(small).toContain("SyntaxError");
+                    // The error sits on the line after the filler declarations.
+                    expect(small.match(position)[1]).toBe("3");
+                    expect(large.match(position)[1]).toBe(String(LINES + 3));
+                    expect(large.replace(position, "")).toBe(small.replace(position, ""));
+                    expect(large.match(position)[2]).toBe(small.match(position)[2]);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("rejects pathologically deep nesting like a small module does", function (done) {
+                // 20 KB of brackets: below the threshold on its own, above it
+                // with the filler declarations.
+                var smallUrl = bigUrl("small-deep", 0, "&nest=10000");
+                var largeUrl = bigUrl("big-deep", 600, "&nest=10000");
+                var before = streamStats();
+                Promise.all([rejectionOf(smallUrl), rejectionOf(largeUrl)]).then(function (texts) {
+                    expectStreamed(before, 1);
+                    var position = /\s*\(line \d+:\d+\)/;
+                    var small = withoutUrl(texts[0], smallUrl).replace(position, "");
+                    var large = withoutUrl(texts[1], largeUrl).replace(position, "");
+                    expect(small).toContain("Maximum call stack size exceeded");
+                    expect(large).toBe(small);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("resolves one module for concurrent imports from several call sites",
+               function (done) {
+                var query = bigQuery("big-shared", LINES);
+                var url = origin + "/esm/big.mjs?" + query;
+                var parent = origin + "/esm/big-parent.mjs?child=" + encodeURIComponent(query) +
+                             "&k=";
+                var before = streamStats();
+                Promise.all([
+                    import(url),
+                    import(parent + "big-shared-a"),
+                    import(url),
+                    import(parent + "big-shared-b"),
+                ]).then(function (mods) {
+                    expectWholeBody(mods[0], "big-shared", LINES);
+                    expect(mods[2]).toBe(mods[0]);
+                    expect(mods[1].child).toBe(mods[0]);
+                    expect(mods[3].child).toBe(mods[0]);
+                    // Each walk that found the module unregistered fetched and
+                    // compiled it; the first to finish registered its result.
+                    var delta = streamedSince(before);
+                    expect(delta.finalized).toBe(1);
+                    expect(delta.discarded).toBeLessThan(3);
+                    expect(delta.fellBack).toBe(0);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("survives workers terminated while their large modules compile",
+               function (done) {
+                var MODULE_LINES = 40000;
+                // The sweep terminates its workers at evenly spaced points from
+                // 0 to LAST_POINT of a calibrated import's duration. The
+                // background compile occupies only part of that duration, and
+                // where it starts depends on the machine, so the points cover
+                // all of it. As many points as fit in SWEEP_BUDGET_MS, which
+                // leaves the calibration and the final import room under the
+                // spec's timeout.
+                var LAST_POINT = 1.1;
+                var MAX_STEPS = 23;
+                var SWEEP_BUDGET_MS = 25000;
+
+                function importOnMain() {
+                    var before = streamStats();
+                    import(bigUrl("big-after-workers", LINES)).then(function (mod) {
+                        expectWholeBody(mod, "big-after-workers", LINES);
+                        expectStreamed(before, 1);
+                        done();
+                    }).catch(function (error) {
+                        reportRejection(error, done);
+                    });
+                }
+
+                // Calls onFetching when the worker's import is issued and
+                // onSettled when it settles, each at most once (a worker that
+                // errors counts as settled), and onEnded once its thread has
+                // torn its runtime down.
+                function startWorker(k, onFetching, onSettled, onEnded) {
+                    var worker = new Worker("./httpImportSettleWorker.js");
+                    var fetching = false;
+                    var settled = false;
+                    function settle() {
+                        if (!settled) {
+                            settled = true;
+                            onSettled(worker);
+                        }
+                    }
+                    worker.addEventListener("nsworkerended", onEnded);
+                    worker.onmessage = function (msg) {
+                        if (msg.data === "fetching" && !fetching) {
+                            fetching = true;
+                            onFetching(worker);
+                        } else if (msg.data === "settled") {
+                            settle();
+                        }
+                    };
+                    worker.onerror = function (error) {
+                        fail("worker " + k + " errored: " + formatError(error));
+                        settle();
+                    };
+                    worker.postMessage(bigUrl(k, MODULE_LINES));
+                }
+
+                // One worker at a time, so each compile has the pool to itself
+                // as the calibration import did. A worker is terminated at its
+                // point or when it settles, whichever comes first, and the next
+                // one starts only once its thread has ended: a teardown that
+                // never finishes fails the spec by its timeout. Steps slower
+                // than calibrated end the sweep early.
+                function sweep(plan, step) {
+                    if (step === plan.steps || Date.now() - plan.startedAt > SWEEP_BUDGET_MS) {
+                        importOnMain();
+                        return;
+                    }
+                    var stopped = false;
+                    function stop(worker) {
+                        if (!stopped) {
+                            stopped = true;
+                            worker.terminate();
+                        }
+                    }
+                    startWorker("big-worker-" + step, function (worker) {
+                        setTimeout(function () {
+                            stop(worker);
+                        }, plan.durationMs * plan.spacing * step);
+                    }, stop, function () {
+                        sweep(plan, step + 1);
+                    });
+                }
+
+                var before = streamStats();
+                var createdAt = Date.now();
+                var fetchingAt = 0;
+                var settledAt = 0;
+                startWorker("big-worker-calibration", function () {
+                    fetchingAt = Date.now();
+                }, function (worker) {
+                    settledAt = Date.now();
+                    worker.terminate();
+                }, function () {
+                    if (fetchingAt === 0) {
+                        importOnMain();
+                        return;
+                    }
+                    expectStreamed(before, 1);
+                    var durationMs = settledAt - fetchingAt;
+                    // A terminated worker's teardown can wait out up to the
+                    // rest of its compile, so a step costs up to a whole
+                    // import on top of starting and ending a worker.
+                    var stepMs = (fetchingAt - createdAt) + (Date.now() - settledAt) + durationMs;
+                    var steps = Math.max(2, Math.min(MAX_STEPS,
+                                                     Math.floor(SWEEP_BUDGET_MS / stepMs)));
+                    sweep({
+                        durationMs: durationMs,
+                        steps: steps,
+                        spacing: LAST_POINT / (steps - 1),
+                        startedAt: Date.now(),
+                    }, 0);
+                });
+            }, 60000);
+
+            it("runs no JavaScript in a terminated worker's teardown while its compile finishes",
+               function (done) {
+                // Terminated mid-spin, the worker leaves a microtask pending
+                // and a small module's fetch completion queued; its teardown
+                // then waits for the large module's background compile and
+                // runs queued V8 tasks meanwhile. The microtask would import
+                // `probe`.
+                var stamp = Date.now();
+                var probeTarget = "/esm/query.mjs?drain-probe=" + stamp;
+                var before = streamStats();
+                var deadline = Date.now() + 20000;
+                var worker = new Worker("./httpImportDrainProbeWorker.js");
+                worker.addEventListener("nsworkerended", function () {
+                    expect(streamedSince(before).teardownWaits).toBe(1);
+                    // Time for a request the teardown issued to reach the server.
+                    setTimeout(function () {
+                        requestCount(probeTarget).then(function (count) {
+                            expect(count).toBe(0);
+                            done();
+                        }).catch(function (error) {
+                            reportRejection(error, done);
+                        });
+                    }, 1000);
+                });
+                worker.onerror = function (error) {
+                    fail("worker errored: " + formatError(error));
+                };
+                worker.onmessage = function (msg) {
+                    if (msg.data !== "spinning") {
+                        return;
+                    }
+                    (function terminateOnceCompiling() {
+                        if (streamStats().running > 0) {
+                            worker.terminate();
+                        } else if (Date.now() > deadline) {
+                            fail("the worker's large module never started compiling");
+                            worker.terminate();
+                        } else {
+                            setTimeout(terminateOnceCompiling, 1);
+                        }
+                    })();
+                };
+                worker.postMessage({
+                    small: origin + "/esm/query.mjs?drain-small=" + stamp,
+                    big: bigUrl("big-drain-probe", 100000),
+                    probe: origin + probeTarget,
+                });
+            }, 60000);
+        });
+
         // Each present configureLoader section replaces its state wholesale, so
         // an empty array is explicit policy — "nothing is volatile any more" —
         // not a no-op.

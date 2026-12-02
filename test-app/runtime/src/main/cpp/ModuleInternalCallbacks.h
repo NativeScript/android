@@ -91,6 +91,10 @@ ModuleHandleMap* ModuleRegistryFor(v8::Isolate* isolate);
 // is destroyed with the isolate's RuntimeState.
 void QuiesceModuleLoadsForIsolate(v8::Isolate* isolate);
 
+// The v8Flags string V8 was initialized with. Called once, before any isolate
+// exists.
+void NoteAppliedV8Flags(const std::string& flags);
+
 // Utility to drop modules from the registry when compilation/instantiation
 // fails. Call on `isolate`'s own JS thread.
 void RemoveModuleFromRegistry(v8::Isolate* isolate,
@@ -273,6 +277,9 @@ void SetCanonicalizationConfig(CanonicalizationConfig config);
 //   - canonicalizeHttpUrlKey(url)     (debug builds only; test diagnostic)
 //   - remoteUrlMatchesAllowlist(url, entries)
 //                                     (debug builds only; test diagnostic)
+//   - streamedCompileStats()          (debug builds only; test diagnostic:
+//                                      process-wide counts of the paths large
+//                                      HTTP module bodies took)
 //
 // Worker teardown across HMR cycles is userland: the dev client intercepts
 // the global `Worker` constructor and terminates tracked instances

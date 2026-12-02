@@ -16,7 +16,8 @@ describe("ns:module", function () {
         var expected = ["configureLoader", "createPumpingRequire", "createRequire",
                         "getLoadedModuleUrls", "invalidateModules"];
         if (typeof nsModule.canonicalizeHttpUrlKey === "function") {
-            expected.push("canonicalizeHttpUrlKey", "remoteUrlMatchesAllowlist");
+            expected.push("canonicalizeHttpUrlKey", "remoteUrlMatchesAllowlist",
+                          "streamedCompileStats");
         }
         expect(Object.keys(nsModule).sort()).toEqual(expected.sort());
     });

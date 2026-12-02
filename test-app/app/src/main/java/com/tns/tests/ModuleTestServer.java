@@ -309,6 +309,76 @@ public final class ModuleTestServer {
             return;
         }
 
+        // Generated modules of a requested size.
+        // /esm/big.mjs: `lines` real declarations whose evaluation folds into
+        // `total`, so a value depends on the whole body.
+        //   k        module id (also the evaluation counter's key)
+        //   unicode  1 adds non-ASCII string literals (strs/first/last)
+        //   error    1 ends the body with a syntax error at line lines+3
+        //   nest     appends an array literal nested `nest` deep
+        //   delayMs  answers after a delay
+        // /esm/big-parent.mjs?k=…&child=<encoded big.mjs query> statically
+        // imports that big.mjs and re-exports it as `child`.
+        if ("/esm/big.mjs".equals(path) || "/esm/big-parent.mjs".equals(path)) {
+            String rawKey = decodedParam(query, "k=");
+            StringBuilder keyBuilder = new StringBuilder();
+            for (char c : (rawKey == null ? "x" : rawKey).toCharArray()) {
+                if (Character.isLetterOrDigit(c) || c == '-') {
+                    keyBuilder.append(c);
+                }
+            }
+            String key = keyBuilder.toString();
+            int delayMs = intParam(query, "delayMs=", 0);
+            StringBuilder body = new StringBuilder();
+            if ("/esm/big-parent.mjs".equals(path)) {
+                String child = decodedParam(query, "child=");
+                child = child == null ? "" : child.replace("\"", "");
+                body.append("export * as child from \"./big.mjs?").append(child).append("\";\n")
+                        .append("export const parent = \"").append(key).append("\";\n");
+            } else {
+                int lines = intParam(query, "lines=", 0);
+                boolean unicode = "1".equals(param(query, "unicode="));
+                body.append("let acc = 0;\nconst strs = [];\n");
+                for (int i = 0; i < lines; i++) {
+                    body.append("function f").append(i).append("(x) { return (x * 3 + ").append(i)
+                            .append(") % 1000; } acc += f").append(i).append("(").append(i).append(");");
+                    if (unicode) {
+                        body.append(" strs.push(\"café 日本語 😀 ")
+                                .append(i).append("\");");
+                    }
+                    body.append("\n");
+                }
+                int depth = intParam(query, "nest=", 0);
+                if (depth > 0) {
+                    body.append("export const deep = ");
+                    for (int i = 0; i < depth; i++) {
+                        body.append('[');
+                    }
+                    for (int i = 0; i < depth; i++) {
+                        body.append(']');
+                    }
+                    body.append(";\n");
+                }
+                if ("1".equals(param(query, "error="))) {
+                    body.append("export const broken = ;\n");
+                }
+                body.append("const evaluations = globalThis.__nsBigModuleEvaluations || (globalThis.__nsBigModuleEvaluations = {});\n")
+                        .append("evaluations[\"").append(key).append("\"] = (evaluations[\"").append(key).append("\"] || 0) + 1;\n")
+                        .append("export const id = \"").append(key).append("\";\n")
+                        .append("export const count = ").append(lines).append(";\n")
+                        .append("export const total = acc;\n")
+                        .append("export const first = strs[0];\n")
+                        .append("export const last = strs[strs.length - 1];\n")
+                        .append("export const joinedLength = strs.join(\"\").length;\n");
+                body.append("export const bytes = ").append(body.toString().getBytes(UTF8).length).append(";\n");
+            }
+            if (!sleepFor(delayMs)) {
+                return;
+            }
+            respond(socket, "200 OK", JS_MIME, body.toString().getBytes(UTF8));
+            return;
+        }
+
         if ("/esm/timeout.mjs".equals(path)) {
             int delayMs = 12000;
             String raw = param(query, "delayMs=");
@@ -372,6 +442,18 @@ public final class ModuleTestServer {
             }
         }
         return null;
+    }
+
+    private static String decodedParam(String query, String prefix) {
+        String raw = param(query, prefix);
+        if (raw == null) {
+            return null;
+        }
+        try {
+            return URLDecoder.decode(raw, "UTF-8");
+        } catch (Exception e) {
+            return raw;
+        }
     }
 
     private static int intParam(String query, String prefix, int fallback) {
