@@ -767,14 +767,23 @@ static bool ParseImportMapEntries(v8::Isolate* isolate, v8::Local<v8::Context> c
 
 // A scope key matches referrer registry keys by plain prefix, and an http(s)
 // referrer key is spelled by NormalizeHttpModuleUrl, so an http(s) scope key
-// is spelled the same way. Whether it ends in '/' stays as written: the parser
-// gives a path-less URL the path "/", which would narrow the prefix.
+// is spelled the same way. A key written with no path at all stays path-less:
+// the parser gives it the path "/", which would narrow the prefix. Any other
+// trailing '/' is the parser's and stays, so dot segments can't widen a scope
+// past a path-segment boundary.
 static std::string ImportMapScopePrefix(const std::string& scopeKey) {
   std::string prefix = NormalizeHttpModuleUrl(scopeKey);
   if (prefix.empty()) {
     return scopeKey;
   }
-  if (scopeKey.back() != '/' && prefix.back() == '/') {
+  const size_t colon = scopeKey.find(':');
+  const size_t authority = colon == std::string::npos
+                               ? std::string::npos
+                               : scopeKey.find_first_not_of("/\\", colon + 1);
+  const bool writtenWithoutPath =
+      authority != std::string::npos &&
+      scopeKey.find_first_of("/\\?#", authority) == std::string::npos;
+  if (writtenWithoutPath && prefix.back() == '/') {
     prefix.pop_back();
   }
   return prefix;

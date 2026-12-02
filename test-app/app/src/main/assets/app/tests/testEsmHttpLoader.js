@@ -567,6 +567,32 @@ describe("HTTP ESM Loader", function () {
             });
         });
 
+        it("does not widen an http(s) scope whose key ends in a dot segment", function (done) {
+            var base = origin + "/esm/resolve/scope-dot-end";
+            var scopes = {};
+            scopes[base + "/sub/."] = { "ns-scope-dot-end": base + "/target.mjs?k=sub" };
+            scopes[base + "/up/a/.."] = { "ns-scope-dot-end": base + "/target.mjs?k=up" };
+            nsModule.configureLoader({ importMap: { imports: {}, scopes: scopes } });
+            function load(dir) {
+                return importer(origin, "scope-dot-end/" + dir).then(function (mod) {
+                    return mod.load("ns-scope-dot-end").then(function (m) {
+                        return m.query;
+                    }, function (error) {
+                        return String((error && error.message) || error);
+                    });
+                });
+            }
+            Promise.all([load("sub"), load("subx"), load("up"), load("upx")]).then(function (r) {
+                expect(r[0]).toBe("k=sub");
+                expect(r[1]).toContain("it is not in the import map");
+                expect(r[2]).toBe("k=up");
+                expect(r[3]).toContain("it is not in the import map");
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
         it("keeps an http(s) scope key containing U+0000 whole", function (done) {
             var base = origin + "/esm/resolve/nul-scope";
             var scopes = {};
