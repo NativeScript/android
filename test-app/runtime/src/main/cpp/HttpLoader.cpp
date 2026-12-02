@@ -321,12 +321,15 @@ static void InitializeModuleHttpCacheSetting() {
             JEnv env;
             jclass cls = env.FindClass("com/tns/ModuleHttpCache");
             if (cls == nullptr) {
+                env.ExceptionClear();
                 return;
             }
             jmethodID mid = env.GetStaticMethodID(cls, "isEnabledAtStartup", "()Z");
-            if (mid != nullptr) {
-                s_moduleHttpCacheSetting.store(env.CallStaticBooleanMethod(cls, mid) == JNI_TRUE);
+            if (mid == nullptr) {
+                env.ExceptionClear();
+                return;
             }
+            s_moduleHttpCacheSetting.store(env.CallStaticBooleanMethod(cls, mid) == JNI_TRUE);
         } catch (...) {
             // Enabled.
         }
@@ -351,6 +354,10 @@ void AddModuleHttpCacheInspectorDisable(int delta) {
 void ClearModuleHttpCache() {
     JEnv env;
     jclass cls = env.FindClass("com/tns/ModuleHttpCache");
+    if (cls == nullptr) {
+        // Takes the ClassNotFoundException FindClass left pending.
+        throw NativeScriptException(env);
+    }
     jmethodID mid = env.GetStaticMethodID(cls, "clear", "()V");
     env.CallStaticVoidMethod(cls, mid);
 }
