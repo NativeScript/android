@@ -116,6 +116,24 @@ std::string NormalizeHttpModuleUrl(const std::string& input) {
   return IsHttpRegistryKey(input) ? input : std::string();
 }
 
+std::string BlobStoreUrl(const std::string& input) {
+  // Fast reject only, as in NormalizeHttpModuleUrl.
+  size_t first = 0;
+  while (first < input.size() &&
+         static_cast<unsigned char>(input[first]) <= 0x20) {
+    first++;
+  }
+  if (first == input.size() || (input[first] != 'b' && input[first] != 'B')) {
+    return std::string();
+  }
+  auto url = ada::parse<ada::url_aggregator>(input, nullptr);
+  if (!url || url->get_protocol() != "blob:") {
+    return std::string();
+  }
+  url->set_hash("");
+  return std::string(url->get_href());
+}
+
 bool HasUrlScheme(const std::string& s) {
   const size_t colon = s.find(':');
   if (colon == 0 || colon == std::string::npos) {

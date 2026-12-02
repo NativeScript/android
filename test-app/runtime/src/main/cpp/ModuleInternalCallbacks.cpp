@@ -3238,6 +3238,15 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
     normalizedSpec = dynamicResolution.url;
   }
 
+  // A blob URL is looked up, and keyed, the way the File API resolves it:
+  // without its fragment, with its query.
+  {
+    const std::string blobUrl = BlobStoreUrl(normalizedSpec);
+    if (!blobUrl.empty()) {
+      normalizedSpec = blobUrl;
+    }
+  }
+
   try {
     // ── Blob URL support (e.g. blob:nativescript/<uuid>) ──
     // Retrieve the blob content from the global BLOB_STORE via

@@ -149,7 +149,7 @@ describe("import() resolution table", function () {
         ["esm", "ns:import-pin-missing", "rejected:Error:No such built-in module: ns:import-pin-missing"],
         ["esm", function () { return blobUrl; }, "ok:blob"],
         ["esm", function () { return blobUrl + "?x"; }, "rejected:Error:Blob not found: <blob>?x"],
-        ["esm", function () { return blobUrl + "#f"; }, "rejected:Error:Blob not found: <blob>#f"],
+        ["esm", function () { return blobUrl + "#f"; }, "ok:blob"],
         ["esm", "./missing.mjs", "rejected:Error:Cannot find module './missing.mjs' (tried <app>/esm/import-pin/missing.mjs)"],
         ["esm", "~/esm/import-pin/missing.mjs", "rejected:Error:Cannot find module '~/esm/import-pin/missing.mjs' (tried <app>/app/esm/import-pin/missing.mjs)"],
         ["esm", "./syntax-error.mjs", "rejected:SyntaxError:Unexpected token ';'"],
@@ -178,7 +178,7 @@ describe("import() resolution table", function () {
         ["cjs", "ns:module", "ok:createRequire=function"],
         ["cjs", function () { return blobUrl; }, "ok:blob"],
         ["cjs", function () { return blobUrl + "?x"; }, "rejected:Error:Blob not found: <blob>?x"],
-        ["cjs", function () { return blobUrl + "#f"; }, "rejected:Error:Blob not found: <blob>#f"],
+        ["cjs", function () { return blobUrl + "#f"; }, "ok:blob"],
         ["cjs", "./missing.mjs", "rejected:Error:Cannot find module './missing.mjs' (tried <app>/esm/import-pin/missing.mjs)"],
         ["cjs", "./throws.mjs", "rejected:TypeError:import-pin evaluation error"],
 
@@ -191,7 +191,7 @@ describe("import() resolution table", function () {
         ["newFunction", "/esm/import-pin/leaf.mjs", "ok:leaf"],
         ["newFunction", "file:///app/esm/import-pin/leaf.mjs", "ok:leaf"],
         ["newFunction", "ns:module", "ok:createRequire=function"],
-        ["newFunction", function () { return blobUrl + "#f"; }, "rejected:Error:Blob not found: <blob>#f"],
+        ["newFunction", function () { return blobUrl + "#f"; }, "ok:blob"],
 
         ["indirectEval", "./leaf.mjs", "rejected:Error:Cannot find module './leaf.mjs' (tried <app>/tests/leaf.mjs)"],
         ["indirectEval", "./esm/import-pin/leaf.mjs", "rejected:Error:Cannot find module './esm/import-pin/leaf.mjs' (tried <app>/tests/esm/import-pin/leaf.mjs)"],
@@ -214,7 +214,7 @@ describe("import() resolution table", function () {
         ["http", "ns:module", "ok:createRequire=function"],
         ["http", function () { return blobUrl; }, "ok:blob"],
         ["http", function () { return blobUrl + "?x"; }, "rejected:Error:Blob not found: <blob>?x"],
-        ["http", function () { return blobUrl + "#f"; }, "rejected:Error:Blob not found: <blob>#f"],
+        ["http", function () { return blobUrl + "#f"; }, "ok:blob"],
     ];
 
     var rowCount = 0;
@@ -261,6 +261,17 @@ describe("import() resolution table", function () {
                      importers.cjs("./concurrent.mjs")]).then(function (r) {
             expect([r[0] === r[1], r[0] === r[2], globalThis.__importPinConcurrentEvaluations])
                 .toEqual([true, true, 1]);
+            done();
+        }, function (e) {
+            expect("rejected:" + describeError(e)).toBe("resolved");
+            done();
+        });
+    });
+
+    it("from esm: the same namespace for a blob URL with and without a fragment", function (done) {
+        Promise.all([importers.esm(blobUrl), importers.esm(blobUrl + "#g"),
+                     importers.cjs(blobUrl + "#h")]).then(function (r) {
+            expect([r[0] === r[1], r[0] === r[2]]).toEqual([true, true]);
             done();
         }, function (e) {
             expect("rejected:" + describeError(e)).toBe("resolved");

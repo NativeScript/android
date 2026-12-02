@@ -34,6 +34,11 @@ ModuleUrl ParseModuleUrl(const std::string& input, const std::string& base);
 // not an http(s) URL.
 std::string NormalizeHttpModuleUrl(const std::string& input);
 
+// The key the blob URL store is looked up by for `input`, per the File API's
+// blob URL resolution: the URL serialized without its fragment, a query kept.
+// Empty when `input` is not an absolute blob: URL.
+std::string BlobStoreUrl(const std::string& input);
+
 // Whether `s` starts with a URL scheme and ':' (`node:fs`, `blob:…`,
 // `http://…`) rather than being a filesystem path.
 bool HasUrlScheme(const std::string& s);
