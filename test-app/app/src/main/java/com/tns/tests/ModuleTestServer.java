@@ -286,6 +286,29 @@ public final class ModuleTestServer {
             return;
         }
 
+        // Simulates a dev server answering a cold module transform in
+        // `delayMs`. The parent re-exports the child, a transitive HTTP edge
+        // the graph walk discovers after the slow fetch lands.
+        if (path.startsWith("/esm/slow/")) {
+            int delayMs = intParam(query, "delayMs=", "/esm/slow/child.mjs".equals(path) ? 0 : 7000);
+            String key = param(query, "k=");
+            if (key == null) {
+                key = "slow";
+            }
+            String body;
+            if ("/esm/slow/parent.mjs".equals(path)) {
+                body = "export { value } from \"./child.mjs?from=" + key + "\";\n"
+                        + "export const parent = \"" + key + "\";\n";
+            } else {
+                body = "export const value = 42; export const name = \"" + key + "\";\n";
+            }
+            if (!sleepFor(delayMs)) {
+                return;
+            }
+            respond(socket, "200 OK", JS_MIME, body.getBytes(UTF8));
+            return;
+        }
+
         if ("/esm/timeout.mjs".equals(path)) {
             int delayMs = 12000;
             String raw = param(query, "delayMs=");
@@ -349,6 +372,32 @@ public final class ModuleTestServer {
             }
         }
         return null;
+    }
+
+    private static int intParam(String query, String prefix, int fallback) {
+        String raw = param(query, prefix);
+        if (raw == null) {
+            return fallback;
+        }
+        try {
+            return Integer.parseInt(raw);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    /** False when the connection thread was interrupted (the server is stopping). */
+    private static boolean sleepFor(int delayMs) {
+        if (delayMs <= 0) {
+            return true;
+        }
+        try {
+            Thread.sleep(delayMs);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
     }
 
     private static String jsStringLiteral(String s) {
