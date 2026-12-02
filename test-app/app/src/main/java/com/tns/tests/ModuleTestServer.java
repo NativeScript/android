@@ -7,6 +7,7 @@ import java.io.ByteArrayOutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.URLDecoder;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
 import java.util.List;
@@ -165,6 +166,28 @@ public final class ModuleTestServer {
                     + "export { query as relativeQuery } from \"./query.mjs?v=relative\";\n"
                     + "export function loadRootAbs() { return import(\"/esm/query.mjs?v=dyn-root\"); }\n"
                     + "export function loadRelative() { return import(\"./query.mjs?v=dyn-rel\"); }\n";
+            respond(socket, "200 OK", JS_MIME, body.getBytes(UTF8));
+            return;
+        }
+
+        // Specifier resolution from an HTTP importer: `…/importer.mjs` exports
+        // `load(spec)`, an import() issued from its own URL; `…/static.mjs`
+        // statically imports the specifier in its `spec` param; any other path
+        // answers with the request target it was reached at and its
+        // import.meta.url.
+        if (path.startsWith("/esm/resolve/")) {
+            String body;
+            if (path.endsWith("/importer.mjs")) {
+                body = "export function load(spec) { return import(spec); }\n";
+            } else if (path.endsWith("/static.mjs")) {
+                String raw = param(query, "spec=");
+                String spec = raw == null ? "" : URLDecoder.decode(raw, "UTF-8");
+                body = "export * as dep from \"" + jsStringLiteral(spec) + "\";\n";
+            } else {
+                body = "export const path = \"" + jsStringLiteral(path) + "\";\n"
+                        + "export const query = \"" + jsStringLiteral(query) + "\";\n"
+                        + "export const url = import.meta.url;\n";
+            }
             respond(socket, "200 OK", JS_MIME, body.getBytes(UTF8));
             return;
         }
