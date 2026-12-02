@@ -48,11 +48,18 @@ class JsV8InspectorClient : V8InspectorClient, v8_inspector::V8Inspector::Channe
         void UnregisterWorkerTarget(int workerId);
         void SchedulePauseInWorker(int workerId);
 
-        // Runs on the websocket read thread. Returns true when the message was
-        // handled there (response, possibly empty when replies were already
-        // sent or none is needed, goes back to the socket); false routes the
-        // message through the normal main-thread dispatch queue.
-        bool handleMessageOnSocketThread(const std::string& message, std::string& response);
+        // Runs on the websocket read thread of `socket`, the websocket the
+        // message arrived on. Returns true when the message was handled there
+        // (response, possibly empty when replies were already sent or none is
+        // needed, goes back to the socket); false routes the message through
+        // the normal main-thread dispatch queue.
+        bool handleMessageOnSocketThread(const std::string& message, jobject socket,
+                                         std::string& response);
+
+        // On `socket`'s read thread, once it closed or failed: ends what that
+        // frontend held. Takes only connectionMutex_, so it never waits for a
+        // paused or busy isolate.
+        void SocketClosed(jobject socket);
 
         void registerModules();
 
@@ -125,7 +132,7 @@ class JsV8InspectorClient : V8InspectorClient, v8_inspector::V8Inspector::Channe
         // Network.setCacheDisabled on the HTTP module cache (HttpLoader.h).
         // Socket thread.
         void ClearModuleHttpCacheFromInspector();
-        void SetFrontendCacheDisabled(bool cacheDisabled);
+        void SetCacheDisabledBy(jobject socket, bool cacheDisabled);
         void AnnounceWorkerTargets();
 
         std::map<std::string, WorkerTarget> workerTargets_;
@@ -165,9 +172,12 @@ class JsV8InspectorClient : V8InspectorClient, v8_inspector::V8Inspector::Channe
         // memory location with the bitfields above, which the main thread
         // writes.
         std::atomic<bool> isConnected_;
-        // The connected frontend has the HTTP module cache disabled, holding one
-        // AddModuleHttpCacheInspectorDisable count. Guarded by connectionMutex_.
-        bool frontendCacheDisabled_ = false;
+        // Global refs to the websockets whose frontend has the HTTP module cache
+        // disabled, each holding one AddModuleHttpCacheInspectorDisable count
+        // until it re-enables it or its socket closes. A replaced frontend's
+        // socket can outlive connection_, so this is not tied to it. Guarded by
+        // connectionMutex_.
+        std::vector<jobject> cacheDisabledBy_;
 
 
     // {N} specific helpers

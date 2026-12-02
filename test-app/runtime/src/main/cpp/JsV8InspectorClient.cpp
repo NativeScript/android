@@ -394,11 +394,6 @@ void JsV8InspectorClient::disconnect() {
 
     {
         std::lock_guard<std::mutex> lock(connectionMutex_);
-        // A client's Network.setCacheDisabled ends with its connection.
-        if (frontendCacheDisabled_) {
-            frontendCacheDisabled_ = false;
-            AddModuleHttpCacheInspectorDisable(-1);
-        }
         if (connection_ == nullptr) {
             return;
         }
@@ -554,7 +549,8 @@ void JsV8InspectorClient::doDispatchMessage(const std::string& message) {
 // method handling never runs, and a worker must stay debuggable while the
 // main isolate is paused (and vice versa). None of this touches V8 except
 // the thread-safe RequestInterrupt.
-bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message, std::string& response) {
+bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message, jobject socket,
+                                                      std::string& response) {
     auto parsed = json::parse(message, nullptr, false);
     if (parsed.is_discarded() || !parsed.is_object()) {
         return false;
@@ -729,7 +725,7 @@ bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message
         if (method == "Network.clearBrowserCache") {
             ClearModuleHttpCacheFromInspector();
         } else if (std::optional<bool> cacheDisabled = SetCacheDisabledParam(parsed)) {
-            SetFrontendCacheDisabled(*cacheDisabled);
+            SetCacheDisabledBy(socket, *cacheDisabled);
         }
         if (sessionId.empty()) {
             return false;
@@ -778,13 +774,30 @@ void JsV8InspectorClient::ClearModuleHttpCacheFromInspector() {
     }
 }
 
-void JsV8InspectorClient::SetFrontendCacheDisabled(bool cacheDisabled) {
-    std::lock_guard<std::mutex> lock(connectionMutex_);
-    if (connection_ == nullptr || cacheDisabled == frontendCacheDisabled_) {
+void JsV8InspectorClient::SetCacheDisabledBy(jobject socket, bool cacheDisabled) {
+    if (socket == nullptr) {
         return;
     }
-    frontendCacheDisabled_ = cacheDisabled;
-    AddModuleHttpCacheInspectorDisable(cacheDisabled ? 1 : -1);
+    JEnv env;
+    std::lock_guard<std::mutex> lock(connectionMutex_);
+    auto holder = std::find_if(cacheDisabledBy_.begin(), cacheDisabledBy_.end(),
+                               [&](jobject held) { return env.isSameObject(held, socket); });
+    const bool holds = holder != cacheDisabledBy_.end();
+    if (cacheDisabled == holds) {
+        return;
+    }
+    if (cacheDisabled) {
+        cacheDisabledBy_.push_back(env.NewGlobalRef(socket));
+        AddModuleHttpCacheInspectorDisable(1);
+    } else {
+        env.DeleteGlobalRef(*holder);
+        cacheDisabledBy_.erase(holder);
+        AddModuleHttpCacheInspectorDisable(-1);
+    }
+}
+
+void JsV8InspectorClient::SocketClosed(jobject socket) {
+    SetCacheDisabledBy(socket, false);
 }
 
 void JsV8InspectorClient::RouteToWorker(const std::string& sessionId, const std::string& method,
