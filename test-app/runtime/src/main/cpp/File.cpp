@@ -7,9 +7,14 @@
 
 #include "File.h"
 #include "NativeScriptAssert.h"
+#include <cerrno>
+#include <climits>
+#include <cstdlib>
 #include <sstream>
 #include <fstream>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 using namespace std;
 
@@ -65,28 +70,68 @@ void* File::ReadBinary(const string& filePath, int& length) {
     }
 
     fseek(file, 0, SEEK_END);
-    length = ftell(file);
+    auto size = ftell(file);
+    if (size < 0 || size > INT_MAX) {
+        fclose(file);
+        return nullptr;
+    }
     rewind(file);
 
-    uint8_t* data = new uint8_t[length];
-    fread(data, sizeof(uint8_t), length, file);
+    // A file truncated after the size was taken reads short. Callers hand the
+    // buffer to consumers that trust its length (V8 does not checksum code
+    // caches in release builds), so it is all of the file or nothing.
+    uint8_t* data = new uint8_t[size];
+    auto bytesRead = fread(data, sizeof(uint8_t), size, file);
     fclose(file);
+    if (bytesRead != static_cast<size_t>(size)) {
+        delete[] data;
+        return nullptr;
+    }
 
+    length = static_cast<int>(size);
     return data;
 }
 
-bool File::WriteBinary(const string& filePath, const void* data, int length) {
-    auto file = fopen(filePath.c_str(), WRITE_BINARY);
-    if (!file) {
+bool File::WriteBinary(const string& filePath, const void* data, int length, time_t modificationTime) {
+    // Exclusive creation in the target's directory, so concurrent writers of
+    // the same path never share a temporary and rename stays on one file system.
+    string tempPath(filePath);
+    tempPath.append(".ns-XXXXXX");
+    int fd = mkstemp(tempPath.data());
+    if (fd < 0) {
         return false;
     }
 
-    auto writtenBytes = fwrite(data, sizeof(uint8_t), length, file);
-    fclose(file);
+    bool ok = length >= 0;
+    auto cursor = static_cast<const uint8_t*>(data);
+    size_t remaining = ok ? static_cast<size_t>(length) : 0;
+    while (ok && remaining > 0) {
+        ssize_t written = write(fd, cursor, remaining);
+        if (written < 0) {
+            ok = errno == EINTR;
+            continue;
+        }
+        cursor += written;
+        remaining -= static_cast<size_t>(written);
+    }
 
-    return writtenBytes == length;
+    if (ok && modificationTime >= 0) {
+        struct timespec times[2];
+        times[0].tv_sec = 0;
+        times[0].tv_nsec = UTIME_NOW;
+        times[1].tv_sec = modificationTime;
+        times[1].tv_nsec = 0;
+        ok = futimens(fd, times) == 0;
+    }
+
+    ok = (close(fd) == 0) && ok;
+    ok = ok && rename(tempPath.c_str(), filePath.c_str()) == 0;
+    if (!ok) {
+        unlink(tempPath.c_str());
+    }
+
+    return ok;
 }
 
-const char* File::WRITE_BINARY = "wb";
 const char* File::READ_BINARY = "rb";
 }
