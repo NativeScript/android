@@ -71,13 +71,14 @@ final class OkHttpModuleFetcher {
     }
 
     /**
-     * Empties the client's cache. False when there is no client yet, or no
-     * cache to clear through it; the caller then deletes the files itself.
-     * Call under {@link ModuleHttpCache#LOCK}.
+     * Empties the client's cache, or only its entries for {@code origin}
+     * (see {@link ModuleHttpCache#originOf}) when that is not null. False when
+     * there is no client yet, or no cache to clear through it; the caller then
+     * deletes the files itself. Call under {@link ModuleHttpCache#LOCK}.
      */
-    static boolean clearClientCache() throws IOException {
+    static boolean clearClientCache(String origin) throws IOException {
         try {
-            return Client.clearCache();
+            return Client.clearCache(origin);
         } catch (LinkageError e) {
             available = false;
             return false;
@@ -122,14 +123,22 @@ final class OkHttpModuleFetcher {
             clientTimeoutMs = timeoutMs;
         }
 
-        static boolean clearCache() throws IOException {
+        static boolean clearCache(String origin) throws IOException {
             okhttp3.Cache cache = client != null ? ((okhttp3.OkHttpClient) client).cache() : null;
             if (cache == null) {
                 return false;
             }
             // Removing an entry deletes its files at once, so the wipe outlives
             // a process kill; the flush also persists the journal's record of it.
-            cache.evictAll();
+            if (origin == null) {
+                cache.evictAll();
+            } else {
+                for (java.util.Iterator<String> urls = cache.urls(); urls.hasNext(); ) {
+                    if (origin.equals(ModuleHttpCache.originOf(urls.next()))) {
+                        urls.remove();
+                    }
+                }
+            }
             cache.flush();
             return true;
         }
@@ -154,6 +163,7 @@ final class OkHttpModuleFetcher {
                 request.header("Cache-Control", "no-cache").header("Pragma", "no-cache");
             }
             okhttp3.Response response = http.newCall(request.build()).execute();
+            Result result;
             try {
                 byte[] body;
                 okhttp3.ResponseBody responseBody = response.body();
@@ -166,10 +176,13 @@ final class OkHttpModuleFetcher {
                         body = null;
                     }
                 }
-                return new Result(response.code(), response.header("Content-Type"), body);
+                result = new Result(response.code(), response.header("Content-Type"), body);
             } finally {
                 response.close();
             }
+            ModuleHttpCache.onClearSiteData(response.headers("Clear-Site-Data"),
+                    response.request().url().toString());
+            return result;
         }
     }
 }

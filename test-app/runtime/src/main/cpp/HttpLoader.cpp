@@ -980,6 +980,20 @@ static bool PerformHttpFetchOnceSync(const std::string& url, int timeoutMs, bool
             return false;
         }
 
+        // Clear-Site-Data, now that the stream is closed. A failure here costs
+        // only the clear, never the module.
+        if (isHttp) {
+            jclass clsCache = env.FindClass("com/tns/ModuleHttpCache");
+            jmethodID onResponse =
+                    clsCache ? raw->GetStaticMethodID(clsCache, "onPlatformResponse",
+                                                      "(Ljava/net/HttpURLConnection;)V")
+                             : nullptr;
+            if (onResponse) {
+                raw->CallStaticVoidMethod(clsCache, onResponse, conn);
+            }
+            raw->ExceptionClear();
+        }
+
         jmethodID getContentType =
                 env.GetMethodID(clsConn, "getContentType", "()Ljava/lang/String;");
         jstring jct = static_cast<jstring>(env.CallObjectMethod(conn, getContentType));

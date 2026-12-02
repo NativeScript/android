@@ -310,6 +310,15 @@ public final class ModuleTestServer {
             return;
         }
 
+        // As cached.mjs, plus `Clear-Site-Data: <types>` (default `"cache"`).
+        if ("/esm/clear-site-data.mjs".equals(path)) {
+            String types = decodedParam(query, "types=");
+            String body = "export const revision = " + ordinal + ";\n";
+            respond(socket, "200 OK", JS_MIME, body.getBytes(UTF8), "Cache-Control", "max-age=600",
+                    "Clear-Site-Data", types == null ? "\"cache\"" : types);
+            return;
+        }
+
         // `no-cache` with a validator: a conditional request that still holds
         // the current ETag gets a bodiless 304, so a revalidated module keeps
         // the revision of the response that was stored.

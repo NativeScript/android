@@ -1057,6 +1057,7 @@ The cache is **on** unless something turns it off:
 | `clearHttpCache()` from `ns:module` | wipes it |
 | inspector `Network.setCacheDisabled {cacheDisabled: true}` | turns it off while that client stays connected |
 | inspector `Network.clearBrowserCache` | wipes it |
+| response header `Clear-Site-Data: "cache"` (or `"*"`) on a module response | clears what the cache holds for that response's origin |
 
 The app config and the launch options are read once per process, at startup;
 a `moduleHttpCache` that is not a boolean logs a warning and leaves the cache
@@ -1078,6 +1079,16 @@ killed right after the call. Without OkHttp, or before the loader's OkHttp
 client exists, it deletes the cache directory's contents, so it also clears
 what an earlier run stored. It does not touch the module registry: a module
 already loaded stays loaded until `invalidateModules` evicts it.
+
+A module response whose `Clear-Site-Data` header names the `"cache"` or `"*"`
+type clears the cache's entries for the response's origin (its final URL's,
+after redirects) before the loader receives the response. The types are
+quoted strings, and an unquoted one is ignored, as in browsers. Plain `http`
+origins count, since dev servers use them. The response's own entry goes too,
+so a cacheable carrier does not clear the cache again on every cache hit. On
+Android the cache can clear one origin only while the loader's OkHttp client
+is open; otherwise (no OkHttp, or the platform transport fetched first) the
+header clears the whole cache directory.
 
 The cache is in effect when the setting above is on **and** no connected
 inspector client has it disabled, so DevTools' "Disable cache" turns it off

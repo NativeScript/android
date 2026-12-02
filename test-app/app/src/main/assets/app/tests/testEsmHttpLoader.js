@@ -1709,6 +1709,83 @@ describe("HTTP ESM Loader", function () {
                 });
             });
 
+            describe("Clear-Site-Data", function () {
+                var localhostOrigin = origin.replace("127.0.0.1", "localhost");
+
+                function reimportFrom(base, target) {
+                    var url = base + target;
+                    nsModule.invalidateModules([url]);
+                    return import(url);
+                }
+
+                ['"cache"', '"*"'].forEach(function (types) {
+                    it("with " + types + " clears its origin's entries and its own", function (done) {
+                        requireOkHttp();
+                        var tag = runTag + "-" + (types === '"*"' ? "star" : "cache");
+                        var kept = "/esm/cached.mjs?k=csd-other-origin-" + tag;
+                        var cleared = "/esm/cached.mjs?k=csd-same-origin-" + tag;
+                        var carrier = "/esm/clear-site-data.mjs?k=csd-" + tag +
+                                      "&types=" + encodeURIComponent(types);
+                        Promise.all([import(localhostOrigin + kept), import(origin + cleared)]).then(function () {
+                            return import(origin + carrier);
+                        }).then(function () {
+                            return reimportFrom(origin, cleared);
+                        }).then(function () {
+                            return reimportFrom(localhostOrigin, kept);
+                        }).then(function () {
+                            return reimportFrom(origin, carrier);
+                        }).then(function () {
+                            return Promise.all([requestStats(cleared), requestStats(kept),
+                                                requestStats(carrier)]);
+                        }).then(function (stats) {
+                            expect(stats[0].count).toBe(2);
+                            expect(stats[1].count).toBe(1);
+                            expect(stats[2].count).toBe(2);
+                            done();
+                        }).catch(function (error) {
+                            reportRejection(error, done);
+                        });
+                    });
+                });
+
+                it("ignores an unquoted type", function (done) {
+                    requireOkHttp();
+                    var target = "/esm/cached.mjs?k=csd-unquoted-" + runTag;
+                    import(origin + target).then(function () {
+                        return import(origin + "/esm/clear-site-data.mjs?k=csd-unquoted-" + runTag +
+                                      "&types=cache");
+                    }).then(function () {
+                        return reimport(target);
+                    }).then(function () {
+                        return requestStats(target);
+                    }).then(function (stats) {
+                        expect(stats.count).toBe(1);
+                        done();
+                    }).catch(function (error) {
+                        reportRejection(error, done);
+                    });
+                });
+
+                it("is honoured on a platform-transport response", function (done) {
+                    requireOkHttp();
+                    var target = "/esm/cached.mjs?k=csd-platform-" + runTag;
+                    import(origin + target).then(function () {
+                        nsModule.forcePlatformHttpTransport(true);
+                        return import(origin + "/esm/clear-site-data.mjs?k=csd-platform-" + runTag);
+                    }).then(function () {
+                        nsModule.forcePlatformHttpTransport(false);
+                        return reimport(target);
+                    }).then(function () {
+                        return requestStats(target);
+                    }).then(function (stats) {
+                        expect(stats.count).toBe(2);
+                        done();
+                    }).catch(function (error) {
+                        reportRejection(error, done);
+                    });
+                });
+            });
+
             describe("in workers", function () {
                 // Imports `url` in a new worker and resolves once that import
                 // settled, terminating the worker.
