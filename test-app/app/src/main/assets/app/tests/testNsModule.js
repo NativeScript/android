@@ -47,6 +47,8 @@ describe("HTTP canonical key (ns:module canonicalizeHttpUrlKey)", function () {
         return require("ns:module").canonicalizeHttpUrlKey;
     }
 
+    // A registered key is canonicalized again whenever it is looked up, so a key
+    // must be a fixed point.
     function checkKey(input, expected) {
         var canon = getCanon();
         if (typeof canon !== "function") {
@@ -54,7 +56,76 @@ describe("HTTP canonical key (ns:module canonicalizeHttpUrlKey)", function () {
             return;
         }
         expect(canon(input)).toBe(expected);
+        expect(canon(expected)).toBe(expected);
     }
+
+    // [input, key with no vocabulary, key under TOOLING_VOCABULARY]
+    var TOOLING_URLS = [
+        ["http://h:5173/ns/m/src/app.ts?v=abc",
+         "http://h:5173/ns/m/src/app.ts?v=abc",
+         "http://h:5173/ns/m/src/app.ts"],
+        ["http://h:5173/ns/core/index.js",
+         "http://h:5173/ns/core/index.js",
+         "http://h:5173/ns/core/index.js"],
+        ["http://h:5173/ns/node/x",
+         "http://h:5173/ns/node/x",
+         "http://h:5173/ns/node/x"],
+        ["http://h:5173/ns/m/node_modules/pkg/index.js?v=abc",
+         "http://h:5173/ns/m/node_modules/pkg/index.js?v=abc",
+         "http://h:5173/ns/m/node_modules/pkg/index.js"],
+        ["http://h:5173/ns/asm?path=%2Fsrc%2FApp.vue&mode=inline",
+         "http://h:5173/ns/asm?path=%2Fsrc%2FApp.vue&mode=inline",
+         "http://h:5173/ns/asm?mode=inline&path=%2Fsrc%2FApp.vue"],
+        ["http://h:5173/ns/asm?path=/src/App.vue&mode=inline",
+         "http://h:5173/ns/asm?path=/src/App.vue&mode=inline",
+         "http://h:5173/ns/asm?mode=inline&path=/src/App.vue"],
+        ["http://h:5173/ns/sfc/src/App.vue?vue&type=script",
+         "http://h:5173/ns/sfc/src/App.vue?vue&type=script",
+         "http://h:5173/ns/sfc/src/App.vue?type=script&vue"],
+        ["http://h:5173/ns/m/q.js?b=2&a=1",
+         "http://h:5173/ns/m/q.js?b=2&a=1",
+         "http://h:5173/ns/m/q.js?a=1&b=2"],
+        ["http://h:5173/@ng/component?c=x&t=1",
+         "http://h:5173/@ng/component?c=x&t=1",
+         "http://h:5173/@ng/component?c=x&t=1"],
+        ["http://h:5173/@id/__x00__virtual:thing?import",
+         "http://h:5173/@id/__x00__virtual:thing?import",
+         "http://h:5173/@id/__x00__virtual:thing"],
+        ["http://h:5173/@fs/Users/me/proj/x.ts?t=1",
+         "http://h:5173/@fs/Users/me/proj/x.ts?t=1",
+         "http://h:5173/@fs/Users/me/proj/x.ts"],
+        ["http://h:5173/node_modules/.vite/deps/pkg.js?v=abc",
+         "http://h:5173/node_modules/.vite/deps/pkg.js?v=abc",
+         "http://h:5173/node_modules/.vite/deps/pkg.js"],
+        ["http://MyMac.local:5173/ns/m/app.js?v=1",
+         "http://MyMac.local:5173/ns/m/app.js?v=1",
+         "http://MyMac.local:5173/ns/m/app.js"],
+        ["http://MyMac.local:5173/ns/m/app.js?",
+         "http://MyMac.local:5173/ns/m/app.js?",
+         "http://MyMac.local:5173/ns/m/app.js"],
+        ["http://MyMac.local:5173/ns/m/app.js#",
+         "http://MyMac.local:5173/ns/m/app.js",
+         "http://MyMac.local:5173/ns/m/app.js"],
+        ["http://h:80/ns/m/app.js?v=1",
+         "http://h:80/ns/m/app.js?v=1",
+         "http://h:80/ns/m/app.js"],
+        ["http://192.168.1.20:5173/ns/m/app.js?v=1",
+         "http://192.168.1.20:5173/ns/m/app.js?v=1",
+         "http://192.168.1.20:5173/ns/m/app.js"],
+        ["http://[::1]:5173/ns/m/app.js?v=1",
+         "http://[::1]:5173/ns/m/app.js?v=1",
+         "http://[::1]:5173/ns/m/app.js"],
+        // The URL parser rejects a zone id; the key keeps the URL as written.
+        ["http://[fe80::1%25en0]:5173/ns/m/app.js?v=1#x",
+         "http://[fe80::1%25en0]:5173/ns/m/app.js?v=1",
+         "http://[fe80::1%25en0]:5173/ns/m/app.js"],
+    ];
+
+    var TOOLING_VOCABULARY = {
+        stripParams: ["t", "v", "import"],
+        forPathPrefixes: ["/ns/", "/@id/", "/@fs/", "/node_modules/.vite/"],
+        preserveQueryFor: ["/@ng/component"],
+    };
 
     it("is exposed as a function in debug builds", function () {
         var canon = getCanon();
@@ -88,6 +159,36 @@ describe("HTTP canonical key (ns:module canonicalizeHttpUrlKey)", function () {
             checkKey("http://h/app/m/foo.js#frag", "http://h/app/m/foo.js");
             checkKey("https://cdn.example.com/lib.js?token=abc#frag",
                      "https://cdn.example.com/lib.js?token=abc");
+        });
+
+        it("keeps the URLs dev tooling emits as written", function () {
+            TOOLING_URLS.forEach(function (row) {
+                checkKey(row[0], row[1]);
+            });
+        });
+    });
+
+    describe("with a tooling-shaped vocabulary", function () {
+        beforeEach(function () {
+            if (typeof getCanon() !== "function") {
+                return;
+            }
+            require("ns:module").configureLoader({ canonicalization: TOOLING_VOCABULARY });
+        });
+
+        afterEach(function () {
+            if (typeof getCanon() !== "function") {
+                return;
+            }
+            require("ns:module").configureLoader({
+                canonicalization: { stripParams: [], forPathPrefixes: [], preserveQueryFor: [] },
+            });
+        });
+
+        it("keys the URLs dev tooling emits", function () {
+            TOOLING_URLS.forEach(function (row) {
+                checkKey(row[0], row[2]);
+            });
         });
     });
 

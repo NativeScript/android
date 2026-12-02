@@ -1436,6 +1436,97 @@ describe("HTTP ESM Loader", function () {
                 });
         });
     });
+
+    // The spelling of these URLs is what dev tooling compares module URLs
+    // against, so it must survive every route into the loader byte for byte.
+    describe("module URLs in the shapes dev tooling emits", function () {
+        useHttpTimeout();
+
+        var nsModule = require("ns:module");
+
+        afterEach(function () {
+            nsModule.configureLoader({ importMap: { imports: {} } });
+        });
+
+        // Each module reports the request target the server saw and its own
+        // import.meta.url.
+        function expectSpelledAsWritten(ns, url) {
+            var target = url.slice(url.indexOf("/", url.indexOf("://") + 3));
+            var q = target.indexOf("?");
+            expect(ns.url).toBe(url);
+            expect(ns.path).toBe(q < 0 ? target : target.slice(0, q));
+            expect(ns.query).toBe(q < 0 ? "" : target.slice(q + 1));
+            expect(nsModule.getLoadedModuleUrls()).toContain(url);
+        }
+
+        function expectEvicted(urls) {
+            nsModule.invalidateModules(urls);
+            var loaded = nsModule.getLoadedModuleUrls();
+            urls.forEach(function (url) {
+                expect(loaded).not.toContain(url);
+            });
+        }
+
+        it("keeps them as written when a file module imports them", function (done) {
+            var written = origin.replace("127.0.0.1", "LOCALHOST");
+            var base = origin + "/esm/resolve/tooling-direct";
+            var urls = [
+                base + "/ns/m/src/app.ts?v=abc",
+                base + "/ns/core/index.js",
+                base + "/ns/node/x",
+                base + "/ns/m/node_modules/pkg/index.js",
+                base + "/ns/asm?path=%2Fsrc%2FApp.vue&mode=inline",
+                base + "/ns/asm?path=/src/App.vue&mode=inline",
+                base + "/ns/sfc/src/App.vue?vue&type=script",
+                base + "/ns/m/q.js?b=2&a=1",
+                base + "/@ng/component?c=x&t=1",
+                base + "/@id/__x00__virtual:thing",
+                base + "/@fs/Users/me/proj/x.ts",
+                written + "/esm/resolve/tooling-direct/ns/m/upper.js?v=1",
+            ];
+            Promise.all(urls.map(function (url) {
+                return import(url);
+            })).then(function (namespaces) {
+                namespaces.forEach(function (ns, i) {
+                    expectSpelledAsWritten(ns, urls[i]);
+                });
+                expectEvicted(urls);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("keeps them as written when an import-map entry targets them", function (done) {
+            var written = origin.replace("127.0.0.1", "LOCALHOST");
+            var base = origin + "/esm/resolve/tooling-mapped";
+            var dynamicUrl = base + "/ns/m/src/dynamic.ts?v=abc";
+            var staticUrl = base + "/ns/asm?path=%2Fsrc%2FApp.vue&mode=inline";
+            var upperUrl = written + "/esm/resolve/tooling-mapped/ns/m/upper.js?b=2&a=1";
+            nsModule.configureLoader({
+                importMap: {
+                    imports: {
+                        "ns-tooling-url-dynamic": dynamicUrl,
+                        "ns-tooling-url-static": staticUrl,
+                        "ns-tooling-url-upper": upperUrl,
+                    },
+                },
+            });
+            Promise.all([
+                import("ns-tooling-url-dynamic"),
+                import("~/esm/tooling-url/static-importer.mjs"),
+                import("ns-tooling-url-upper"),
+            ]).then(function (namespaces) {
+                expectSpelledAsWritten(namespaces[0], dynamicUrl);
+                expectSpelledAsWritten(namespaces[1].dep, staticUrl);
+                expectSpelledAsWritten(namespaces[2], upperUrl);
+                expectEvicted([dynamicUrl, staticUrl, upperUrl]);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+    });
 });
 
 // A bare `@` is not a specifier the runtime knows: it resolves through the
