@@ -91,6 +91,10 @@ ModuleHandleMap* ModuleRegistryFor(v8::Isolate* isolate);
 // is destroyed with the isolate's RuntimeState.
 void QuiesceModuleLoadsForIsolate(v8::Isolate* isolate);
 
+// The v8Flags string V8 was initialized with. Called once, before any isolate
+// exists.
+void NoteAppliedV8Flags(const std::string& flags);
+
 // Utility to drop modules from the registry when compilation/instantiation
 // fails. Call on `isolate`'s own JS thread.
 void RemoveModuleFromRegistry(v8::Isolate* isolate,
@@ -166,11 +170,11 @@ v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(
 // path) to report with its own message, so the walk introduces no new failure
 // modes and steals no error text.
 //
-// `onComplete` must capture only trivially destructible state. A background
-// fetch completion can drop the last reference to a load whose isolate is
-// already quiesced — QuiesceModuleLoadsForIsolate Resets the load's context
-// Global but nothing else — so the closure is destroyed on whichever thread
-// gets there last, and a captured v8 handle would be destroyed off-thread.
+// `onComplete` must capture only trivially destructible state. The last
+// reference to a load can drop on a background thread, possibly after the
+// isolate is gone; the load's own context Global is Reset on the JS thread
+// when the walk completes or teardown quiesces it, but nothing else is, so a
+// captured v8 handle would be destroyed off-thread.
 void StartModuleGraphLoad(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
     const std::string& root,
@@ -273,6 +277,9 @@ void SetCanonicalizationConfig(CanonicalizationConfig config);
 //   - canonicalizeHttpUrlKey(url)     (debug builds only; test diagnostic)
 //   - remoteUrlMatchesAllowlist(url, entries)
 //                                     (debug builds only; test diagnostic)
+//   - streamedCompileStats()          (debug builds only; test diagnostic:
+//                                      process-wide counts of the paths large
+//                                      HTTP module bodies took)
 //
 // Worker teardown across HMR cycles is userland: the dev client intercepts
 // the global `Worker` constructor and terminates tracked instances

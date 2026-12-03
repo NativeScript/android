@@ -1,19 +1,28 @@
 // ModuleInternalCallbacks.cpp
 #include "ModuleInternalCallbacks.h"
 
+#include <pthread.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <v8.h>
+#include <v8-external-memory-accounter.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <time.h>
 #include <vector>
 
@@ -155,6 +164,7 @@ static std::string FileURLToPath(const std::string& url) {
 // Forward declarations for helpers referenced before their definitions.
 static const char* ModuleStatusToString(v8::Module::Status status);
 static void KillAsyncGraphLoadsForIsolate(v8::Isolate* isolate);
+static void DrainStreamedCompilesForIsolate(v8::Isolate* isolate);
 static v8::MaybeLocal<v8::Module> CompileJsonTextAsEsModule(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
     const std::string& jsonText, const std::string& registryAbsPath,
@@ -172,6 +182,120 @@ struct RequireFacadeEntry {
   v8::Global<v8::Module> target;
   v8::Global<v8::Module> facade;
 };
+
+// ─────────────────────────────────────────────────────────────
+// Off-thread compile of large HTTP module bodies
+//
+// ScriptStreamingTask::Run() works on the isolate's heap from another thread
+// (it opens a LocalIsolate), so the isolate must outlive every Run() and a
+// task that has run must be destroyed before the isolate is disposed. Hence:
+//   - StreamedModuleCompile (StreamedSource + task) is owned by the isolate's
+//     ModuleLoaderState and created, finalized and destroyed under the
+//     isolate's Locker only;
+//   - background threads hold a StreamTicket, which never owns V8 state;
+//   - StreamCompileGate counts Run() calls in flight; teardown closes it and
+//     waits for zero before the event loop stops and the state is destroyed.
+
+// The whole body in one chunk. Feed() and the GetMoreData() calls Run() makes
+// happen on the same thread, Feed() first. V8 takes ownership of the chunk
+// and delete[]s it.
+class BodySourceStream : public v8::ScriptCompiler::ExternalSourceStream {
+ public:
+  void Feed(std::unique_ptr<uint8_t[]> chunk, size_t length) {
+    chunk_ = std::move(chunk);
+    length_ = length;
+  }
+
+  size_t GetMoreData(const uint8_t** src) override {
+    if (chunk_ == nullptr) return 0;
+    *src = chunk_.release();
+    return length_;
+  }
+
+ private:
+  std::unique_ptr<uint8_t[]> chunk_;
+  size_t length_ = 0;
+};
+
+class StreamCompileGate {
+ public:
+  // False once closed: no Run() may start after teardown began.
+  bool TryEnter() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (closed_) return false;
+    inFlight_++;
+    return true;
+  }
+
+  void Leave() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (--inFlight_ == 0) {
+      cv_.notify_all();
+    }
+  }
+
+  // Under the isolate's Locker. A Run() that needs a GC parks until the
+  // isolate's thread performs it (CollectionBarrier::AwaitCollectionBackground),
+  // and the waiting thread is not parked itself, so a plain wait could
+  // deadlock: `serviceGcRequests` runs between short waits to let that GC
+  // happen. True when a Run() was in flight.
+  bool CloseAndDrain(const std::function<void()>& serviceGcRequests) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    closed_ = true;
+    const bool waited = inFlight_ > 0;
+    while (inFlight_ > 0) {
+      if (cv_.wait_for(lock, std::chrono::milliseconds(2),
+                       [this] { return inFlight_ == 0; })) {
+        break;
+      }
+      lock.unlock();
+      serviceGcRequests();
+      lock.lock();
+    }
+    return waited;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  int inFlight_ = 0;
+  bool closed_ = false;
+};
+
+// The background threads' view of one streamed compile. `stream` and `task`
+// are owned by the isolate-side StreamedModuleCompile and may be used only
+// between a successful gate->TryEnter() and the matching Leave(). `ran` and
+// `ascii` are written before the completion task is posted and read after it
+// runs.
+struct StreamTicket {
+  uint64_t id = 0;
+  std::shared_ptr<StreamCompileGate> gate;
+  BodySourceStream* stream = nullptr;
+  v8::ScriptCompiler::ScriptStreamingTask* task = nullptr;
+  bool ran = false;
+  bool ascii = false;
+};
+
+struct StreamedModuleCompile {
+  // Declared before `task`, which points into it.
+  std::unique_ptr<v8::ScriptCompiler::StreamedSource> source;
+  std::unique_ptr<v8::ScriptCompiler::ScriptStreamingTask> task;
+};
+
+// Which path each streamable body took, across all isolates. Read by the
+// debug-only `ns:module` streamedCompileStats() diagnostic.
+struct StreamedCompileCounters {
+  std::atomic<uint64_t> finalized{0};      // background compile finalized
+  std::atomic<uint64_t> discarded{0};      // background compile ran, key registered meanwhile
+  std::atomic<uint64_t> fellBack{0};       // compiled on the JS thread instead
+  std::atomic<int64_t> running{0};         // Run() calls in progress
+  std::atomic<uint64_t> teardownWaits{0};  // isolate teardowns that waited out a Run()
+};
+static StreamedCompileCounters g_streamedCompileCounters;
+
+// Set by NoteAppliedV8Flags before any isolate exists.
+static bool g_eagerStreamedCompiles = false;
+static size_t g_streamCompileStackBytes = 2 * 1024 * 1024;
 
 // ─────────────────────────────────────────────────────────────
 // Per-isolate module-loader state
@@ -232,6 +356,14 @@ struct ModuleLoaderState {
   // Holds the facade target across that facade's InstantiateModule and nothing
   // else — the facade's resolve callback is the only reader.
   v8::Global<v8::Module> pendingFacadeTarget;
+
+  // Streamed compiles issued and not yet finalized or discarded, by ticket id.
+  // QuiesceModuleLoadsForIsolate drains the gate before any of these die.
+  std::shared_ptr<StreamCompileGate> streamGate =
+      std::make_shared<StreamCompileGate>();
+  robin_hood::unordered_map<uint64_t, std::unique_ptr<StreamedModuleCompile>>
+      streamedCompiles;
+  uint64_t nextStreamedCompileId = 1;
 };
 
 // This isolate's loader state, or null once teardown has begun — callers must
@@ -506,9 +638,15 @@ static std::string DescribeCaughtError(v8::Isolate* isolate,
 // which nothing downstream can reconstruct. A caller that cannot let it
 // propagate must consume it through its own TryCatch and route the text into
 // its own failure channel — never drop it.
-static v8::MaybeLocal<v8::Module> CompileModuleForResolveRegisterOnly(
+//
+// `compile` produces the module for `origin`; it is not called when the key is
+// already registered.
+using ModuleCompileStep =
+    std::function<v8::MaybeLocal<v8::Module>(const v8::ScriptOrigin& origin)>;
+
+static v8::MaybeLocal<v8::Module> CompileAndRegisterModule(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
-    const std::string& code, const std::string& urlStr) {
+    const std::string& urlStr, const ModuleCompileStep& compile) {
   v8::EscapableHandleScope hs(isolate);
   auto* moduleState = ModuleLoaderStateFor(isolate);
   if (moduleState == nullptr) {
@@ -527,8 +665,6 @@ static v8::MaybeLocal<v8::Module> CompileModuleForResolveRegisterOnly(
     }
   }
 
-  v8::Local<v8::String> sourceText =
-      ArgConverter::ConvertToV8String(isolate, code);
   v8::Local<v8::String> urlV8;
   if (!v8::String::NewFromUtf8(isolate, urlStr.c_str(),
                                v8::NewStringType::kNormal)
@@ -537,11 +673,10 @@ static v8::MaybeLocal<v8::Module> CompileModuleForResolveRegisterOnly(
   }
   v8::ScriptOrigin origin(urlV8, 0, 0, false, -1, v8::Local<v8::Value>(),
                           false, false, true /* is_module */);
-  v8::ScriptCompiler::Source src(sourceText, origin);
   v8::Local<v8::Module> mod;
   {
     v8::TryCatch tcCompile(isolate);
-    if (!v8::ScriptCompiler::CompileModule(isolate, &src).ToLocal(&mod)) {
+    if (!compile(origin).ToLocal(&mod)) {
       TNS_DEBUG(Esm, "[http-esm][compile][fail] %s %s", urlStr.c_str(),
                      DescribeCaughtError(isolate, context, tcCompile).c_str());
       tcCompile.ReThrow();
@@ -554,6 +689,86 @@ static v8::MaybeLocal<v8::Module> CompileModuleForResolveRegisterOnly(
   return hs.Escape(mod);
 }
 
+static v8::MaybeLocal<v8::Module> CompileModuleForResolveRegisterOnly(
+    v8::Isolate* isolate, v8::Local<v8::Context> context,
+    const std::string& code, const std::string& urlStr) {
+  return CompileAndRegisterModule(
+      isolate, context, urlStr,
+      [isolate, &code](const v8::ScriptOrigin& origin) {
+        v8::ScriptCompiler::Source src(
+            ArgConverter::ConvertToV8String(isolate, code), origin);
+        return v8::ScriptCompiler::CompileModule(isolate, &src);
+      });
+}
+
+// A module body the isolate keeps as an external one-byte string. Valid only
+// for pure-ASCII bodies: a one-byte string is Latin-1, which matches the
+// UTF-8 bytes the streamed compile parsed only below 0x80. The bytes live
+// outside the V8 heap, so they are charged as external memory for as long as
+// the string holds them.
+class OwnedAsciiSource : public v8::String::ExternalOneByteStringResource {
+ public:
+  OwnedAsciiSource(std::string body, v8::Isolate* isolate)
+      : body_(std::move(body)), isolate_(isolate) {}
+  const char* data() const override { return body_.data(); }
+  size_t length() const override { return body_.size(); }
+
+  // Under the isolate's Locker, with the string held by a handle: the
+  // increase can run a collection before it returns.
+  void Charge() {
+    accounter_.Increase(isolate_, body_.size());
+    charged_ = true;
+  }
+
+  // V8 calls this right before Dispose(), possibly on a GC worker thread or
+  // during heap teardown; the decrease is a single atomic update.
+  void Unaccount(v8::Isolate* isolate) override {
+    if (charged_) {
+      accounter_.Decrease(isolate, body_.size());
+      charged_ = false;
+    }
+  }
+
+ private:
+  std::string body_;
+  v8::Isolate* isolate_;
+  v8::ExternalMemoryAccounter accounter_;
+  bool charged_ = false;
+};
+
+// Finalizes a streamed compile whose ScriptStreamingTask::Run() has returned.
+// `body` must be the exact bytes the stream was fed. The compile is discarded
+// unfinalized when `urlStr` is registered already.
+static v8::MaybeLocal<v8::Module> CompileStreamedModuleRegisterOnly(
+    v8::Isolate* isolate, v8::Local<v8::Context> context,
+    StreamedModuleCompile& streamed, std::string body, bool ascii,
+    const std::string& urlStr) {
+  bool finalized = false;
+  v8::MaybeLocal<v8::Module> mod = CompileAndRegisterModule(
+      isolate, context, urlStr,
+      [isolate, context, &streamed, &body, ascii,
+       &finalized](const v8::ScriptOrigin& origin) {
+        finalized = true;
+        v8::Local<v8::String> sourceText;
+        if (ascii) {
+          auto* resource = new OwnedAsciiSource(std::move(body), isolate);
+          if (!v8::String::NewExternalOneByte(isolate, resource).ToLocal(&sourceText)) {
+            delete resource;
+            return v8::MaybeLocal<v8::Module>();
+          }
+          resource->Charge();
+        } else {
+          sourceText = ArgConverter::ConvertToV8String(isolate, body);
+        }
+        return v8::ScriptCompiler::CompileModule(context, streamed.source.get(),
+                                                 sourceText, origin);
+      });
+  (finalized ? g_streamedCompileCounters.finalized
+             : g_streamedCompileCounters.discarded)
+      .fetch_add(1, std::memory_order_relaxed);
+  return mod;
+}
+
 // Returns null once teardown has begun.
 ModuleHandleMap* ModuleRegistryFor(v8::Isolate* isolate) {
   auto* state = ModuleLoaderStateFor(isolate);
@@ -562,10 +777,12 @@ ModuleHandleMap* ModuleRegistryFor(v8::Isolate* isolate) {
 
 // Neutralize any in-flight async graph loads for `isolate`: their fetch
 // completions check the dead flag before touching V8, and their context
-// Globals are Reset here, while the isolate is still alive. The rest of the
-// loader state is destroyed with the isolate's RuntimeState.
+// Globals are Reset here, while the isolate is still alive. Background compiles
+// are waited out for the same reason. The rest of the loader state is
+// destroyed with the isolate's RuntimeState.
 void QuiesceModuleLoadsForIsolate(v8::Isolate* isolate) {
   KillAsyncGraphLoadsForIsolate(isolate);
+  DrainStreamedCompilesForIsolate(isolate);
 }
 
 // The calling isolate's vocabulary, or null once teardown has begun.
@@ -1400,21 +1617,27 @@ static uint64_t MonotonicUs() {
 //   Enqueue(root)
 //     → local: CompileFileEsModule + register under the canonical key
 //     → http:  FetchModuleBodyAsync (background thread — see HttpLoader.cpp)
+//              → JavaScript bodies of kStreamingCompileThresholdBytes or
+//                more: parse + bytecode generation on a StreamCompilePool
+//                thread (V8 streaming)
 //              → back to the isolate's own event loop as a nestable v8 task
-//              → CompileModuleForResolveRegisterOnly (registers under the
-//                canonical URL key — the exact entry the resolver looks up)
+//              → CompileModuleForResolveRegisterOnly, or the streamed
+//                compile's finalization (registers under the canonical URL
+//                key — the exact entry the resolver looks up)
 //     → GetModuleRequests() → ResolveSpecifierToPath → Enqueue(…)
 //     → when pendingFetches drains, onComplete fires on the JS thread.
 //
 // Thread discipline: `visited`, `pendingFetches`, `failed`, `completed` are
 // touched ONLY on the isolate's JS thread (every fetch completion hops there
-// first). Only raw I/O runs off-thread. The one crossing signal is `dead`,
-// an atomic set by isolate teardown so in-flight completions become no-ops
-// instead of touching a disposed isolate.
+// first). Off-thread work is the I/O and ScriptStreamingTask::Run(). The one
+// crossing signal is `dead`, an atomic set by isolate teardown so in-flight
+// completions become no-ops instead of touching a disposed isolate.
 
 namespace {
 struct AsyncGraphLoad {
   v8::Isolate* isolate = nullptr;
+  // Reset on the JS thread when the walk completes or teardown kills it: the
+  // last reference to a load may drop on a transport or compile thread.
   v8::Global<v8::Context> context;
   std::string rootKey;                              // canonical registry key of the root
   robin_hood::unordered_set<std::string> visited;   // canonical keys (JS thread only)
@@ -1467,7 +1690,283 @@ void RegisterAsyncGraphLoad(v8::Isolate* isolate,
               loads.end());
   loads.push_back(load);
 }
+
+// Smaller JavaScript bodies compile on the isolate thread: for them the round
+// trip through a background thread costs more than the compile it moves.
+constexpr size_t kStreamingCompileThresholdBytes = 32 * 1024;
+
+// Threads that run ScriptStreamingTask::Run(). The background parser checks
+// for stack overflow against V8's --stack-size (984 KB on arm64) below the
+// stack pointer at which Run() starts, so a thread with less stack than that
+// overflows for real before the parser can report a RangeError. Bionic's
+// default thread stack is just under 1 MB, hence dedicated threads sized from
+// the applied --stack-size (g_streamCompileStackBytes). When such a thread
+// cannot be started, the module compiles on the isolate thread instead. Run()
+// needs no JNI, so the threads are not attached to the JVM.
+class StreamCompilePool {
+ public:
+  static StreamCompilePool& Shared() {
+    // Never destroyed: its threads wait on its members for the life of the
+    // process.
+    static StreamCompilePool* pool = new StreamCompilePool();
+    return *pool;
+  }
+
+  // False when no thread could be started to run `job`, which is then
+  // dropped without running.
+  bool Post(std::function<void()> job) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (jobs_.size() >= idle_ && threads_ < maxThreads_ && StartThreadLocked()) {
+        threads_++;
+      }
+      if (threads_ == 0) return false;
+      jobs_.push_back(std::move(job));
+    }
+    cv_.notify_one();
+    return true;
+  }
+
+ private:
+  StreamCompilePool() {
+    const unsigned cpus = std::thread::hardware_concurrency();
+    maxThreads_ = std::clamp(cpus > 1 ? cpus - 1 : 1u, 1u, 4u);
+  }
+
+  bool StartThreadLocked() {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return false;
+    if (pthread_attr_setstacksize(&attr, g_streamCompileStackBytes) != 0) {
+      pthread_attr_destroy(&attr);
+      return false;
+    }
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t thread;
+    const bool started = pthread_create(&thread, &attr, &ThreadMain, this) == 0;
+    pthread_attr_destroy(&attr);
+    return started;
+  }
+
+  static void* ThreadMain(void* arg) {
+    pthread_setname_np(pthread_self(), "ns-esm-compile");
+    auto* pool = static_cast<StreamCompilePool*>(arg);
+    for (;;) {
+      std::function<void()> job;
+      {
+        std::unique_lock<std::mutex> lock(pool->mutex_);
+        pool->idle_++;
+        pool->cv_.wait(lock, [pool] { return !pool->jobs_.empty(); });
+        pool->idle_--;
+        job = std::move(pool->jobs_.front());
+        pool->jobs_.pop_front();
+      }
+      job();
+    }
+    return nullptr;
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::deque<std::function<void()>> jobs_;
+  size_t idle_ = 0;
+  unsigned threads_ = 0;
+  unsigned maxThreads_ = 1;
+};
+
+// `flags` split the way V8's SetFlagsFromString splits them: on whitespace,
+// with nothing after a bare "--". V8 has no public flag getter.
+std::vector<std::string> V8FlagArgs(const std::string& flags) {
+  static constexpr const char* kSpace = " \t\n\v\f\r";
+  std::vector<std::string> args;
+  size_t pos = 0;
+  while (pos < flags.size()) {
+    const size_t start = flags.find_first_not_of(kSpace, pos);
+    if (start == std::string::npos) break;
+    size_t end = flags.find_first_of(kSpace, start);
+    if (end == std::string::npos) end = flags.size();
+    pos = end;
+    std::string arg = flags.substr(start, end - start);
+    if (arg == "--") break;
+    args.push_back(std::move(arg));
+  }
+  return args;
+}
+
+// Whether `flags` turn lazy compilation off, read the way V8 reads a bool
+// flag: an optional second dash, a "no"/"no-" negation, `_` and `-` alike, the
+// last occurrence winning.
+bool FlagsDisableLazyCompile(const std::string& flags) {
+  bool lazy = true;
+  for (std::string arg : V8FlagArgs(flags)) {
+    if (arg.size() < 2 || arg[0] != '-') continue;
+    std::replace(arg.begin(), arg.end(), '_', '-');
+    size_t name = arg[1] == '-' ? 2 : 1;
+    bool negated = false;
+    if (arg.compare(name, 2, "no") == 0) {
+      name += 2;
+      if (name < arg.size() && arg[name] == '-') name++;
+      negated = true;
+    }
+    if (arg.compare(name, std::string::npos, "lazy") == 0 ||
+        arg.compare(name, 5, "lazy=") == 0) {
+      lazy = !negated;
+    }
+  }
+  return !lazy;
+}
+
+// The --stack-size (in KB) that `flags` set, read the way V8 reads an int
+// flag: an optional second dash, `_` and `-` alike, the value after '=' or as
+// the next argument, the last occurrence winning. 0 when none is set.
+size_t FlagsStackSizeKb(const std::string& flags) {
+  const std::vector<std::string> args = V8FlagArgs(flags);
+  size_t kb = 0;
+  for (size_t i = 0; i < args.size(); i++) {
+    std::string arg = args[i];
+    if (arg.size() < 2 || arg[0] != '-') continue;
+    std::replace(arg.begin(), arg.end(), '_', '-');
+    const size_t name = arg[1] == '-' ? 2 : 1;
+    std::string value;
+    if (arg.compare(name, std::string::npos, "stack-size") == 0) {
+      if (i + 1 >= args.size()) break;
+      value = args[++i];
+    } else if (arg.compare(name, 11, "stack-size=") == 0) {
+      value = arg.substr(name + 11);
+    } else {
+      continue;
+    }
+    char* end = nullptr;
+    errno = 0;
+    const long long parsed = std::strtoll(value.c_str(), &end, 10);
+    if (errno == 0 && end != value.c_str() && *end == '\0' && parsed > 0) {
+      kb = static_cast<size_t>(parsed);
+    }
+  }
+  return kb;
+}
+
+// Isolate's Locker, at fetch issue. Null when V8 declines to stream; otherwise
+// the compile is parked in the loader state, its stream empty until the
+// transport feeds it.
+std::shared_ptr<StreamTicket> BeginStreamedCompile(v8::Isolate* isolate,
+                                                   ModuleLoaderState& state) {
+  auto compile = std::make_unique<StreamedModuleCompile>();
+  auto stream = std::make_unique<BodySourceStream>();
+  BodySourceStream* streamPtr = stream.get();
+  compile->source = std::make_unique<v8::ScriptCompiler::StreamedSource>(
+      std::move(stream), v8::ScriptCompiler::StreamedSource::UTF8);
+  // Streaming follows --lazy-streaming, not --lazy, so an app's --no-lazy has
+  // to be passed explicitly.
+  const auto options = g_eagerStreamedCompiles ? v8::ScriptCompiler::kEagerCompile
+                                               : v8::ScriptCompiler::kNoCompileOptions;
+  compile->task.reset(v8::ScriptCompiler::StartStreaming(
+      isolate, compile->source.get(), v8::ScriptType::kModule, options));
+  if (compile->task == nullptr) return nullptr;
+  auto ticket = std::make_shared<StreamTicket>();
+  ticket->id = state.nextStreamedCompileId++;
+  ticket->gate = state.streamGate;
+  ticket->stream = streamPtr;
+  ticket->task = compile->task.get();
+  state.streamedCompiles.emplace(ticket->id, std::move(compile));
+  return ticket;
+}
+
+// The issuing isolate's compile for `ticket`, now owned by the caller.
+// Isolate's Locker only.
+std::unique_ptr<StreamedModuleCompile> TakeStreamedCompile(
+    v8::Isolate* isolate, const StreamTicket* ticket) {
+  auto* state = ticket != nullptr ? ModuleLoaderStateFor(isolate) : nullptr;
+  if (state == nullptr) return nullptr;
+  auto it = state->streamedCompiles.find(ticket->id);
+  if (it == state->streamedCompiles.end()) return nullptr;
+  std::unique_ptr<StreamedModuleCompile> compile = std::move(it->second);
+  state->streamedCompiles.erase(it);
+  return compile;
+}
+
+bool IsAscii(const std::string& bytes) {
+  const unsigned char* p = reinterpret_cast<const unsigned char*>(bytes.data());
+  const size_t n = bytes.size();
+  size_t i = 0;
+  for (; i + sizeof(uint64_t) <= n; i += sizeof(uint64_t)) {
+    uint64_t word;
+    memcpy(&word, p + i, sizeof(word));
+    if (word & 0x8080808080808080ull) return false;
+  }
+  for (; i < n; i++) {
+    if (p[i] & 0x80) return false;
+  }
+  return true;
+}
+
+bool IsStreamableBody(const ModuleFetchResult& result) {
+  // The stream skips a leading UTF-8 BOM that the full source string would
+  // keep, which would shift every position the finalized script reports.
+  return result.ok && result.kind == ModuleResponseKind::kJavaScript &&
+         result.body.size() >= kStreamingCompileThresholdBytes &&
+         !StartsWith(result.body, "\xEF\xBB\xBF");
+}
+
+// Transport thread. Feeds `result` to the ticket's stream and runs the compile
+// on the StreamCompilePool, which calls `postCompletion` once Run() has
+// returned. Returns false, without running anything, when the body is not to
+// be streamed; the caller then posts the completion itself.
+bool DispatchStreamedCompile(const std::shared_ptr<AsyncGraphLoad>& load,
+                             const std::shared_ptr<StreamTicket>& ticket,
+                             const std::shared_ptr<ModuleFetchResult>& result,
+                             std::function<void()> postCompletion) {
+  if (!IsStreamableBody(*result)) return false;
+  if (!ticket->gate->TryEnter()) return false;
+  if (load->dead.load(std::memory_order_acquire)) {
+    ticket->gate->Leave();
+    return false;
+  }
+  const bool posted = StreamCompilePool::Shared().Post(
+      [load = load, ticket = ticket, result = result,
+       postCompletion = std::move(postCompletion)]() mutable {
+        if (!load->dead.load(std::memory_order_acquire)) {
+          const std::string& body = result->body;
+          std::unique_ptr<uint8_t[]> chunk(new uint8_t[body.size()]);
+          memcpy(chunk.get(), body.data(), body.size());
+          ticket->ascii = IsAscii(body);
+          ticket->stream->Feed(std::move(chunk), body.size());
+          g_streamedCompileCounters.running.fetch_add(1, std::memory_order_relaxed);
+          ticket->task->Run();
+          g_streamedCompileCounters.running.fetch_sub(1, std::memory_order_relaxed);
+          ticket->ran = true;
+          // Posted before Leave(): teardown stops the event loop only after
+          // the gate drains, so this post cannot be dropped off the isolate
+          // thread.
+          postCompletion();
+        }
+        // Released before Leave(): once the gate drains, teardown may drop the
+        // runtime's own references, and the last one to the event loop must
+        // not be released on this thread.
+        postCompletion = nullptr;
+        load.reset();
+        result.reset();
+        ticket->gate->Leave();
+      });
+  if (!posted) {
+    ticket->gate->Leave();
+    return false;
+  }
+  return true;
+}
 }  // namespace
+
+void NoteAppliedV8Flags(const std::string& flags) {
+  g_eagerStreamedCompiles = FlagsDisableLazyCompile(flags);
+  // Room for the frames above Run() and the guard page, as the 2 MB floor
+  // leaves for V8's default --stack-size.
+  constexpr size_t kHeadroomBytes = 1024 * 1024;
+  constexpr size_t kMinStackBytes = 2 * 1024 * 1024;
+  const size_t stackKb = FlagsStackSizeKb(flags);
+  const size_t maxKb = (SIZE_MAX - kHeadroomBytes) / 1024;
+  g_streamCompileStackBytes =
+      stackKb == 0 ? kMinStackBytes
+                   : std::max(kMinStackBytes, std::min(stackKb, maxKb) * 1024 + kHeadroomBytes);
+}
 
 bool HasPendingAsyncModuleGraphWork() {
   return AsyncGraphLoad::g_asyncGraphLoadsInFlightCounter().load(
@@ -1490,6 +1989,41 @@ static void KillAsyncGraphLoadsForIsolate(v8::Isolate* isolate) {
     }
   }
   state->asyncGraphLoads.clear();
+}
+
+// Isolate-teardown hook, after KillAsyncGraphLoadsForIsolate and before the
+// event loop stops: closes the streaming gate, waits out every Run() in flight
+// and destroys the compiles that will never be finalized, all while the
+// isolate is alive and locked. A Run() parked on a GC request is released by
+// running the loop's nestable v8 tasks, where V8 posted the request; that
+// drain reads the loop's queues directly and never polls the looper, so it is
+// safe from inside a looper callback.
+//
+// No JS may run in that drain: the runtime is half torn down (Java side
+// detached, child workers terminated, loads killed). A terminated isolate can
+// still hold microtasks, which the per-task checkpoint would run, so they are
+// suppressed; a V8 task that calls into JS directly (a wasm start function
+// run by an async instantiate) gets an exception instead.
+static void DrainStreamedCompilesForIsolate(v8::Isolate* isolate) {
+  auto* state = ModuleLoaderStateFor(isolate);
+  if (state == nullptr) return;
+  Runtime* runtime = Runtime::TryGetRuntime(isolate);
+  std::shared_ptr<EventLoop> loop =
+      runtime != nullptr ? runtime->GetEventLoop() : nullptr;
+  {
+    v8::Isolate::SuppressMicrotaskExecutionScope noMicrotasks(isolate);
+    v8::Isolate::DisallowJavascriptExecutionScope noJs(
+        isolate, v8::Isolate::DisallowJavascriptExecutionScope::THROW_ON_FAILURE);
+    const bool waited = state->streamGate->CloseAndDrain([&loop]() {
+      if (loop != nullptr) {
+        loop->RunNestableV8Tasks();
+      }
+    });
+    if (waited) {
+      g_streamedCompileCounters.teardownWaits.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  state->streamedCompiles.clear();
 }
 
 static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
@@ -1562,6 +2096,9 @@ static void AsyncGraphMaybeComplete(const std::shared_ptr<AsyncGraphLoad>& load,
                                     v8::Local<v8::Context> context) {
   if (load->completed || load->pendingFetches > 0) return;
   load->completed = true;
+  // No completion can arrive for this load any more, while transport and
+  // compile threads may still hold references to it and drop the last one.
+  load->context.Reset();
   if (LogCategoryEnabled(LogCategory::Esm)) {
     const uint64_t endUs = MonotonicUs();
     const uint64_t ms = endUs > load->startUs ? (endUs - load->startUs) / 1000ull : 0ull;
@@ -1586,7 +2123,9 @@ static void AsyncGraphMaybeComplete(const std::shared_ptr<AsyncGraphLoad>& load,
 // isolate the same way other cross-thread callbacks do.
 static void AsyncGraphOnFetchCompleted(
     const std::shared_ptr<AsyncGraphLoad>& load, const std::string& url,
-    const std::shared_ptr<ModuleFetchResult>& fetched) {
+    const std::shared_ptr<ModuleFetchResult>& fetched,
+    const std::shared_ptr<StreamTicket>& ticket) {
+  // Dead loads leave their streamed compile to DrainStreamedCompilesForIsolate.
   if (load->dead.load(std::memory_order_acquire)) return;
   v8::Isolate* isolate = load->isolate;
   if (Runtime::TryGetRuntime(isolate) == nullptr) return;
@@ -1594,6 +2133,9 @@ static void AsyncGraphOnFetchCompleted(
   v8::Locker locker(isolate);
   v8::Isolate::Scope isolate_scope(isolate);
   v8::HandleScope handle_scope(isolate);
+  std::unique_ptr<StreamedModuleCompile> streamed =
+      TakeStreamedCompile(isolate, ticket.get());
+  const bool streamedRan = streamed != nullptr && ticket->ran;
   v8::Local<v8::Context> context = load->context.Get(isolate);
   if (context.IsEmpty()) return;
   v8::Context::Scope context_scope(context);
@@ -1643,9 +2185,20 @@ static void AsyncGraphOnFetchCompleted(
         // compile exception must be consumed here rather than left pending; its
         // text goes into the load's own failure channel instead.
         v8::TryCatch tcCompile(isolate);
-        compiled = CompileModuleForResolveRegisterOnly(isolate, context,
-                                                       fetched->body, key)
-                       .ToLocal(&mod);
+        if (streamedRan) {
+          compiled = CompileStreamedModuleRegisterOnly(
+                         isolate, context, *streamed, std::move(fetched->body),
+                         ticket->ascii, key)
+                         .ToLocal(&mod);
+          streamed.reset();
+        } else {
+          if (IsStreamableBody(*fetched)) {
+            g_streamedCompileCounters.fellBack.fetch_add(1, std::memory_order_relaxed);
+          }
+          compiled = CompileModuleForResolveRegisterOnly(isolate, context,
+                                                         fetched->body, key)
+                         .ToLocal(&mod);
+        }
         if (!compiled) {
           compileError = DescribeCaughtError(isolate, context, tcCompile);
         }
@@ -1757,9 +2310,10 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
   load->pendingFetches++;
   std::shared_ptr<AsyncGraphLoad> loadRef = load;
   const std::string url = target;
+  std::shared_ptr<StreamTicket> ticket = BeginStreamedCompile(isolate, *moduleState);
   // The canonical key is computed here, on the isolate's thread; the fetch
   // carries it so background threads never touch per-isolate vocabulary.
-  FetchModuleBodyAsync(url, key, [loadRef, url](ModuleFetchResult result) {
+  FetchModuleBodyAsync(url, key, [loadRef, url, ticket](ModuleFetchResult result) {
     // Arbitrary thread. Hop to the isolate's home thread as a nestable v8
     // foreground task — delivery is a property of the isolate, not of the
     // thread that started the fetch, and the pumped walk's
@@ -1774,11 +2328,18 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
                             : nullptr;
     if (loop == nullptr) return;
     auto resultPtr = std::make_shared<ModuleFetchResult>(std::move(result));
-    loop->PostV8Task(
-        std::make_unique<FetchCompletionTask>([loadRef, url, resultPtr]() {
-          AsyncGraphOnFetchCompleted(loadRef, url, resultPtr);
-        }),
-        /*nestable=*/true, /*delaySeconds=*/0);
+    auto postCompletion = [loop, loadRef, url, resultPtr, ticket]() {
+      loop->PostV8Task(
+          std::make_unique<FetchCompletionTask>([loadRef, url, resultPtr, ticket]() {
+            AsyncGraphOnFetchCompleted(loadRef, url, resultPtr, ticket);
+          }),
+          /*nestable=*/true, /*delaySeconds=*/0);
+    };
+    if (ticket != nullptr &&
+        DispatchStreamedCompile(loadRef, ticket, resultPtr, postCompletion)) {
+      return;
+    }
+    postCompletion();
   });
 }
 
@@ -3890,6 +4451,38 @@ bool BuildNsModuleBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> 
                      ->CreateDataProperty(context,
                                           ToV8String(isolate, "remoteUrlMatchesAllowlist"),
                                           allowlistFn)
+                     .FromMaybe(false)) {
+            return false;
+        }
+
+        auto statsCb = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+            v8::Isolate* iso = info.GetIsolate();
+            v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+            const std::pair<const char*, double> fields[] = {
+                    {"finalized", (double) g_streamedCompileCounters.finalized.load()},
+                    {"discarded", (double) g_streamedCompileCounters.discarded.load()},
+                    {"fellBack", (double) g_streamedCompileCounters.fellBack.load()},
+                    {"running", (double) g_streamedCompileCounters.running.load()},
+                    {"teardownWaits", (double) g_streamedCompileCounters.teardownWaits.load()},
+            };
+            v8::Local<v8::Object> stats = v8::Object::New(iso);
+            for (const auto& field : fields) {
+                if (!stats->CreateDataProperty(ctx, ToV8String(iso, field.first),
+                                               v8::Number::New(iso, field.second))
+                             .FromMaybe(false)) {
+                    return;
+                }
+            }
+            info.GetReturnValue().Set(stats);
+        };
+        v8::Local<v8::Function> statsFn;
+        if (!v8::Function::New(context, statsCb).ToLocal(&statsFn)) {
+            return false;
+        }
+        statsFn->SetName(ToV8String(isolate, "streamedCompileStats"));
+        if (!binding
+                     ->CreateDataProperty(context, ToV8String(isolate, "streamedCompileStats"),
+                                          statsFn)
                      .FromMaybe(false)) {
             return false;
         }

@@ -511,7 +511,12 @@ diagnostic that takes a string and throws
 build with `allowRemoteModules` on would fetch `url` under a
 `security.remoteModuleAllowlist` of `entries` (`true` for `[]`) and throws
 `remoteUrlMatchesAllowlist expects a URL string and an array of strings`
-otherwise; release builds omit both. Missing members are simply absent — never
+otherwise, and `streamedCompileStats()`, which returns process-wide counts of
+how HTTP module bodies large enough for a background compile were compiled
+(`finalized`, `discarded` after another walk registered the same key first,
+`fellBack` to the JS thread), the background compiles `running` now, and the
+isolate teardowns that waited one out (`teardownWaits`); release builds omit
+all three. Missing members are simply absent — never
 present-but-throwing — so feature checks work. The module is registered in
 every build: the security boundary for remote module loading sits at the
 network layer (`security.allowRemoteModules` in nativescript.config, enforced
