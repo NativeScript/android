@@ -9,9 +9,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -292,6 +295,7 @@ static StreamedCompileCounters g_streamedCompileCounters;
 
 // Set by NoteAppliedV8Flags before any isolate exists.
 static bool g_eagerStreamedCompiles = false;
+static size_t g_streamCompileStackBytes = 2 * 1024 * 1024;
 
 // ─────────────────────────────────────────────────────────────
 // Per-isolate module-loader state
@@ -1695,8 +1699,10 @@ constexpr size_t kStreamingCompileThresholdBytes = 32 * 1024;
 // for stack overflow against V8's --stack-size (984 KB on arm64) below the
 // stack pointer at which Run() starts, so a thread with less stack than that
 // overflows for real before the parser can report a RangeError. Bionic's
-// default thread stack is just under 1 MB, hence dedicated threads with a
-// larger one. Run() needs no JNI, so the threads are not attached to the JVM.
+// default thread stack is just under 1 MB, hence dedicated threads sized from
+// the applied --stack-size (g_streamCompileStackBytes). When such a thread
+// cannot be started, the module compiles on the isolate thread instead. Run()
+// needs no JNI, so the threads are not attached to the JVM.
 class StreamCompilePool {
  public:
   static StreamCompilePool& Shared() {
@@ -1722,8 +1728,6 @@ class StreamCompilePool {
   }
 
  private:
-  static constexpr size_t kStackBytes = 2 * 1024 * 1024;
-
   StreamCompilePool() {
     const unsigned cpus = std::thread::hardware_concurrency();
     maxThreads_ = std::clamp(cpus > 1 ? cpus - 1 : 1u, 1u, 4u);
@@ -1732,7 +1736,10 @@ class StreamCompilePool {
   bool StartThreadLocked() {
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) return false;
-    pthread_attr_setstacksize(&attr, kStackBytes);
+    if (pthread_attr_setstacksize(&attr, g_streamCompileStackBytes) != 0) {
+      pthread_attr_destroy(&attr);
+      return false;
+    }
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     pthread_t thread;
     const bool started = pthread_create(&thread, &attr, &ThreadMain, this) == 0;
@@ -1766,13 +1773,11 @@ class StreamCompilePool {
   unsigned maxThreads_ = 1;
 };
 
-// Whether `flags` turn lazy compilation off, read the way V8's
-// SetFlagsFromString reads a bool flag: whitespace-separated, an optional
-// second dash, a "no"/"no-" negation, `_` and `-` alike, the last occurrence
-// winning, nothing after a bare "--". V8 has no public flag getter.
-bool FlagsDisableLazyCompile(const std::string& flags) {
+// `flags` split the way V8's SetFlagsFromString splits them: on whitespace,
+// with nothing after a bare "--". V8 has no public flag getter.
+std::vector<std::string> V8FlagArgs(const std::string& flags) {
   static constexpr const char* kSpace = " \t\n\v\f\r";
-  bool lazy = true;
+  std::vector<std::string> args;
   size_t pos = 0;
   while (pos < flags.size()) {
     const size_t start = flags.find_first_not_of(kSpace, pos);
@@ -1782,6 +1787,17 @@ bool FlagsDisableLazyCompile(const std::string& flags) {
     pos = end;
     std::string arg = flags.substr(start, end - start);
     if (arg == "--") break;
+    args.push_back(std::move(arg));
+  }
+  return args;
+}
+
+// Whether `flags` turn lazy compilation off, read the way V8 reads a bool
+// flag: an optional second dash, a "no"/"no-" negation, `_` and `-` alike, the
+// last occurrence winning.
+bool FlagsDisableLazyCompile(const std::string& flags) {
+  bool lazy = true;
+  for (std::string arg : V8FlagArgs(flags)) {
     if (arg.size() < 2 || arg[0] != '-') continue;
     std::replace(arg.begin(), arg.end(), '_', '-');
     size_t name = arg[1] == '-' ? 2 : 1;
@@ -1797,6 +1813,36 @@ bool FlagsDisableLazyCompile(const std::string& flags) {
     }
   }
   return !lazy;
+}
+
+// The --stack-size (in KB) that `flags` set, read the way V8 reads an int
+// flag: an optional second dash, `_` and `-` alike, the value after '=' or as
+// the next argument, the last occurrence winning. 0 when none is set.
+size_t FlagsStackSizeKb(const std::string& flags) {
+  const std::vector<std::string> args = V8FlagArgs(flags);
+  size_t kb = 0;
+  for (size_t i = 0; i < args.size(); i++) {
+    std::string arg = args[i];
+    if (arg.size() < 2 || arg[0] != '-') continue;
+    std::replace(arg.begin(), arg.end(), '_', '-');
+    const size_t name = arg[1] == '-' ? 2 : 1;
+    std::string value;
+    if (arg.compare(name, std::string::npos, "stack-size") == 0) {
+      if (i + 1 >= args.size()) break;
+      value = args[++i];
+    } else if (arg.compare(name, 11, "stack-size=") == 0) {
+      value = arg.substr(name + 11);
+    } else {
+      continue;
+    }
+    char* end = nullptr;
+    errno = 0;
+    const long long parsed = std::strtoll(value.c_str(), &end, 10);
+    if (errno == 0 && end != value.c_str() && *end == '\0' && parsed > 0) {
+      kb = static_cast<size_t>(parsed);
+    }
+  }
+  return kb;
 }
 
 // Isolate's Locker, at fetch issue. Null when V8 declines to stream; otherwise
@@ -1911,6 +1957,15 @@ bool DispatchStreamedCompile(const std::shared_ptr<AsyncGraphLoad>& load,
 
 void NoteAppliedV8Flags(const std::string& flags) {
   g_eagerStreamedCompiles = FlagsDisableLazyCompile(flags);
+  // Room for the frames above Run() and the guard page, as the 2 MB floor
+  // leaves for V8's default --stack-size.
+  constexpr size_t kHeadroomBytes = 1024 * 1024;
+  constexpr size_t kMinStackBytes = 2 * 1024 * 1024;
+  const size_t stackKb = FlagsStackSizeKb(flags);
+  const size_t maxKb = (SIZE_MAX - kHeadroomBytes) / 1024;
+  g_streamCompileStackBytes =
+      stackKb == 0 ? kMinStackBytes
+                   : std::max(kMinStackBytes, std::min(stackKb, maxKb) * 1024 + kHeadroomBytes);
 }
 
 bool HasPendingAsyncModuleGraphWork() {
