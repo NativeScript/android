@@ -1,4 +1,5 @@
 #include "MetadataNode.h"
+#include "AppFiles.h"
 #include "WrapperLifetimeCanary.h"
 #include "RuntimeState.h"
 #include "NativeScriptAssert.h"
@@ -983,7 +984,7 @@ void MetadataNode::SetInstanceMethodsFromStaticMetadata(
                 Local<External> funcData = External::New(isolate, callbackData, v8::kExternalPointerTypeTagDefault);
                 Local<FunctionTemplate> funcTemplate = NewNonConstructor(isolate, MethodCallback, funcData);
                 auto func = funcTemplate->GetFunction(context).ToLocalChecked();
-                std::string origin = Constants::APP_ROOT_FOLDER_PATH + GetOrCreateInternal(treeNode)->m_name;
+                std::string origin = AppFiles::AppRootPrefix() + GetOrCreateInternal(treeNode)->m_name;
                 Local<Function> wrapperFunc = Wrap(isolate, func, methodName, origin,
                                                    false /* isCtorFunc */);
                 Local<Function> ctorFunc = ctorFuncTemplate->GetFunction(context).ToLocalChecked();
@@ -1223,7 +1224,7 @@ void MetadataNode::SetStaticMembers(Isolate* isolate, Local<Function>& ctorFunct
         MethodCallbackData* callbackData = nullptr;
         auto cache = GetMetadataNodeCache(isolate);
 
-        auto origin = Constants::APP_ROOT_FOLDER_PATH + GetOrCreateInternal(treeNode)->m_name;
+        auto origin = AppFiles::AppRootPrefix() + GetOrCreateInternal(treeNode)->m_name;
 
         uint8_t sections = s_metadataReader.GetClassSections(treeNode);
 
@@ -1468,7 +1469,7 @@ Local<FunctionTemplate> MetadataNode::GetConstructorFunctionTemplate(Isolate* is
         }
     }
 
-    auto origin = Constants::APP_ROOT_FOLDER_PATH + node->m_name;
+    auto origin = AppFiles::AppRootPrefix() + node->m_name;
 
     auto wrappedCtorFunc = Wrap(isolate, ctorFunc, node->m_treeNode->name, origin, true /* isCtorFunc */);
 
@@ -2539,7 +2540,7 @@ bool MetadataNode::GetExtendLocation(v8::Isolate* isolate, string& extendLocatio
                     normalized.resize(queryOrFragment);
                 }
 
-                const string& appRoot = Constants::APP_ROOT_FOLDER_PATH;
+                const string& appRoot = AppFiles::AppRootPrefix();
                 if (!appRoot.empty()) {
                     stripPrefix(normalized, appRoot);
                 }
@@ -2618,10 +2619,19 @@ MetadataEntry MetadataNode::GetChildMetadataForPackage(MetadataNode *node, const
 }
 
 namespace {
-    struct MappedMetadataFile {
+    struct MetadataFile {
         uint8_t* data;
         size_t length;
+        bool mapped;
     };
+
+    [[noreturn]] void ThrowMetadataFileError(const char* name) {
+        stringstream ss;
+        ss << "metadata file (" << name << ") couldn't be opened! (Error: ";
+        ss << errno;
+        ss << ") ";
+        throw NativeScriptException(ss.str());
+    }
 
     /*
      * Maps one of the metadata files read-only rather than reading it into the
@@ -2636,9 +2646,7 @@ namespace {
      * The extractor replaces these files by renaming a new one over them, never
      * by writing in place, so a mapping keeps the contents it was made from.
      */
-    MappedMetadataFile MapMetadataFile(const string& dir, const char* name) {
-        string path = dir + "/" + name;
-
+    MetadataFile MapMetadataFile(const string& path, const char* name) {
         void* data = MAP_FAILED;
         struct stat info{};
         int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -2654,14 +2662,44 @@ namespace {
         }
 
         if (data == MAP_FAILED) {
-            stringstream ss;
-            ss << "metadata file (" << name << ") couldn't be opened! (Error: ";
-            ss << errno;
-            ss << ") ";
-            throw NativeScriptException(ss.str());
+            ThrowMetadataFileError(name);
         }
 
-        return {static_cast<uint8_t*>(data), static_cast<size_t>(info.st_size)};
+        return {static_cast<uint8_t*>(data), static_cast<size_t>(info.st_size), true};
+    }
+
+    // Mapped when a real file serves it; a stream served from the APK is copied out.
+    MetadataFile LoadMetadataFile(const string& dir, const char* name) {
+        string path = dir + "/" + name;
+        string realPath;
+        if (AppFiles::RealFilePath(path, realPath)) {
+            return MapMetadataFile(realPath, name);
+        }
+
+        auto reader = AppFiles::Open(path);
+        if (reader == nullptr) {
+            ThrowMetadataFileError(name);
+        }
+        size_t length = reader->size();
+        if (length == 0) {
+            errno = EINVAL;
+            ThrowMetadataFileError(name);
+        }
+        auto* data = new uint8_t[length];
+        if (reader->read(data, length) != length) {
+            delete[] data;
+            errno = EIO;
+            ThrowMetadataFileError(name);
+        }
+        return {data, length, false};
+    }
+
+    void ReleaseMetadataFile(const MetadataFile& file) {
+        if (file.mapped) {
+            munmap(file.data, file.length);
+        } else {
+            delete[] file.data;
+        }
     }
 }
 
@@ -2669,11 +2707,15 @@ void MetadataNode::BuildMetadata(const string& filesPath) {
     string baseDir = filesPath;
     baseDir.append("/metadata");
 
-    DIR* dir = opendir(baseDir.c_str());
+    // Unreadable while credential-encrypted storage is locked (direct boot).
+    // Metadata served from the APK has no directory of its own, so the files
+    // directory stands in for it.
+    const string& guardDir = AppFiles::LoadsCodeFromApk() ? filesPath : baseDir;
+    DIR* dir = opendir(guardDir.c_str());
 
     if(dir == nullptr){
         stringstream ss;
-        ss << "metadata folder couldn't be opened! (Error: ";
+        ss << (AppFiles::LoadsCodeFromApk() ? "files" : "metadata") << " folder couldn't be opened! (Error: ";
         ss << errno;
         ss << ") ";
 
@@ -2702,18 +2744,19 @@ void MetadataNode::BuildMetadata(const string& filesPath) {
           throw NativeScriptException(ss.str());
         }
     }
+    closedir(dir);
 
-    auto nodes = MapMetadataFile(baseDir, "treeNodeStream.dat");
-    auto names = MapMetadataFile(baseDir, "treeStringsStream.dat");
-    auto values = MapMetadataFile(baseDir, "treeValueStream.dat");
+    auto nodes = LoadMetadataFile(baseDir, "treeNodeStream.dat");
+    auto names = LoadMetadataFile(baseDir, "treeStringsStream.dat");
+    auto values = LoadMetadataFile(baseDir, "treeValueStream.dat");
 
     DEBUG_WRITE("lenNodes=%zu, lenNames=%zu, lenValues=%zu", nodes.length, names.length, values.length);
 
     BuildMetadata(nodes.length, nodes.data, names.length, names.data, values.length, values.data);
 
-    // The tree is built from the nodes; the names and the values stay mapped for
+    // The tree is built from the nodes; the names and the values stay alive for
     // the life of the process.
-    munmap(nodes.data, nodes.length);
+    ReleaseMetadataFile(nodes);
 }
 
 void MetadataNode::BuildMetadata(uint32_t nodesLength, uint8_t* nodeData, uint32_t nameLength, uint8_t* nameData, uint32_t valueLength, uint8_t* valueData) {

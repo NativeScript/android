@@ -12,6 +12,7 @@
 		"suppressCallJSMethodExceptions": false,
 		"enableLineBreakpoints": false,
 		"enableMultithreadedJavascript": true,
+		"alwaysExtract": ["tests/alwaysExtracted/**"],
 		"interfaceProxies": false,
 		"moduleFetchConcurrency": { "remote": 24 }
 	},

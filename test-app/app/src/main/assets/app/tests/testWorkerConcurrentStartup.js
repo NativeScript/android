@@ -11,8 +11,26 @@ describe("Script code caches with workers starting together", function () {
         expected[name] = require("./concurrentStartup/" + name).value;
     });
 
+    var cacheDir = new java.io.File(new java.io.File(__approot).getParentFile(), "code_cache/v8");
+
+    // Mirrors the runtime's entry name: FNV-1a 64 of the logical path.
     var cacheFile = function (name) {
-        return new java.io.File(fixtureDir, name + ".js.cache");
+        var hash = 0xcbf29ce484222325n;
+        var mask = (1n << 64n) - 1n;
+        var bytes = new TextEncoder().encode(fixtureDir + "/" + name + ".js");
+        for (var i = 0; i < bytes.length; i++) {
+            hash ^= BigInt(bytes[i]);
+            hash = (hash * 0x100000001b3n) & mask;
+        }
+        return new java.io.File(cacheDir, hash.toString(16).padStart(16, "0") + ".cache");
+    };
+
+    var readBytes = function (file) {
+        var raf = new java.io.RandomAccessFile(file, "r");
+        var bytes = Array.create("byte", raf.length());
+        raf.readFully(bytes);
+        raf.close();
+        return bytes;
     };
 
     var dropCaches = function () {
@@ -88,19 +106,23 @@ describe("Script code caches with workers starting together", function () {
         expectValues(await runBatch());
     }, 120000);
 
-    it("publishes caches stamped with their source's mtime and leaves no temporaries", async function () {
+    it("publishes complete caches and leaves no temporaries", async function () {
         dropCaches();
         expectValues(await runBatch());
 
         moduleNames.forEach(function (name) {
             var cache = cacheFile(name);
-            var source = new java.io.File(fixtureDir, name + ".js");
             expect(name + ": " + cache.exists()).toBe(name + ": true");
-            expect(Math.floor(cache.lastModified() / 1000))
-                .toBe(Math.floor(source.lastModified() / 1000));
+            // 24-byte header; bytes 16..19 are the payload length.
+            var bytes = readBytes(cache);
+            var magic = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
+            var payloadLength = ((bytes[16] & 255) | ((bytes[17] & 255) << 8) |
+                    ((bytes[18] & 255) << 16) | ((bytes[19] & 255) << 24)) >>> 0;
+            expect(name + ": " + magic).toBe(name + ": NSCC");
+            expect(name + ": " + payloadLength).toBe(name + ": " + (bytes.length - 24));
         });
 
-        var names = new java.io.File(fixtureDir).list();
+        var names = cacheDir.list() || [];
         var leftovers = [];
         for (var i = 0; i < names.length; i++) {
             if (String(names[i]).indexOf(".cache.") !== -1) {

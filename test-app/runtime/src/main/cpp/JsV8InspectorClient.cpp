@@ -16,9 +16,9 @@
 #include "NativeScriptAssert.h"
 #include "NativeScriptPlatform.h"
 
+#include "AppFiles.h"
 #include "ArgConverter.h"
 #include "Constants.h"
-#include "File.h"
 #include "HttpLoader.h"
 #include "ModuleUrl.h"
 #include "Util.h"
@@ -264,13 +264,10 @@ size_t TruncateUTF8ToByteSize(const uint8_t* data, size_t length) {
 // key at the top level.
 bool ShouldRewriteSourceMapURLs() {
     static bool disabled = []() {
-        int length = 0;
-        auto* data = static_cast<uint8_t*>(File::ReadBinary(Constants::APP_ROOT_FOLDER_PATH + "package.json", length));
-        if (data == nullptr) {
+        std::string content;
+        if (!AppFiles::ReadText(AppFiles::AppRootPrefix() + "package.json", content)) {
             return false;
         }
-        std::string content(reinterpret_cast<const char*>(data), length);
-        delete[] data;
 
         auto parsed = json::parse(content, nullptr, false);
         if (parsed.is_discarded() || !parsed.is_object()) {
@@ -1022,7 +1019,7 @@ std::string JsV8InspectorClient::HandleLoadNetworkResource(long long msgId, cons
         auto addVariants = [&addCandidate](const std::string& p) {
             addCandidate(p);
             if (p[0] != '/') {
-                addCandidate(Constants::APP_ROOT_FOLDER_PATH + p);
+                addCandidate(AppFiles::AppRootPrefix() + p);
             }
             // /data/data/<pkg> and /data/user/0/<pkg> alias the same files;
             // urls may use either spelling depending on who built them.
@@ -1043,11 +1040,7 @@ std::string JsV8InspectorClient::HandleLoadNetworkResource(long long msgId, cons
         }
 
         for (const auto& candidate : candidates) {
-            int length = 0;
-            auto* data = static_cast<uint8_t*>(File::ReadBinary(candidate, length));
-            if (data != nullptr) {
-                content.assign(reinterpret_cast<const char*>(data), length);
-                delete[] data;
+            if (AppFiles::ReadText(candidate, content)) {
                 loaded = true;
                 break;
             }
