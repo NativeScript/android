@@ -511,9 +511,10 @@ public class Runtime {
      * Where the HTTP module loader's OkHttp transport keeps its HTTP cache:
      * {@code ns-module-http-cache} under the app's cache directory (the app's
      * data directory's {@code cache}, which is what Context.getCacheDir()
-     * returns), or null before the runtime is configured. A secondary process
-     * ({@code package:name}) gets its own directory, since an OkHttp cache
-     * directory must not be shared between processes.
+     * returns), or null before the runtime is configured or when the process
+     * name cannot be read. A process other than the one named after the
+     * package gets a directory of its own, named after the full process name,
+     * since an OkHttp cache directory must not be shared between processes.
      */
     static File getModuleHttpCacheDir() {
         Runtime runtime = com.tns.Runtime.getCurrentRuntime();
@@ -523,13 +524,30 @@ public class Runtime {
         if (config == null || config.rootDir == null) {
             return null;
         }
-        String name = "ns-module-http-cache";
         String process = currentProcessName();
-        int colon = process != null ? process.indexOf(':') : -1;
-        if (colon >= 0) {
-            name += "-" + process.substring(colon + 1).replaceAll("[^A-Za-z0-9._-]", "_");
+        if (process == null || process.isEmpty()) {
+            return null;
+        }
+        String name = "ns-module-http-cache";
+        if (!process.equals(config.appName)) {
+            name += "-" + escapeFileName(process);
         }
         return new File(new File(config.rootDir, "cache"), name);
+    }
+
+    // Distinct inputs give distinct names: every byte outside [A-Za-z0-9.-]
+    // becomes '_' and two hex digits, '_' included.
+    private static String escapeFileName(String value) {
+        StringBuilder out = new StringBuilder();
+        for (byte b : value.getBytes(java.nio.charset.StandardCharsets.UTF_8)) {
+            int c = b & 0xff;
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-') {
+                out.append((char) c);
+            } else {
+                out.append('_').append(Character.forDigit(c >> 4, 16)).append(Character.forDigit(c & 0xf, 16));
+            }
+        }
+        return out.toString();
     }
 
     private static String currentProcessName() {
