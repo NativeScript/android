@@ -9,6 +9,7 @@
 #include "BuiltinLoader.h"
 #include "File.h"
 #include "HttpLoader.h"
+#include "ModuleUrl.h"
 #include "JniLocalRef.h"
 #include "ArgConverter.h"
 #include "NativeScriptAssert.h"
@@ -39,8 +40,7 @@ using namespace std;
 using namespace tns;
 
 bool ModuleInternal::IsHttpModulePath(const std::string& path) {
-    const std::string normalized = NormalizeHttpModuleUrl(path);
-    return normalized.rfind("http://", 0) == 0 || normalized.rfind("https://", 0) == 0;
+    return !NormalizeHttpModuleUrl(path).empty();
 }
 
 // What a rejected evaluation promise says about itself.
@@ -513,7 +513,7 @@ void ModuleInternal::RequireCallbackImpl(const v8::FunctionCallbackInfo<v8::Valu
     }
 
     // URL-based modules must be loaded via dynamic import().
-    if (moduleName.rfind("http://", 0) == 0 || moduleName.rfind("https://", 0) == 0) {
+    if (!NormalizeHttpModuleUrl(moduleName).empty()) {
         throw NativeScriptException("NativeScript: require() of URL module is not supported: " +
                                     moduleName + ". Use dynamic import() instead.");
     }
@@ -985,7 +985,7 @@ Local<Script> ModuleInternal::LoadScript(Isolate* isolate, const string& path, c
     //
     auto cacheData = TryLoadScriptCache(path, ScriptCacheKind::Classic);
 
-    auto fullRequiredModulePathWithSchema = ArgConverter::ConvertToV8String(isolate, "file://" + path);
+    auto fullRequiredModulePathWithSchema = ArgConverter::ConvertToV8String(isolate, ReportedModuleUrl(path));
     ScriptOrigin origin(fullRequiredModulePathWithSchema);
     ScriptCompiler::Source source(scriptText, origin, cacheData);
     ScriptCompiler::CompileOptions option = ScriptCompiler::kNoCompileOptions;
@@ -1063,7 +1063,7 @@ MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const s
         throw NativeScriptException("Cannot find module " + path);
     }
 
-    string url = "file://" + path;
+    string url = ReportedModuleUrl(path);
     // An exists-but-unreadable file, or one deleted between the stat above and
     // the open, reads as "" — which compiles into a perfectly valid empty
     // module unless the failure is told apart from an empty file here.
@@ -1443,12 +1443,14 @@ EntryEvaluationState ModuleInternal::PollEntryEvaluation(Isolate* isolate, const
 Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& path,
                                           const ModuleEvaluationOptions& options) {
     auto context = isolate->GetCurrentContext();
-    const bool isHttpModule = IsHttpModulePath(path);
+    const std::string httpUrl = NormalizeHttpModuleUrl(path);
+    const bool isHttpModule = !httpUrl.empty();
     // The key the resolver would derive for this same module as someone's
     // dependency. Keying the root by anything else mints a second identity for
     // one file, so a cycle back to the root would not terminate on its entry.
-    const std::string canonicalPath = CanonicalizeRegistryKey(path);
-    const std::string requestPath = isHttpModule ? NormalizeHttpModuleUrl(path) : canonicalPath;
+    const std::string canonicalPath = isHttpModule ? CanonicalizeNormalizedHttpUrlKey(httpUrl)
+                                                   : CanonicalizeRegistryKey(path);
+    const std::string requestPath = isHttpModule ? httpUrl : canonicalPath;
 
     auto logPhase = [&canonicalPath](const char* phase, const char* status,
                                      const char* classification = "", const char* extra = "") {

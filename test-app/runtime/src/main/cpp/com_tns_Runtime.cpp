@@ -6,6 +6,9 @@
 #include "CallbackHandlers.h"
 #include "ArgConverter.h"
 #include "MetadataNode.h"
+#include "ExactUtf8.h"
+#include "HttpLoader.h"
+#include "ModuleUrl.h"
 #include <cstring>
 #include <optional>
 #include <sstream>
@@ -91,6 +94,16 @@ static void setManualInstrumentationModeFast_impl(JNIEnv* env, jclass clazz, jst
         NativeScriptException nsEx(std::string("Error: c++ exception!"));
         nsEx.ReThrowToJava();
     }
+}
+
+extern "C" JNIEXPORT jboolean Java_com_tns_Runtime_isRemoteUrlAllowedNative(JNIEnv* env, jclass, jstring url) {
+    // A string with no exact UTF-8 form names no fetchable URL.
+    const std::optional<std::string> raw = tns::ToExactUtf8(env, url);
+    if (!raw.has_value()) {
+        return JNI_FALSE;
+    }
+    const std::string normalized = tns::NormalizeHttpModuleUrl(*raw);
+    return tns::IsRemoteUrlAllowed(normalized.empty() ? *raw : normalized) ? JNI_TRUE : JNI_FALSE;
 }
 
 // Auto-bound legacy variant for Android < 8.0 (annotation absent / unsupported).

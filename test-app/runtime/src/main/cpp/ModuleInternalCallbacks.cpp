@@ -12,15 +12,18 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <time.h>
 #include <vector>
 
 #include "ArgConverter.h"
 #include "EventLoop.h"
+#include "ExactUtf8.h"
 #include "HttpLoader.h"
 #include "JEnv.h"
 #include "ModuleInternal.h"
+#include "ModuleUrl.h"
 #include "NativeScriptAssert.h"
 #include "NativeScriptException.h"
 #include "NativeScriptPlatform.h"
@@ -28,7 +31,6 @@
 #include "Runtime.h"
 #include "RuntimeState.h"
 #include "TraceLog.h"
-#include "ada/ada.h"
 #include "robin_hood.h"
 
 using namespace v8;
@@ -43,17 +45,6 @@ namespace tns {
 static inline bool StartsWith(const std::string& s, const char* prefix) {
   size_t n = strlen(prefix);
   return s.size() >= n && s.compare(0, n, prefix) == 0;
-}
-
-// Whether `key` is spelled the way the loader keys an HTTP module: a lowercase
-// `http://` or `https://` prefix, file modules being keyed by absolute paths.
-// Deliberately not a URL parse: it gates the rule that an HTTP importer never
-// reaches the filesystem implicitly, so a key the URL parser would reject (an
-// IPv6 zone id, say) must still count as HTTP.
-static bool IsHttpRegistryKey(const std::string& key) {
-  if (key.compare(0, 4, "http") != 0) return false;
-  const size_t schemeEnd = key.size() > 4 && key[4] == 's' ? 5 : 4;
-  return key.compare(schemeEnd, 3, "://") == 0;
 }
 
 static inline bool EndsWith(const std::string& value, const std::string& suffix) {
@@ -590,13 +581,12 @@ std::string CanonicalizeRegistryKey(const std::string& key) {
   const char* classification = "path";
   bool traceEvenWithoutChange = false;
 
-  // Repair-first, exactly like IsHttpModulePath: a collapsed scheme
-  // separator (`http:/host/...`) must key as the URL it routes as, or the
-  // loader registers a module under a key the probes and evictions of the
-  // raw string can never find.
-  const std::string repaired = NormalizeHttpModuleUrl(key);
-  if (IsHttpRegistryKey(repaired)) {
-    registryKey = CanonicalizeHttpUrlKey(repaired);
+  // Before any other scheme test: an http(s) URL in a spelling other than the
+  // key's (`HTTP://`, `http:/host`) must not fall through as a custom scheme
+  // and give the module a second identity.
+  const std::string httpUrl = NormalizeHttpModuleUrl(key);
+  if (!httpUrl.empty()) {
+    registryKey = CanonicalizeNormalizedHttpUrlKey(httpUrl);
     classification = "http";
   } else if (StartsWith(key, "file://")) {
     registryKey = NormalizePath(FileURLToPath(key));
@@ -635,7 +625,7 @@ v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(v8::Isolate* isolate,
     return v8::MaybeLocal<v8::Module>();
   }
   auto& registry = moduleState->registry;
-  const std::string registryKey = CanonicalizeHttpUrlKey(requestedUrl);
+  const std::string registryKey = CanonicalizeNormalizedHttpUrlKey(requestedUrl);
 
   TNS_DEBUG(Esm, "[http-esm][load][begin] request=%s key=%s",
                  requestedUrl.c_str(), registryKey.c_str());
@@ -727,12 +717,14 @@ static bool ParseImportMapEntries(v8::Isolate* isolate, v8::Local<v8::Context> c
       *error = sectionLabel + ": every key must be a string";
       return false;
     }
-    v8::String::Utf8Value keyUtf8(isolate, keyVal);
-    if (!*keyUtf8) {
+    // V8's JSON parser accepts lone surrogates, which have no UTF-8 form, so
+    // a key or target holding one is reported as not a string.
+    const std::optional<std::string> keyUtf8 = ToExactUtf8(isolate, keyVal.As<v8::String>());
+    if (!keyUtf8.has_value()) {
       *error = sectionLabel + ": every key must be a string";
       return false;
     }
-    const std::string specifier(*keyUtf8);
+    const std::string& specifier = *keyUtf8;
     if (specifier.empty()) {
       *error = sectionLabel + ": a specifier key must not be empty";
       return false;
@@ -743,14 +735,20 @@ static bool ParseImportMapEntries(v8::Isolate* isolate, v8::Local<v8::Context> c
       *error = sectionLabel + ": the target for '" + specifier + "' must be a string";
       return false;
     }
-    v8::String::Utf8Value valueUtf8(isolate, value);
-    if (!*valueUtf8) {
+    const std::optional<std::string> valueUtf8 = ToExactUtf8(isolate, value.As<v8::String>());
+    if (!valueUtf8.has_value()) {
       *error = sectionLabel + ": the target for '" + specifier + "' must be a string";
       return false;
     }
-    const std::string target(*valueUtf8);
+    const std::string& target = *valueUtf8;
     if (target.empty()) {
       *error = sectionLabel + ": the target for '" + specifier + "' must not be empty";
+      return false;
+    }
+    // A target resolves as a filesystem path or is fetched as a URL, and both
+    // go through C-string APIs that would end it at U+0000.
+    if (target.find('\0') != std::string::npos) {
+      *error = sectionLabel + ": the target for '" + specifier + "' must not contain U+0000";
       return false;
     }
 
@@ -765,6 +763,30 @@ static bool ParseImportMapEntries(v8::Isolate* isolate, v8::Local<v8::Context> c
     (*out)[specifier] = target;
   }
   return true;
+}
+
+// A scope key matches referrer registry keys by plain prefix, and an http(s)
+// referrer key is spelled by NormalizeHttpModuleUrl, so an http(s) scope key
+// is spelled the same way. A key written with no path at all stays path-less:
+// the parser gives it the path "/", which would narrow the prefix. Any other
+// trailing '/' is the parser's and stays, so dot segments can't widen a scope
+// past a path-segment boundary.
+static std::string ImportMapScopePrefix(const std::string& scopeKey) {
+  std::string prefix = NormalizeHttpModuleUrl(scopeKey);
+  if (prefix.empty()) {
+    return scopeKey;
+  }
+  const size_t colon = scopeKey.find(':');
+  const size_t authority = colon == std::string::npos
+                               ? std::string::npos
+                               : scopeKey.find_first_not_of("/\\", colon + 1);
+  const bool writtenWithoutPath =
+      authority != std::string::npos &&
+      scopeKey.find_first_of("/\\?#", authority) == std::string::npos;
+  if (writtenWithoutPath && prefix.back() == '/') {
+    prefix.pop_back();
+  }
+  return prefix;
 }
 
 // Parse without touching the live map. On any failure `error` explains what is
@@ -807,8 +829,7 @@ static bool ParseImportMap(v8::Isolate* isolate, const std::string& json,
     v8::Local<v8::Value> sectionVal;
     std::string name;
     if (sections->Get(context, i).ToLocal(&sectionVal) && sectionVal->IsString()) {
-      v8::String::Utf8Value utf8(isolate, sectionVal);
-      if (*utf8) name = *utf8;
+      name = ToExactUtf8(isolate, sectionVal.As<v8::String>()).value_or(std::string());
     }
     if (name == "imports") {
       hasImports = true;
@@ -855,8 +876,13 @@ static bool ParseImportMap(v8::Isolate* isolate, const std::string& json,
         *error = "scopes: every scope key must be a string";
         return false;
       }
-      v8::String::Utf8Value scopeUtf8(isolate, scopeKeyVal);
-      const std::string scopePrefix(*scopeUtf8 ? *scopeUtf8 : "");
+      const std::optional<std::string> scopeUtf8 =
+          ToExactUtf8(isolate, scopeKeyVal.As<v8::String>());
+      if (!scopeUtf8.has_value()) {
+        *error = "scopes: every scope key must be a string";
+        return false;
+      }
+      const std::string& scopePrefix = *scopeUtf8;
       if (scopePrefix.empty()) {
         *error = "scopes: a scope key must not be empty";
         return false;
@@ -872,7 +898,7 @@ static bool ParseImportMap(v8::Isolate* isolate, const std::string& json,
                                  "scope '" + scopePrefix + "'", &entries, error)) {
         return false;
       }
-      out->scopes.emplace_back(scopePrefix, std::move(entries));
+      out->scopes.emplace_back(ImportMapScopePrefix(scopePrefix), std::move(entries));
     }
   }
 
@@ -1066,80 +1092,6 @@ static std::string UnresolvedModuleMessage(const ModuleResolution& resolution) {
          resolution.attempted + ")";
 }
 
-static bool HasHttpScheme(const ada::url_aggregator& url) {
-  return url.type == ada::scheme::type::HTTP ||
-         url.type == ada::scheme::type::HTTPS;
-}
-
-// The authority (userinfo, host, port) of an absolute or scheme-relative URL
-// exactly as written, or empty when `url` does not spell one plainly.
-static std::string WrittenAuthority(const std::string& url) {
-  size_t start = 0;
-  if (StartsWith(url, "//")) {
-    start = 2;
-  } else {
-    const size_t colon = url.find(':');
-    if (colon == std::string::npos || url.compare(colon, 3, "://") != 0) {
-      return std::string();
-    }
-    start = colon + 3;
-  }
-  const size_t end = url.find_first_of("/?#", start);
-  std::string authority =
-      url.substr(start, end == std::string::npos ? end : end - start);
-  for (const char c : authority) {
-    if (static_cast<unsigned char>(c) <= 0x20 || c == '\\') {
-      return std::string();
-    }
-  }
-  return authority;
-}
-
-struct ModuleUrl {
-  bool parsed = false;
-  bool http = false;  // the scheme is http or https
-  std::string href;
-};
-
-// `input` parsed with the WHATWG URL parser (the one behind JS `new URL()`):
-// as an absolute URL when `base` is empty, otherwise as a path- or
-// scheme-relative reference against `base`.
-//
-// An http(s) result keeps its authority as written by whichever string
-// supplied it: tooling compares module URLs against the origin string it was
-// configured with, so that spelling is part of a module's identity until every
-// loader entry point canonicalizes. The parser's own href is used whenever the
-// written authority would not name the same URL.
-static ModuleUrl ParseModuleUrl(const std::string& input, const std::string& base) {
-  ModuleUrl result;
-  ada::result<ada::url_aggregator> url;
-  if (base.empty()) {
-    url = ada::parse<ada::url_aggregator>(input, nullptr);
-  } else {
-    auto baseUrl = ada::parse<ada::url_aggregator>(base, nullptr);
-    if (!baseUrl) return result;
-    url = ada::parse<ada::url_aggregator>(input, &baseUrl.value());
-  }
-  if (!url) return result;
-  result.parsed = true;
-  result.http = HasHttpScheme(*url);
-  result.href = std::string(url->get_href());
-  if (!result.http) return result;
-
-  const std::string authority =
-      WrittenAuthority(base.empty() || StartsWith(input, "//") ? input : base);
-  if (authority.empty()) return result;
-  const std::string written = std::string(url->get_protocol()) + "//" + authority +
-                              std::string(url->get_pathname()) +
-                              std::string(url->get_search()) +
-                              std::string(url->get_hash());
-  auto reparsed = ada::parse<ada::url_aggregator>(written, nullptr);
-  if (reparsed && reparsed->get_href() == url->get_href()) {
-    result.href = written;
-  }
-  return result;
-}
-
 struct UrlSpecifier {
   enum class Kind {
     kHttpUrl,   // an http(s) URL
@@ -1176,24 +1128,6 @@ static std::string BlockedFromHttpMessage(const std::string& rawSpec,
          referrerKey + ": " + reason;
 }
 
-// Rebuild an HTTP URL a path join swallowed ('/app/http:/host/x' →
-// 'http://host/x'), or empty when the path embeds none.
-static std::string HttpUrlEmbeddedInPath(const std::string& p) {
-  size_t pos1 = p.find("/http:/");
-  size_t pos2 = p.find("/https:/");
-  size_t pos = std::min(pos1 == std::string::npos ? SIZE_MAX : pos1,
-                        pos2 == std::string::npos ? SIZE_MAX : pos2);
-  if (pos == SIZE_MAX) return "";
-  std::string tail = p.substr(pos + 1);
-  if (StartsWith(tail, "http:/") && !StartsWith(tail, "http://")) {
-    tail.insert(5, "/");
-  } else if (StartsWith(tail, "https:/") && !StartsWith(tail, "https://")) {
-    tail.insert(6, "/");
-  }
-  if (!IsHttpRegistryKey(tail)) return "";
-  return tail;
-}
-
 // `referrerKey` is the registry key of the importing module — empty when the
 // importer is unknown (a dynamic import with no compiled referrer).
 static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
@@ -1218,13 +1152,6 @@ static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
   }
 
   std::string spec = rawSpec;
-  // Repair 'http:/host' (single slash) left by upstream path joins, so the URL
-  // takes the HTTP path instead of becoming '/app/http:/host'.
-  if (spec.rfind("http:/", 0) == 0 && spec.rfind("http://", 0) != 0) {
-    spec.insert(5, "/");
-  } else if (spec.rfind("https:/", 0) == 0 && spec.rfind("https://", 0) != 0) {
-    spec.insert(6, "/");
-  }
 
   TNS_DEBUG(Esm, "[resolver][spec] %s", spec.c_str());
 
@@ -1298,9 +1225,10 @@ static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
     }
   }
 
-  if (IsHttpRegistryKey(spec)) {
+  const std::string httpUrl = NormalizeHttpModuleUrl(spec);
+  if (!httpUrl.empty()) {
     result.kind = ModuleResolution::Kind::kHttp;
-    result.url = spec;
+    result.url = httpUrl;
     return result;
   }
 
@@ -1419,15 +1347,6 @@ static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
   bool found = false;
   for (const std::string& baseCandidate : candidateBases) {
     absPath = baseCandidate;
-
-    std::string embedded = HttpUrlEmbeddedInPath(absPath);
-    if (!embedded.empty()) {
-      TNS_DEBUG(Esm, "[resolver][http-embedded] %s -> %s", absPath.c_str(),
-                     embedded.c_str());
-      result.kind = ModuleResolution::Kind::kHttp;
-      result.url = embedded;
-      return result;
-    }
 
     if (IsFile(absPath)) {
       found = true;
@@ -1576,6 +1495,35 @@ static void KillAsyncGraphLoadsForIsolate(v8::Isolate* isolate) {
 static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
                               const ModuleResolution& resolution);
 
+// A specifier's UTF-8, sized by length, or nullopt when it contains U+0000:
+// the path and URL APIs behind resolution read C strings and would load
+// whatever precedes it.
+static std::optional<std::string> ModuleSpecifierUtf8(v8::Isolate* isolate,
+                                                      v8::Local<v8::String> specifier) {
+  v8::String::Utf8Value utf8(isolate, specifier);
+  std::string spec = *utf8 ? std::string(*utf8, utf8.length()) : std::string();
+  if (spec.find('\0') != std::string::npos) {
+    return std::nullopt;
+  }
+  return spec;
+}
+
+static std::string NulSpecifierMessage(v8::Isolate* isolate, v8::Local<v8::String> specifier) {
+  v8::String::Utf8Value utf8(isolate, specifier);
+  std::string shown;
+  if (*utf8) {
+    for (int i = 0; i < utf8.length(); i++) {
+      if ((*utf8)[i] == '\0') {
+        shown += "\\u0000";
+      } else {
+        shown += (*utf8)[i];
+      }
+    }
+  }
+  return "Cannot resolve module specifier \"" + shown +
+         "\": a module specifier must not contain U+0000";
+}
+
 // Walk `mod`'s static module requests and enqueue every edge the walk can
 // resolve. JS thread only; `moduleKey` is the registry key the module was
 // registered under, which is also the referrer for relative resolution.
@@ -1589,9 +1537,10 @@ static void AsyncGraphWalkModuleRequests(
     v8::Local<v8::ModuleRequest> request =
         requests->Get(i).As<v8::ModuleRequest>();
     if (request.IsEmpty()) continue;
-    v8::Local<v8::String> specV8 = request->GetSpecifier();
-    v8::String::Utf8Value specUtf8(isolate, specV8);
-    if (!*specUtf8) continue;
+    // A specifier holding U+0000 is left for the resolver to refuse at link.
+    const std::optional<std::string> spec =
+        ModuleSpecifierUtf8(isolate, request->GetSpecifier());
+    if (!spec.has_value()) continue;
     // Builtins are served by the resolver from the builtin registry, and an
     // unresolved specifier (typically a bare name with no import-map entry,
     // or one an HTTP importer may not use) stays on the resolver's lazy path —
@@ -1599,8 +1548,7 @@ static void AsyncGraphWalkModuleRequests(
     // message. An unmapped bare specifier's subtree is therefore not
     // discovered here; any HTTP edge inside it is pathological and lands on
     // the synchronous anomaly guard.
-    const ModuleResolution resolution =
-        ResolveSpecifierToPath(*specUtf8, moduleKey);
+    const ModuleResolution resolution = ResolveSpecifierToPath(*spec, moduleKey);
     if (resolution.kind != ModuleResolution::Kind::kHttp &&
         resolution.kind != ModuleResolution::Kind::kFile) {
       continue;
@@ -1652,7 +1600,7 @@ static void AsyncGraphOnFetchCompleted(
 
   load->pendingFetches--;
 
-  const std::string key = CanonicalizeRegistryKey(url);
+  const std::string key = CanonicalizeNormalizedHttpUrlKey(url);
   const bool isRoot = (key == load->rootKey);
 
   if (!load->failed) {
@@ -1768,10 +1716,11 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
                               const ModuleResolution& resolution) {
   const bool isHttp = resolution.kind == ModuleResolution::Kind::kHttp;
   const std::string& target = isHttp ? resolution.url : resolution.path;
-  // One keying function for both schemes: it dispatches to the HTTP canonical
-  // key for URLs and to the normalized path otherwise, so the walk registers
-  // every module under the exact key the resolver will look up.
-  const std::string key = CanonicalizeRegistryKey(target);
+  // The keys CanonicalizeRegistryKey gives these targets, so the walk registers
+  // every module under the exact key the resolver will look up; a resolved
+  // URL is already spelled, so only its vocabulary is applied.
+  const std::string key =
+      isHttp ? CanonicalizeNormalizedHttpUrlKey(target) : CanonicalizeRegistryKey(target);
   if (!load->visited.insert(key).second) return;
 
   v8::Isolate* isolate = load->isolate;
@@ -1839,9 +1788,10 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
 static ModuleResolution ResolutionForRoot(const std::string& root) {
   ModuleResolution resolution;
   resolution.specifier = root;
-  if (IsHttpRegistryKey(root)) {
+  const std::string httpUrl = NormalizeHttpModuleUrl(root);
+  if (!httpUrl.empty()) {
     resolution.kind = ModuleResolution::Kind::kHttp;
-    resolution.url = root;
+    resolution.url = httpUrl;
   } else if (IsFile(root)) {
     resolution.kind = ModuleResolution::Kind::kFile;
     resolution.path = root;
@@ -1857,10 +1807,13 @@ void StartModuleGraphLoad(
     std::function<void(bool ok, const std::string& errorMessage,
                        v8::Local<v8::Context> context)>
         onComplete) {
+  const ModuleResolution rootResolution = ResolutionForRoot(root);
   auto load = std::make_shared<AsyncGraphLoad>();
   load->isolate = isolate;
   load->context.Reset(isolate, context);
-  load->rootKey = CanonicalizeRegistryKey(root);
+  load->rootKey = rootResolution.kind == ModuleResolution::Kind::kHttp
+                      ? CanonicalizeNormalizedHttpUrlKey(rootResolution.url)
+                      : CanonicalizeRegistryKey(root);
   load->startUs = MonotonicUs();
   load->onComplete = std::move(onComplete);
 
@@ -1871,7 +1824,6 @@ void StartModuleGraphLoad(
   TNS_DEBUG(Esm, "[graph][start] root=%s key=%s", root.c_str(),
                  load->rootKey.c_str());
 
-  const ModuleResolution rootResolution = ResolutionForRoot(root);
   if (rootResolution.kind != ModuleResolution::Kind::kUnresolved) {
     AsyncGraphEnqueue(load, rootResolution);
   }
@@ -2327,7 +2279,7 @@ static v8::MaybeLocal<v8::Module> CompileJsonAsEsModule(
   }
   const std::string jsonText = runtime->ReadFileText(absPath);
   return CompileJsonTextAsEsModule(isolate, context, jsonText, registryAbsPath,
-                                   "file://" + absPath);
+                                   ReportedModuleUrl(absPath));
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -2351,8 +2303,13 @@ v8::MaybeLocal<v8::Module> ResolveModuleCallback(
     return v8::MaybeLocal<v8::Module>();
   }
 
-  v8::String::Utf8Value specUtf8(isolate, specifier);
-  const std::string rawSpec = *specUtf8 ? *specUtf8 : "";
+  const std::optional<std::string> spec = ModuleSpecifierUtf8(isolate, specifier);
+  if (!spec.has_value()) {
+    isolate->ThrowException(v8::Exception::Error(
+        ArgConverter::ConvertToV8String(isolate, NulSpecifierMessage(isolate, specifier))));
+    return v8::MaybeLocal<v8::Module>();
+  }
+  const std::string& rawSpec = *spec;
   if (rawSpec.empty()) return v8::MaybeLocal<v8::Module>();
 
   const std::string referrerPath =
@@ -2616,9 +2573,21 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
   auto& modulesInFlight = moduleState->modulesInFlight;
   auto& httpDynamicWaiters = moduleState->httpDynamicWaiters;
 
-  v8::String::Utf8Value specUtf8(isolate, specifier);
-  const char* cSpec = (*specUtf8) ? *specUtf8 : "<invalid>";
-  TNS_DEBUG(Esm, "[dyn-import] -> %s", cSpec);
+  const std::optional<std::string> specUtf8 = ModuleSpecifierUtf8(isolate, specifier);
+  if (!specUtf8.has_value()) {
+    v8::EscapableHandleScope nulScope(isolate);
+    v8::Local<v8::Promise::Resolver> nulResolver;
+    if (!v8::Promise::Resolver::New(context).ToLocal(&nulResolver)) {
+      return v8::MaybeLocal<v8::Promise>();
+    }
+    nulResolver
+        ->Reject(context, v8::Exception::Error(ArgConverter::ConvertToV8String(
+                              isolate, NulSpecifierMessage(isolate, specifier))))
+        .FromMaybe(false);
+    return nulScope.Escape(nulResolver->GetPromise());
+  }
+  std::string rawSpec = *specUtf8;
+  TNS_DEBUG(Esm, "[dyn-import] -> %s", rawSpec.c_str());
   if (LogCategoryEnabled(LogCategory::Esm)) {
     v8::Local<v8::Value> resName = resource_name;
     if (!resName.IsEmpty() && resName->IsString()) {
@@ -2628,8 +2597,6 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
       }
     }
   }
-
-  std::string rawSpec = cSpec ? std::string(cSpec) : std::string();
 
   // Builtin modules never touch the loader below; the namespace comes straight
   // from the realm's synthetic module.
@@ -2699,9 +2666,8 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
     TNS_DEBUG(Esm, "[dyn-import][import-map] rewrite: %s -> %s",
                    rawSpec.c_str(), normalizedSpec.c_str());
   }
-  // A relative or root-absolute specifier from a served referrer resolves to
-  // a URL the specifier itself never spells out. Routing on that URL keeps
-  // such an import() on the async fetch path with its absolute-URL siblings.
+  // Whatever resolves to an http(s) URL continues as the URL the resolver
+  // spelled, through the HTTP path.
   if (dynamicResolution.kind == ModuleResolution::Kind::kHttp &&
       !dynamicResolution.url.empty() &&
       dynamicResolution.url != normalizedSpec) {
@@ -3094,10 +3060,10 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
 
     // ── HTTP(S) fast path ──
     // Security: HttpFetchModule gates remote module access centrally.
-    if (!normalizedSpec.empty() && IsHttpRegistryKey(normalizedSpec)) {
+    if (dynamicResolution.kind == ModuleResolution::Kind::kHttp) {
       TNS_DEBUG(Esm, "[dyn-import][http-loader] trying URL %s",
                      normalizedSpec.c_str());
-      std::string key = CanonicalizeHttpUrlKey(normalizedSpec);
+      std::string key = CanonicalizeNormalizedHttpUrlKey(normalizedSpec);
 
       // Volatile-pattern eviction: if the URL matches any configured volatile
       // pattern, evict the cached module so we always re-fetch. Policy is
@@ -3487,34 +3453,7 @@ void InitializeImportMetaObject(v8::Local<v8::Context> context,
 
   const std::string modulePath = FindKeyForModule(*moduleState, isolate, module);
 
-  // A registry key either carries a URL scheme — http(s):, blob:, node:, and
-  // whatever else a synthetic module is keyed under — or it is a filesystem
-  // path. A scheme'd key IS the module's identity and passes through untouched;
-  // only a path becomes a file:// URL.
-  auto hasUrlScheme = [](const std::string& s) -> bool {
-    if (s.empty()) return false;
-    size_t colonPos = s.find(':');
-    if (colonPos == 0 || colonPos == std::string::npos) return false;
-    size_t slashPos = s.find('/');
-    if (slashPos != std::string::npos && slashPos < colonPos) return false;
-    for (size_t i = 0; i < colonPos; i++) {
-      char c = s[i];
-      const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                      (c >= '0' && c <= '9') || c == '+' || c == '-' ||
-                      c == '.';
-      if (!ok) return false;
-    }
-    return true;
-  };
-
-  std::string moduleUrl;
-  if (modulePath.empty()) {
-    moduleUrl = "file:///app/";
-  } else if (hasUrlScheme(modulePath)) {
-    moduleUrl = modulePath;
-  } else {
-    moduleUrl = "file://" + modulePath;
-  }
+  const std::string moduleUrl = ReportedModuleUrl(modulePath);
 
   // `dirname` is a filesystem notion; a URL-backed module has no directory, so
   // it gets the URL with its last path segment stripped — stable and useful in
@@ -3523,7 +3462,7 @@ void InitializeImportMetaObject(v8::Local<v8::Context> context,
   std::string moduleDirname;
   if (modulePath.empty()) {
     moduleDirname = "/app";
-  } else if (hasUrlScheme(modulePath)) {
+  } else if (HasUrlScheme(modulePath)) {
     size_t schemeEnd = modulePath.find("://");
     size_t pathStart = (schemeEnd == std::string::npos)
                            ? std::string::npos
@@ -3907,6 +3846,52 @@ bool BuildNsModuleBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> 
                          .FromMaybe(false)) {
                 return false;
             }
+        }
+
+        // The release allowlist rule, which debug builds never apply to
+        // fetches. `url` is spelled as the loader spells the URL it fetches,
+        // and `entries` goes through the same loading as the
+        // `security.remoteModuleAllowlist` config array.
+        auto allowlistCb = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+            v8::Isolate* iso = info.GetIsolate();
+            v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+            std::vector<std::optional<std::string>> entries;
+            bool valid = info.Length() >= 2 && info[0]->IsString() && info[1]->IsArray();
+            if (valid) {
+                v8::Local<v8::Array> list = info[1].As<v8::Array>();
+                for (uint32_t i = 0; valid && i < list->Length(); i++) {
+                    v8::Local<v8::Value> item;
+                    if (!list->Get(ctx, i).ToLocal(&item)) {
+                        return;  // the element getter threw
+                    }
+                    valid = item->IsString();
+                    if (valid) {
+                        entries.push_back(ToExactUtf8(iso, item.As<v8::String>()));
+                    }
+                }
+            }
+            if (!valid) {
+                iso->ThrowException(v8::Exception::TypeError(ToV8String(
+                        iso,
+                        "remoteUrlMatchesAllowlist expects a URL string and an array of strings")));
+                return;
+            }
+            const std::string raw = ArgConverter::ToString(iso, info[0]);
+            const std::string url = NormalizeHttpModuleUrl(raw);
+            info.GetReturnValue().Set(RemoteUrlAllowedByAllowlist(
+                    url.empty() ? raw : url, RemoteModuleAllowlistFromConfig(entries)));
+        };
+        v8::Local<v8::Function> allowlistFn;
+        if (!v8::Function::New(context, allowlistCb).ToLocal(&allowlistFn)) {
+            return false;
+        }
+        allowlistFn->SetName(ToV8String(isolate, "remoteUrlMatchesAllowlist"));
+        if (!binding
+                     ->CreateDataProperty(context,
+                                          ToV8String(isolate, "remoteUrlMatchesAllowlist"),
+                                          allowlistFn)
+                     .FromMaybe(false)) {
+            return false;
         }
     }
 

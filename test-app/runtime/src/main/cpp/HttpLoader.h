@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -45,8 +46,8 @@ struct CanonicalizationConfig {
 };
 
 // Normalize an HTTP(S) URL into a stable module registry/cache key.
-// - Anything that is not HTTP(S) comes back unchanged, after unwrapping a
-//   `file://` prefix the resolver may have put in front of an http(s) URL.
+// - Anything that is not HTTP(S) comes back unchanged; an http(s) URL is
+//   first spelled by NormalizeHttpModuleUrl.
 // - The fragment is always stripped.
 // - The query survives unless the isolate's canonicalization vocabulary says
 //   otherwise: a path matching `preserveQueryFor` keeps its query verbatim;
@@ -56,12 +57,8 @@ struct CanonicalizationConfig {
 // module under exactly one URL and never varies it for freshness.
 std::string CanonicalizeHttpUrlKey(const std::string& url);
 
-// Undoes what a path normalizer did to an http(s) URL — unwraps a `file://`
-// prefix the resolver may have put in front, and re-doubles a scheme
-// separator collapsed to a single slash (`http:/host/...`). Every consumer
-// that classifies or keys a module URL must run this first, or the same
-// module string routes/keys differently at different sites.
-std::string NormalizeHttpModuleUrl(const std::string& path);
+// CanonicalizeHttpUrlKey for a URL already spelled by NormalizeHttpModuleUrl.
+std::string CanonicalizeNormalizedHttpUrlKey(const std::string& normalizedUrl);
 
 // What a module response turned out to be. Decided once, by the shared
 // classifier, for whichever transport produced the response.
@@ -148,9 +145,32 @@ void CleanupHttpLoaderGlobals();
 bool IsRemoteModulesAllowed();
 
 // Whether `url` may be fetched as a remote ES module. Debug apps always
-// allow. Production requires allowRemoteModules, then an allowlist match
-// (or all URLs if the allowlist is empty).
+// allow. Production requires allowRemoteModules, then RemoteUrlAllowedByAllowlist.
 bool IsRemoteUrlAllowed(const std::string& url);
+
+// The allowlist IsRemoteUrlAllowed applies once remote modules are enabled.
+struct RemoteModuleAllowlist {
+    // False only when `security.remoteModuleAllowlist` is absent, not an
+    // array, or an empty array: then every URL is allowed.
+    bool inForce = false;
+    // The usable items, each spelled the way the loader spells the URLs it
+    // fetches (NormalizeHttpModuleUrl) so path-scoped entries compare against
+    // resolved paths, or kept verbatim when it is not an http(s) URL. An item
+    // that is not a string, is empty or has no exact UTF-8 form is not here:
+    // it matches nothing but still keeps the list in force.
+    std::vector<std::string> entries;
+};
+
+// The allowlist for the `security.remoteModuleAllowlist` config value: nullopt
+// when it is absent or not an array, otherwise its items in order, each
+// nullopt when it is not a string or has no exact UTF-8 form.
+RemoteModuleAllowlist RemoteModuleAllowlistFromConfig(
+        const std::optional<std::vector<std::optional<std::string>>>& items);
+
+// Whether `url` (as fetched) passes `allowlist`: always when it is not in
+// force, otherwise when one entry matches it by prefix with the match ending
+// at a URL-component boundary.
+bool RemoteUrlAllowedByAllowlist(const std::string& url, const RemoteModuleAllowlist& allowlist);
 
 // Mirrors com.tns.Runtime.isDebuggable(), cached once via the security
 // config init. Fail-safe false until initialized.

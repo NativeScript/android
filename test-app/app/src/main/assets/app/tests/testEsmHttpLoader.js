@@ -3,6 +3,9 @@
 // platforms.
 var appRoot = __dirname.replace(/\/tests$/, "");
 var origin = "http://127.0.0.1:" + com.tns.tests.ModuleTestServer.ensureStarted();
+// The stats route is imported as a JSON module, so each query needs its own
+// URL or the registry answers with the first count.
+var requestStatsQueries = 0;
 
 describe("HTTP ESM Loader", function () {
 
@@ -536,6 +539,108 @@ describe("HTTP ESM Loader", function () {
             });
         });
 
+        it("matches an http(s) scope the way the URL parser spells it", function (done) {
+            var base = origin + "/esm/resolve/scope-norm";
+            var scopes = {};
+            scopes[base + "/x/../dots/"] = { "ns-scope-norm": base + "/target.mjs?k=dots" };
+            scopes[base + "/m\u00f6dir/"] = { "ns-scope-norm": base + "/target.mjs?k=nonascii" };
+            // No trailing slash: still a plain prefix, here inside a segment.
+            scopes[base + "/pla"] = { "ns-scope-norm": base + "/target.mjs?k=plain" };
+            scopes[origin] = { "ns-scope-norm-origin": base + "/target.mjs?k=origin" };
+            nsModule.configureLoader({ importMap: { imports: {}, scopes: scopes } });
+            function load(dir, spec) {
+                return importer(origin, "scope-norm/" + dir).then(function (mod) {
+                    return mod.load(spec);
+                });
+            }
+            Promise.all([
+                load("dots", "ns-scope-norm"),
+                load("m\u00f6dir", "ns-scope-norm"),
+                load("plain", "ns-scope-norm"),
+                load("dots", "ns-scope-norm-origin"),
+            ]).then(function (mods) {
+                expect(mods.map(function (m) { return m.query; }))
+                    .toEqual(["k=dots", "k=nonascii", "k=plain", "k=origin"]);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("does not widen an http(s) scope whose key ends in a dot segment", function (done) {
+            var base = origin + "/esm/resolve/scope-dot-end";
+            var scopes = {};
+            scopes[base + "/sub/."] = { "ns-scope-dot-end": base + "/target.mjs?k=sub" };
+            scopes[base + "/up/a/.."] = { "ns-scope-dot-end": base + "/target.mjs?k=up" };
+            nsModule.configureLoader({ importMap: { imports: {}, scopes: scopes } });
+            function load(dir) {
+                return importer(origin, "scope-dot-end/" + dir).then(function (mod) {
+                    return mod.load("ns-scope-dot-end").then(function (m) {
+                        return m.query;
+                    }, function (error) {
+                        return String((error && error.message) || error);
+                    });
+                });
+            }
+            Promise.all([load("sub"), load("subx"), load("up"), load("upx")]).then(function (r) {
+                expect(r[0]).toBe("k=sub");
+                expect(r[1]).toContain("it is not in the import map");
+                expect(r[2]).toBe("k=up");
+                expect(r[3]).toContain("it is not in the import map");
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("keeps an http(s) scope key containing U+0000 whole", function (done) {
+            var base = origin + "/esm/resolve/nul-scope";
+            var scopes = {};
+            scopes[base + "/a\u0000/b/"] = { "ns-nul-scope": base + "/target.mjs?k=nul" };
+            nsModule.configureLoader({ importMap: { imports: {}, scopes: scopes } });
+            importer(origin, "nul-scope/a").then(function (mod) {
+                return rejectionMessage(mod.load("ns-nul-scope"));
+            }).then(function (message) {
+                expect(message).toContain("not in the import map");
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("rejects an import() whose import-map target resolves to nothing", function (done) {
+            nsModule.configureLoader({
+                importMap: {
+                    imports: {
+                        "ns-tail-a": "ns-tail-b",
+                        "ns-tail-b": "~/esm/query-map/literal.mjs",
+                    },
+                },
+            });
+            importer(origin, "tail").then(function (mod) {
+                return rejectionMessage(mod.load("ns-tail-a"));
+            }).then(function (message) {
+                expect(message).toContain("Cannot find module 'ns-tail-b'");
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("keeps the importer's origin as written when the query or fragment is empty",
+           function (done) {
+            var written = origin.replace("127.0.0.1", "LOCALHOST");
+            importer(written, "authority-empty").then(function (mod) {
+                return Promise.all([mod.load("./query.mjs?"), mod.load("./hash.mjs#")]);
+            }).then(function (mods) {
+                expect(mods[0].url).toBe(written + "/esm/resolve/authority-empty/query.mjs?");
+                expect(mods[1].url).toBe(written + "/esm/resolve/authority-empty/hash.mjs");
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
         it("normalizes a specifier the way the WHATWG URL parser does", function (done) {
             importer(origin, "norm").then(function (mod) {
                 return Promise.all([
@@ -804,6 +909,53 @@ describe("HTTP ESM Loader", function () {
                 expect(function () {
                     setMap({ imports: { "pkg": 42 } });
                 }).toThrowError(TypeError, /must be a string/);
+            });
+
+            it("rejects a target containing U+0000 and keeps the previous map", function (done) {
+                setMap({ imports: { "ns-nul-prev": "~/esm/query-map/stripped.mjs" } });
+                expect(function () {
+                    setMap({
+                        imports: {
+                            "ns-nul-target": "~/esm/query-map/literal.mjs\u0000/../../x.mjs",
+                        },
+                    });
+                }).toThrowError(TypeError,
+                                "configureLoader: imports: the target for 'ns-nul-target' " +
+                                "must not contain U+0000");
+                import("ns-nul-prev").then(function (ns) {
+                    expect(ns.name).toBe("stripped");
+                    done();
+                }).catch(function (error) {
+                    expect("rejected: " + formatError(error)).toBe("resolved");
+                    done();
+                });
+            });
+
+            it("matches a specifier key containing U+0000 whole", function (done) {
+                setMap({ imports: { "ns-nul-key\u0000x": "~/esm/query-map/literal.mjs" } });
+                import("ns-nul-key").then(function () {
+                    expect("resolved").toBe("rejected");
+                    done();
+                }, function (error) {
+                    expect(String((error && error.message) || error)).toContain("Cannot find module");
+                    done();
+                });
+            });
+
+            it("rejects a key, target or scope key with a lone surrogate as not a string",
+               function () {
+                var scopes = {};
+                scopes["/a\uD800/"] = { "pkg": "~/esm/query-map/literal.mjs" };
+                expect(function () {
+                    setMap({ imports: { "pkg\uD800": "~/esm/query-map/literal.mjs" } });
+                }).toThrowError(TypeError, "configureLoader: imports: every key must be a string");
+                expect(function () {
+                    setMap({ imports: { "pkg": "~/esm/query-map/literal\uDC00.mjs" } });
+                }).toThrowError(TypeError,
+                                "configureLoader: imports: the target for 'pkg' must be a string");
+                expect(function () {
+                    setMap({ imports: {}, scopes: scopes });
+                }).toThrowError(TypeError, "configureLoader: scopes: every scope key must be a string");
             });
 
             it("rejects a non-object scope map", function () {
@@ -1434,6 +1586,279 @@ describe("HTTP ESM Loader", function () {
                 .catch(function (error) {
                     reportRejection(error, done);
                 });
+        });
+    });
+
+    // The spelling of these URLs is what dev tooling compares module URLs
+    // against, so it must survive every route into the loader byte for byte.
+    describe("module URLs in the shapes dev tooling emits", function () {
+        useHttpTimeout();
+
+        var nsModule = require("ns:module");
+
+        afterEach(function () {
+            nsModule.configureLoader({ importMap: { imports: {} } });
+        });
+
+        // Each module reports the request target the server saw and its own
+        // import.meta.url.
+        function expectSpelledAsWritten(ns, url) {
+            var target = url.slice(url.indexOf("/", url.indexOf("://") + 3));
+            var q = target.indexOf("?");
+            expect(ns.url).toBe(url);
+            expect(ns.path).toBe(q < 0 ? target : target.slice(0, q));
+            expect(ns.query).toBe(q < 0 ? "" : target.slice(q + 1));
+            expect(nsModule.getLoadedModuleUrls()).toContain(url);
+        }
+
+        function expectEvicted(urls) {
+            nsModule.invalidateModules(urls);
+            var loaded = nsModule.getLoadedModuleUrls();
+            urls.forEach(function (url) {
+                expect(loaded).not.toContain(url);
+            });
+        }
+
+        it("keeps them as written when a file module imports them", function (done) {
+            var written = origin.replace("127.0.0.1", "LOCALHOST");
+            var base = origin + "/esm/resolve/tooling-direct";
+            var urls = [
+                base + "/ns/m/src/app.ts?v=abc",
+                base + "/ns/core/index.js",
+                base + "/ns/node/x",
+                base + "/ns/m/node_modules/pkg/index.js",
+                base + "/ns/asm?path=%2Fsrc%2FApp.vue&mode=inline",
+                base + "/ns/asm?path=/src/App.vue&mode=inline",
+                base + "/ns/sfc/src/App.vue?vue&type=script",
+                base + "/ns/m/q.js?b=2&a=1",
+                base + "/@ng/component?c=x&t=1",
+                base + "/@id/__x00__virtual:thing",
+                base + "/@fs/Users/me/proj/x.ts",
+                written + "/esm/resolve/tooling-direct/ns/m/upper.js?v=1",
+            ];
+            Promise.all(urls.map(function (url) {
+                return import(url);
+            })).then(function (namespaces) {
+                namespaces.forEach(function (ns, i) {
+                    expectSpelledAsWritten(ns, urls[i]);
+                });
+                expectEvicted(urls);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("keeps them as written when an import-map entry targets them", function (done) {
+            var written = origin.replace("127.0.0.1", "LOCALHOST");
+            var base = origin + "/esm/resolve/tooling-mapped";
+            var dynamicUrl = base + "/ns/m/src/dynamic.ts?v=abc";
+            var staticUrl = base + "/ns/asm?path=%2Fsrc%2FApp.vue&mode=inline";
+            var upperUrl = written + "/esm/resolve/tooling-mapped/ns/m/upper.js?b=2&a=1";
+            nsModule.configureLoader({
+                importMap: {
+                    imports: {
+                        "ns-tooling-url-dynamic": dynamicUrl,
+                        "ns-tooling-url-static": staticUrl,
+                        "ns-tooling-url-upper": upperUrl,
+                    },
+                },
+            });
+            Promise.all([
+                import("ns-tooling-url-dynamic"),
+                import("~/esm/tooling-url/static-importer.mjs"),
+                import("ns-tooling-url-upper"),
+            ]).then(function (namespaces) {
+                expectSpelledAsWritten(namespaces[0], dynamicUrl);
+                expectSpelledAsWritten(namespaces[1].dep, staticUrl);
+                expectSpelledAsWritten(namespaces[2], upperUrl);
+                expectEvicted([dynamicUrl, staticUrl, upperUrl]);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+    });
+
+    describe("absolute http(s) URLs from a file module", function () {
+        useHttpTimeout();
+
+        var nsModule = require("ns:module");
+
+        afterEach(function () {
+            nsModule.configureLoader({ importMap: { imports: {} } });
+        });
+
+        it("are spelled by the URL parser, keeping the authority as written", function (done) {
+            var hostport = origin.replace(/^http:\/\//, "");
+            var base = origin + "/esm/resolve/file-abs";
+            nsModule.configureLoader({
+                importMap: { imports: { "ns-file-abs-mapped": base + "/mapped/../mapped.mjs" } },
+            });
+            Promise.all([
+                import("HTTP://" + hostport + "/esm/resolve/file-abs/upper.mjs"),
+                import("http:/" + hostport + "/esm/resolve/file-abs/collapsed.mjs?k=1"),
+                import(base + "/sub/../dots.mjs"),
+                import(base + "/m\u00f6dule.mjs"),
+                import("ns-file-abs-mapped"),
+            ]).then(function (mods) {
+                expect(mods.map(function (m) { return m.url; })).toEqual([
+                    base + "/upper.mjs",
+                    base + "/collapsed.mjs?k=1",
+                    base + "/dots.mjs",
+                    base + "/m%C3%B6dule.mjs",
+                    base + "/mapped.mjs",
+                ]);
+                expect(mods.map(function (m) { return m.path + "?" + m.query; })).toEqual([
+                    "/esm/resolve/file-abs/upper.mjs?",
+                    "/esm/resolve/file-abs/collapsed.mjs?k=1",
+                    "/esm/resolve/file-abs/dots.mjs?",
+                    "/esm/resolve/file-abs/m%C3%B6dule.mjs?",
+                    "/esm/resolve/file-abs/mapped.mjs?",
+                ]);
+                nsModule.invalidateModules(["HTTP://" + hostport + "/esm/resolve/file-abs/upper.mjs"]);
+                expect(nsModule.getLoadedModuleUrls()).not.toContain(base + "/upper.mjs");
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("are not unwrapped from a file:// URL", function (done) {
+            var target = "/esm/resolve/file-abs/wrapped.mjs";
+            import("file://" + origin + target).then(function () {
+                expect("resolved").toBe("rejected");
+            }, function (error) {
+                expect(String((error && error.message) || error)).toContain("Cannot find module");
+            }).then(function () {
+                return import(origin + "/esm/request-stats.json?target=" +
+                              encodeURIComponent(target) + "&n=" + (++requestStatsQueries));
+            }).then(function (stats) {
+                expect(stats.default.count).toBe(0);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("are refused by require() whatever their scheme's case", function () {
+            ["http://h/x.js", "HTTP://h/x.js"].forEach(function (url) {
+                var message = "";
+                try {
+                    require(url);
+                } catch (e) {
+                    message = String((e && e.message) || e);
+                }
+                expect(message).toContain("require() of URL module is not supported: " + url);
+            });
+        });
+    });
+
+    // Path and URL APIs read a specifier as a C string, so everything after a
+    // U+0000 would be dropped and a different module loaded. A browser would
+    // percent-encode it against an http(s) base; the loader refuses it from
+    // every importer alike.
+    describe("module specifiers containing U+0000", function () {
+        useHttpTimeout();
+
+        var rule = "a module specifier must not contain U+0000";
+
+        function rejectionOf(promise) {
+            return promise.then(function () {
+                return null;
+            }, function (e) {
+                return e;
+            });
+        }
+
+        function ruleMessage(shown) {
+            return "Cannot resolve module specifier \"" + shown + "\": " + rule;
+        }
+
+        function expectRuleError(e, shown) {
+            expect(e instanceof Error).toBe(true);
+            expect(String((e && e.message) || e)).toBe(ruleMessage(shown));
+        }
+
+        // A static import that fails to link is reported inside the loader's
+        // instantiation-failure wrapper, which ends with the resolver's error.
+        function expectLinkRuleError(e, shown) {
+            expect(e instanceof Error).toBe(true);
+            var message = String((e && e.message) || e);
+            var expected = ruleMessage(shown);
+            expect(message.slice(-expected.length)).toBe(expected);
+        }
+
+        function requestCount(target) {
+            return import(origin + "/esm/request-stats.json?target=" +
+                          encodeURIComponent(target) + "&n=" + (++requestStatsQueries)).then(function (m) {
+                return m.default.count;
+            });
+        }
+
+        it("fail a static import from a file module, loading nothing", function (done) {
+            rejectionOf(import("~/esm/nul-specifier/static-importer.mjs")).then(function (e) {
+                expectLinkRuleError(e, "./decoy-static.mjs\\u0000junk");
+                expect(globalThis.__nsNulDecoyStaticEvaluated).toBeUndefined();
+                done();
+            });
+        });
+
+        it("reject an import() from a file module, loading nothing", function (done) {
+            import("~/esm/nul-specifier/dynamic-importer.mjs").then(function (mod) {
+                return Promise.all([
+                    rejectionOf(mod.load("./decoy-dynamic.mjs\u0000junk")),
+                    rejectionOf(mod.load("./decoy-dynamic.mjs?v=1\u0000junk")),
+                ]);
+            }).then(function (errors) {
+                expectRuleError(errors[0], "./decoy-dynamic.mjs\\u0000junk");
+                expectRuleError(errors[1], "./decoy-dynamic.mjs?v=1\\u0000junk");
+                expect(globalThis.__nsNulDecoyDynamicEvaluated).toBeUndefined();
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("names the specifier with U+0000 spelled as \\u0000", function (done) {
+            rejectionOf(import("ns-nul-named\u0000tail")).then(function (e) {
+                expectRuleError(e, "ns-nul-named\\u0000tail");
+                done();
+            });
+        });
+
+        it("rejects an import() from an HTTP module without fetching anything", function (done) {
+            withTimeout(import(origin + "/esm/resolve/nul-dynamic/importer.mjs").then(function (mod) {
+                return rejectionOf(mod.load("./target.mjs\u0000junk"));
+            }).then(function (e) {
+                expectRuleError(e, "./target.mjs\\u0000junk");
+                return Promise.all([
+                    requestCount("/esm/resolve/nul-dynamic/target.mjs"),
+                    requestCount("/esm/resolve/nul-dynamic/target.mjs%00junk"),
+                ]);
+            }), 10000, "nul-dynamic").then(function (counts) {
+                expect(counts).toEqual([0, 0]);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("fails a static import from an HTTP module without fetching anything", function (done) {
+            var spec = "./nul-static/target.mjs\u0000junk";
+            withTimeout(rejectionOf(import(origin + "/esm/resolve/static.mjs?spec=" +
+                                           encodeURIComponent(spec))).then(function (e) {
+                expectLinkRuleError(e, "./nul-static/target.mjs\\u0000junk");
+                return Promise.all([
+                    requestCount("/esm/resolve/nul-static/target.mjs"),
+                    requestCount("/esm/resolve/nul-static/target.mjs%00junk"),
+                ]);
+            }), 10000, "nul-static").then(function (counts) {
+                expect(counts).toEqual([0, 0]);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
         });
     });
 });
