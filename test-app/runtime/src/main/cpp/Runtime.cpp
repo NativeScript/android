@@ -1324,13 +1324,6 @@ void Runtime::DestroyRuntime() {
   CallbackHandlers::RemoveIsolateEntries(m_isolate);
   FrameCallbacks::RemoveIsolateEntries(m_isolate);
 
-  // The transport's process-wide state (the cache-bust marks) is shared
-  // across isolates; only the main isolate may clear it (worker teardown must
-  // not wipe the main isolate's session).
-  if (m_isMainThread) {
-    tns::CleanupHttpLoaderGlobals();
-  }
-
   // V8 does not run weak callbacks when an isolate is disposed, so anything
   // still bound to one has to be deleted explicitly, here, while the isolate
   // is alive and its destructors can still touch v8::Global handles.

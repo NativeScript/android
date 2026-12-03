@@ -12,7 +12,8 @@
 		"suppressCallJSMethodExceptions": false,
 		"enableLineBreakpoints": false,
 		"enableMultithreadedJavascript": true,
-		"interfaceProxies": false
+		"interfaceProxies": false,
+		"moduleFetchConcurrency": { "remote": 24 }
 	},
 	"discardUncaughtJsExceptions": false,
 	"security": {

@@ -492,6 +492,99 @@ public class Runtime {
         return null;
     }
 
+    /**
+     * android.moduleFetchConcurrency for JNI: { loopback, remote }, each 0 when
+     * the app config leaves that host class at the runtime's default.
+     */
+    public static int[] getModuleFetchConcurrency() {
+        Runtime runtime = com.tns.Runtime.getCurrentRuntime();
+        if (runtime != null && runtime.config != null && runtime.config.appConfig != null) {
+            return runtime.config.appConfig.getModuleFetchConcurrency();
+        }
+        if (staticConfiguration != null && staticConfiguration.appConfig != null) {
+            return staticConfiguration.appConfig.getModuleFetchConcurrency();
+        }
+        return new int[] {0, 0};
+    }
+
+    /**
+     * Where the HTTP module loader's OkHttp transport keeps its HTTP cache:
+     * {@code ns-module-http-cache} under the app's cache directory (the app's
+     * data directory's {@code cache}, which is what Context.getCacheDir()
+     * returns), or null before the runtime is configured or when the process
+     * name cannot be read. A process other than the one named after the
+     * package gets a directory of its own, named by a digest of the full
+     * process name (fixed length, so any name fits a file name), since an
+     * OkHttp cache directory must not be shared between processes.
+     */
+    static File getModuleHttpCacheDir() {
+        Runtime runtime = com.tns.Runtime.getCurrentRuntime();
+        StaticConfiguration config = runtime != null && runtime.config != null
+                ? runtime.config
+                : staticConfiguration;
+        if (config == null || config.rootDir == null) {
+            return null;
+        }
+        String process = currentProcessName();
+        if (process == null || process.isEmpty()) {
+            return null;
+        }
+        String name = "ns-module-http-cache";
+        if (!process.equals(config.appName)) {
+            try {
+                byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(process.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                StringBuilder hex = new StringBuilder("-");
+                for (int i = 0; i < 16; i++) {
+                    hex.append(Character.forDigit((digest[i] >> 4) & 0xf, 16))
+                       .append(Character.forDigit(digest[i] & 0xf, 16));
+                }
+                name += hex;
+            } catch (java.security.NoSuchAlgorithmException e) {
+                return null;
+            }
+        }
+        return new File(new File(config.rootDir, "cache"), name);
+    }
+
+    // Below API 28, ActivityThread.currentProcessName() (no hidden-API
+    // restrictions there) gives the full name. argv[0] is only the fallback:
+    // the platform truncates it to the zygote's argument block, so processes
+    // whose names differ past that point can't be told apart by it.
+    private static String currentProcessName() {
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            return android.app.Application.getProcessName();
+        }
+        try {
+            Object name = Class.forName("android.app.ActivityThread")
+                    .getMethod("currentProcessName")
+                    .invoke(null);
+            if (name instanceof String && !((String) name).isEmpty()) {
+                return (String) name;
+            }
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            // Fall through to argv[0].
+        }
+        try (java.io.FileInputStream in = new java.io.FileInputStream("/proc/self/cmdline")) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buffer = new byte[256];
+            int read;
+            while ((read = in.read(buffer)) > 0) {
+                int end = 0;
+                while (end < read && buffer[end] != 0) {
+                    end++;
+                }
+                out.write(buffer, 0, end);
+                if (end < read) {
+                    break;
+                }
+            }
+            return out.size() == 0 ? null : new String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
     private static final int NO_OWNING_RUNTIME = -1;
 
     /*

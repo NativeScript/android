@@ -1331,6 +1331,243 @@ describe("HTTP ESM Loader", function () {
             }, 60000);
         });
 
+        describe("connections and revalidation", function () {
+            useHttpTimeout();
+
+            var nsModule = require("ns:module");
+
+            // The revision route answers `Cache-Control: no-cache`, as a dev
+            // server does for source modules, and numbers each response, so a
+            // re-import answered without reaching the server would repeat
+            // revision 1.
+            it("re-imports the server's current body after invalidateModules", function (done) {
+                var url = origin + "/esm/revision.mjs?k=invalidate";
+                import(url).then(function (first) {
+                    nsModule.invalidateModules([url]);
+                    return import(url).then(function (second) {
+                        expect([first.revision, second.revision]).toEqual([1, 2]);
+                        done();
+                    });
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+        });
+
+        // package.json sets android.moduleFetchConcurrency to { "remote": 24 },
+        // so the loopback cap is the built-in default and the remote one is
+        // the app's override.
+        describe("fetch concurrency", function () {
+            useHttpTimeout();
+
+            var nsModule = require("ns:module");
+
+            it("classifies loopback hosts apart from every other host", function () {
+                [origin + "/esm/a.mjs", "http://localhost:5173/a.mjs",
+                 "http://[::1]:5173/a.mjs", "HTTP://LocalHost/a.mjs",
+                 "http://user@127.0.0.1:5173/a.mjs", "http://10.0.2.2:5173/a.mjs",
+                 "http://10.0.3.2:5173/a.mjs"].forEach(function (url) {
+                    expect(nsModule.httpFetchDiagnostics(url).hostClass).toBe("loopback");
+                });
+                ["http://10.0.2.3:5173/a.mjs", "http://192.168.1.20:5173/a.mjs",
+                 "https://esm.sh/a.mjs", "http://localhost.example.com/a.mjs",
+                 "http://127.0.0.1.example.com/a.mjs"].forEach(function (url) {
+                    expect(nsModule.httpFetchDiagnostics(url).hostClass).toBe("remote");
+                });
+            });
+
+            it("caps each host class at its default unless the app config overrides it", function () {
+                expect(nsModule.httpFetchDiagnostics(origin + "/esm/a.mjs").concurrency).toBe(6);
+                expect(nsModule.httpFetchDiagnostics("https://esm.sh/a.mjs").concurrency).toBe(24);
+            });
+
+            it("rejects a non-string URL", function () {
+                expect(function () {
+                    nsModule.httpFetchDiagnostics(42);
+                }).toThrowError(TypeError, "httpFetchDiagnostics expects a URL string");
+            });
+        });
+
+        // The test app ships OkHttp, so the loader fetches through it unless a
+        // spec forces the platform transport. Only OkHttp caches responses.
+        describe("transports", function () {
+            useHttpTimeout();
+
+            var nsModule = require("ns:module");
+            var server = com.tns.tests.ModuleTestServer;
+            var probeUrl = origin + "/esm/a.mjs";
+            // The OkHttp cache is on disk and outlives the run; the server's
+            // port usually changes per run, and this makes sure.
+            var runTag = Date.now().toString(36);
+            // Read from the APK rather than the loader, so a loader that stops
+            // detecting OkHttp fails these specs instead of skipping them.
+            var appShipsOkHttp = (function () {
+                try {
+                    java.lang.Class.forName("okhttp3.OkHttpClient");
+                    return true;
+                } catch (e) {
+                    return false;
+                }
+            })();
+            var defaultTransport = appShipsOkHttp ? "okhttp" : "platform";
+
+            function requireOkHttp() {
+                if (!appShipsOkHttp) {
+                    pending("the app does not ship OkHttp");
+                }
+            }
+
+            afterEach(function () {
+                nsModule.forcePlatformHttpTransport(false);
+            });
+
+            function requestCount(target) {
+                return import(origin + "/esm/request-stats.json?target=" +
+                              encodeURIComponent(target) + "&n=" + (++requestStatsQueries))
+                    .then(function (m) {
+                        return m.default.count;
+                    });
+            }
+
+            // Imports `target`, evicts it from the registry and imports it
+            // again; resolves to both revisions and the server's request count.
+            function importTwice(target) {
+                var url = origin + target;
+                return import(url).then(function (first) {
+                    nsModule.invalidateModules([url]);
+                    return import(url).then(function (second) {
+                        return requestCount(target).then(function (count) {
+                            return { revisions: [first.revision, second.revision], requests: count };
+                        });
+                    });
+                });
+            }
+
+            it("fetches through OkHttp exactly when the app ships it", function () {
+                expect(nsModule.httpFetchDiagnostics(probeUrl).transport).toBe(defaultTransport);
+            });
+
+            it("switches to the platform transport while forced", function () {
+                nsModule.forcePlatformHttpTransport(true);
+                expect(nsModule.httpFetchDiagnostics(probeUrl).transport).toBe("platform");
+                nsModule.forcePlatformHttpTransport(false);
+                expect(nsModule.httpFetchDiagnostics(probeUrl).transport).toBe(defaultTransport);
+            });
+
+            it("rejects a non-boolean force flag", function () {
+                expect(function () {
+                    nsModule.forcePlatformHttpTransport("yes");
+                }).toThrowError(TypeError, "forcePlatformHttpTransport expects a boolean");
+            });
+
+            ["okhttp", "platform"].forEach(function (transport) {
+                describe("over " + transport, function () {
+                    beforeEach(function () {
+                        nsModule.forcePlatformHttpTransport(transport === "platform");
+                    });
+
+                    it("fetches consecutive modules over persistent connections", function (done) {
+                        if (transport === "okhttp") {
+                            requireOkHttp();
+                        }
+                        expect(nsModule.httpFetchDiagnostics(probeUrl).transport).toBe(transport);
+                        var count = 6;
+                        var before = server.connectionCount();
+                        var chain = Promise.resolve();
+                        for (var i = 0; i < count; i++) {
+                            (function (url) {
+                                chain = chain.then(function () {
+                                    return import(url);
+                                });
+                            })(origin + "/esm/revision.mjs?k=reuse-" + transport + "-" + i);
+                        }
+                        chain.then(function () {
+                            expect(server.connectionCount() - before).not.toBeGreaterThan(1);
+                            done();
+                        }).catch(function (error) {
+                            reportRejection(error, done);
+                        });
+                    });
+
+                    it("never has more loopback fetches in flight than the loopback cap", function (done) {
+                        if (transport === "okhttp") {
+                            requireOkHttp();
+                        }
+                        expect(nsModule.httpFetchDiagnostics(probeUrl).transport).toBe(transport);
+                        var cap = nsModule.httpFetchDiagnostics(probeUrl).concurrency;
+                        var imports = [];
+                        server.resetPeakConcurrentRequests();
+                        for (var i = 0; i < cap * 2 + 2; i++) {
+                            imports.push(import(origin + "/esm/concurrency.mjs?k=cap-" + transport +
+                                                "-" + i + "&delayMs=300"));
+                        }
+                        Promise.all(imports).then(function () {
+                            var peak = server.peakConcurrentRequests();
+                            expect(peak).toBeGreaterThan(1);
+                            expect(peak).not.toBeGreaterThan(cap);
+                            done();
+                        }).catch(function (error) {
+                            reportRejection(error, done);
+                        });
+                    });
+                });
+            });
+
+            it("answers a fresh module from OkHttp's cache without a request", function (done) {
+                requireOkHttp();
+                importTwice("/esm/cached.mjs?k=okhttp-" + runTag).then(function (r) {
+                    expect(r.revisions).toEqual([1, 1]);
+                    expect(r.requests).toBe(1);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("revalidates a no-cache module with its ETag over OkHttp", function (done) {
+                requireOkHttp();
+                importTwice("/esm/etag.mjs?k=okhttp-" + runTag).then(function (r) {
+                    // The second request reached the server and got a 304, so
+                    // the stored first body was evaluated again.
+                    expect(r.revisions).toEqual([1, 1]);
+                    expect(r.requests).toBe(2);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("sends every platform-transport request to the origin, past an app's ResponseCache", function (done) {
+                nsModule.forcePlatformHttpTransport(true);
+                var appCache = android.net.http.HttpResponseCache.install(
+                    new java.io.File(java.lang.System.getProperty("java.io.tmpdir"),
+                                     "ns-spec-app-response-cache-" + runTag),
+                    1024 * 1024);
+                function uninstall() {
+                    try {
+                        appCache.delete();
+                    } catch (e) {
+                        // The spec's verdict stands either way.
+                    }
+                }
+                importTwice("/esm/cached.mjs?k=platform-" + runTag).then(function (fresh) {
+                    expect(fresh.revisions).toEqual([1, 2]);
+                    expect(fresh.requests).toBe(2);
+                    return importTwice("/esm/etag.mjs?k=platform-" + runTag);
+                }).then(function (validated) {
+                    expect(validated.revisions).toEqual([1, 2]);
+                    expect(validated.requests).toBe(2);
+                    expect(appCache.getRequestCount()).toBe(0);
+                    expect(appCache.getNetworkCount()).toBe(0);
+                    uninstall();
+                    done();
+                }).catch(function (error) {
+                    uninstall();
+                    reportRejection(error, done);
+                });
+            });
+        });
+
         // Each present configureLoader section replaces its state wholesale, so
         // an empty array is explicit policy — "nothing is volatile any more" —
         // not a no-op.

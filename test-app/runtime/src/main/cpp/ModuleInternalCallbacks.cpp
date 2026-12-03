@@ -869,7 +869,7 @@ v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(v8::Isolate* isolate,
       requestedUrl.c_str());
 
   ModuleFetchResult fetched;
-  if (!HttpFetchModule(requestedUrl, registryKey, fetched)) {
+  if (!HttpFetchModule(requestedUrl, fetched)) {
     TNS_DEBUG(Esm, "[http-esm][load][fetch-fail] request=%s key=%s status=%d",
                    requestedUrl.c_str(), registryKey.c_str(), fetched.status);
     // The classifier's reason names the URL and the cause (status, MIME or
@@ -2312,10 +2312,8 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
   std::shared_ptr<AsyncGraphLoad> loadRef = load;
   const std::string url = target;
   std::shared_ptr<StreamTicket> ticket = BeginStreamedCompile(isolate, *moduleState);
-  // The canonical key is computed here, on the isolate's thread; the fetch
-  // carries it so background threads never touch per-isolate vocabulary.
   const ModuleFetchDeadline deadline = load->fetchDeadline;
-  FetchModuleBodyAsync(url, key, deadline, [loadRef, url, ticket](ModuleFetchResult result) {
+  FetchModuleBodyAsync(url, deadline, [loadRef, url, ticket](ModuleFetchResult result) {
     // Arbitrary thread. Hop to the isolate's home thread as a nestable v8
     // foreground task — delivery is a property of the isolate, not of the
     // thread that started the fetch, and the pumped walk's
@@ -2560,14 +2558,6 @@ void InvalidateModules(v8::Isolate* isolate, v8::Local<v8::Context> context,
     RejectAndClearInvalidatedModuleState(isolate, context, url);
     RemoveModuleFromRegistry(isolate, url);
   }
-
-  // Second layer: the OS HTTP cache is outside our control and may serve
-  // a previous save's body even with no-store headers. Mark every
-  // invalidated key so the NEXT network fetch carries a unique
-  // `__ns_dev_nonce` query param — the network sees a URL it has never
-  // cached and must go to origin. The nonce is transport-only; module
-  // identity stays the canonical URL.
-  MarkKeysForCacheBust(uniqueUrls);
 
   TNS_DEBUG(Registry, "invalidate summary unique=%lu hits=%lu misses=%lu "
                       "(registry now=%lu)",
@@ -3638,8 +3628,8 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
       std::string key = CanonicalizeNormalizedHttpUrlKey(normalizedSpec);
 
       // Volatile-pattern eviction: if the URL matches any configured volatile
-      // pattern, evict the cached module so we always re-fetch. Policy is
-      // supplied exclusively by JS via ns:module `configureLoader({
+      // pattern, evict the registered module so every import requests it
+      // again. Policy is supplied exclusively by JS via ns:module `configureLoader({
       // volatilePatterns })` — the runtime carries no framework or server URL
       // vocabulary of its own.
       bool isVolatile = IsVolatileUrl(vocabulary, normalizedSpec);
@@ -4368,6 +4358,46 @@ void GetLoadedModuleUrlsCallback(const v8::FunctionCallbackInfo<v8::Value>& info
     }
 }
 
+// Debug-only: how the loader would fetch `url` — the active transport, the
+// URL's host class and that class's concurrency cap.
+void HttpFetchDiagnosticsCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    v8::Isolate* isolate = info.GetIsolate();
+    v8::Local<v8::Context> context = isolate->GetCurrentContext();
+    if (info.Length() < 1 || !info[0]->IsString()) {
+        isolate->ThrowException(v8::Exception::TypeError(
+                ToV8String(isolate, "httpFetchDiagnostics expects a URL string")));
+        return;
+    }
+    const ModuleFetchHostClass hostClass =
+            ModuleFetchHostClassOf(ArgConverter::ToString(isolate, info[0]));
+    v8::Local<v8::Object> result = v8::Object::New(isolate);
+    if (!result->CreateDataProperty(context, ToV8String(isolate, "transport"),
+                                    ToV8String(isolate, ActiveModuleTransportName()))
+                 .FromMaybe(false) ||
+        !result->CreateDataProperty(context, ToV8String(isolate, "hostClass"),
+                                    ToV8String(isolate, ModuleFetchHostClassName(hostClass)))
+                 .FromMaybe(false) ||
+        !result->CreateDataProperty(
+                        context, ToV8String(isolate, "concurrency"),
+                        v8::Number::New(isolate, (double) ModuleFetchConcurrency(hostClass)))
+                 .FromMaybe(false)) {
+        return;
+    }
+    info.GetReturnValue().Set(result);
+}
+
+// Debug-only: forcePlatformHttpTransport(force) — process-wide, for every
+// isolate, from the next fetch on.
+void ForcePlatformHttpTransportCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    v8::Isolate* isolate = info.GetIsolate();
+    if (info.Length() < 1 || !info[0]->IsBoolean()) {
+        isolate->ThrowException(v8::Exception::TypeError(
+                ToV8String(isolate, "forcePlatformHttpTransport expects a boolean")));
+        return;
+    }
+    SetForcePlatformModuleTransport(info[0]->BooleanValue(isolate));
+}
+
 }  // namespace
 
 bool BuildNsModuleBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> binding) {
@@ -4383,6 +4413,11 @@ bool BuildNsModuleBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> 
     }
 
     if (IsDebuggable()) {
+        InstallDevFunction(isolate, context, binding, "httpFetchDiagnostics",
+                           HttpFetchDiagnosticsCallback);
+        InstallDevFunction(isolate, context, binding, "forcePlatformHttpTransport",
+                           ForcePlatformHttpTransportCallback);
+
         auto canonicalizeCb = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
             v8::Isolate* iso = info.GetIsolate();
             try {

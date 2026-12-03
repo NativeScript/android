@@ -238,6 +238,9 @@ dependencies {
     // println "\t ~ [DEBUG][runtime] build.gradle - ns_default_junit_version = ${ns_default_junit_version}..."
 
     implementation fileTree(include: ['*.jar'], dir: 'libs')
+    // The HTTP module loader fetches through OkHttp only when the app ships it
+    // (com.tns.OkHttpModuleFetcher); consumer-rules.pro keeps R8 quiet otherwise.
+    compileOnly "com.squareup.okhttp3:okhttp:4.12.0"
     testImplementation "junit:junit:${ns_default_junit_version}"
     testImplementation "org.mockito:mockito-core:${ns_default_mockito_core_version}"
 }
