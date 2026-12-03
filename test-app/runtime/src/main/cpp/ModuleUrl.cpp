@@ -116,6 +116,24 @@ std::string NormalizeHttpModuleUrl(const std::string& input) {
   return IsHttpRegistryKey(input) ? input : std::string();
 }
 
+std::string BlobStoreUrl(const std::string& input) {
+  // Fast reject only, as in NormalizeHttpModuleUrl.
+  size_t first = 0;
+  while (first < input.size() &&
+         static_cast<unsigned char>(input[first]) <= 0x20) {
+    first++;
+  }
+  if (first == input.size() || (input[first] != 'b' && input[first] != 'B')) {
+    return std::string();
+  }
+  auto url = ada::parse<ada::url_aggregator>(input, nullptr);
+  if (!url || url->get_protocol() != "blob:") {
+    return std::string();
+  }
+  url->set_hash("");
+  return std::string(url->get_href());
+}
+
 bool HasUrlScheme(const std::string& s) {
   const size_t colon = s.find(':');
   if (colon == 0 || colon == std::string::npos) {
@@ -151,6 +169,36 @@ std::string ReportedModuleUrl(const std::string& keyOrPath) {
     return keyOrPath;
   }
   return "file://" + keyOrPath;
+}
+
+std::string ModuleQuery(const std::string& specifier) {
+  if (specifier.find('?') == std::string::npos) {
+    return std::string();
+  }
+  static const auto base = ada::parse<ada::url_aggregator>("file:///", nullptr);
+  auto url = ada::parse<ada::url_aggregator>(specifier, &base.value());
+  if (!url || !url->has_search()) {
+    return std::string();
+  }
+  const std::string_view search = url->get_search();
+  return search.empty() ? std::string("?") : std::string(search);
+}
+
+std::string FileModulePath(const std::string& keyOrUrl) {
+  if (StartsWith(keyOrUrl, "file://")) {
+    std::string rest = keyOrUrl.substr(std::char_traits<char>::length("file://"));
+    // file://host/path names /path; the runtime never spells a host.
+    if (!rest.empty() && rest[0] != '/') {
+      const size_t slash = rest.find('/');
+      rest = slash == std::string::npos ? std::string() : rest.substr(slash);
+    }
+    return rest.substr(0, rest.find('?'));
+  }
+  if (keyOrUrl.empty() || HasUrlScheme(keyOrUrl) ||
+      IsHttpRegistryKey(keyOrUrl)) {
+    return std::string();
+  }
+  return keyOrUrl.substr(0, keyOrUrl.find('?'));
 }
 
 }  // namespace tns

@@ -49,14 +49,12 @@ function fileUrlToPath(href) {
   }
   rest = StringPrototypeSlice(rest, authorityEnd);
 
-  // The query and fragment are URL syntax, never part of the path.
+  // The query is URL syntax, never part of the path. A '#' is: the runtime
+  // spells a module's path verbatim after file:// (import.meta.url), so there
+  // it names a directory or file, and such a URL never carries a fragment.
   const queryAt = StringPrototypeIndexOf(rest, "?");
   if (queryAt >= 0) {
     rest = StringPrototypeSlice(rest, 0, queryAt);
-  }
-  const hashAt = StringPrototypeIndexOf(rest, "#");
-  if (hashAt >= 0) {
-    rest = StringPrototypeSlice(rest, 0, hashAt);
   }
 
   try {
@@ -77,7 +75,10 @@ function requireBaseDir(filenameOrURL) {
     if (typeof href !== "string") {
       throw new TypeError(CREATE_REQUIRE_ERROR);
     }
-    filepath = urlStringToPath(href);
+    // A URL object's href is serialized, so its first '#' starts the
+    // fragment; a '#' in the path itself is spelled %23.
+    const hashAt = StringPrototypeIndexOf(href, "#");
+    filepath = urlStringToPath(hashAt >= 0 ? StringPrototypeSlice(href, 0, hashAt) : href);
   } else if (typeof filenameOrURL !== "string") {
     throw new TypeError(CREATE_REQUIRE_ERROR);
   } else if (StringPrototypeStartsWith(filenameOrURL, "/")) {

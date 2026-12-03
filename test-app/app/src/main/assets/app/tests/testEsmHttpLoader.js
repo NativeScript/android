@@ -712,33 +712,133 @@ describe("HTTP ESM Loader", function () {
         });
     });
 
-    // A specifier reaches the import map as written from a file module,
-    // statically and through import() alike, query included.
+    // Each row compares a static import with an import() issued from a module
+    // in the same directory. A static importer links once per process, so each
+    // one serves a single map.
     describe("import-map lookup of a query from a file module", function () {
+        useHttpTimeout();
+
         var nsModule = require("ns:module");
+        var dir = "~/esm/query-map/";
 
         afterEach(function () {
             nsModule.configureLoader({ importMap: { imports: {} } });
         });
 
-        it("looks a static import's and an import()'s query up in the map", function (done) {
+        function settle(promise, pick) {
+            return promise.then(pick, function (error) {
+                return "rejected: " + formatError(error);
+            });
+        }
+
+        function name(ns) {
+            return ns.name;
+        }
+
+        function dynamicImport(spec) {
+            return import(dir + "importer.mjs").then(function (mod) {
+                return mod.load(spec);
+            });
+        }
+
+        // Resolves to [static import's result, import()'s result].
+        function bothForms(staticImporter, spec, pick) {
+            return Promise.all([
+                settle(import(dir + staticImporter), function (ns) {
+                    return pick(ns.dep);
+                }),
+                settle(dynamicImport(spec), pick),
+            ]);
+        }
+
+        it("looks the query up in the map for import() as for a static import", function (done) {
             nsModule.configureLoader({
                 importMap: {
                     imports: {
-                        "ns-query-map-pkg": "~/esm/query-map/stripped.mjs",
-                        "ns-query-map-pkg?x": "~/esm/query-map/literal.mjs",
+                        "ns-query-map-pkg": dir + "stripped.mjs",
+                        "ns-query-map-pkg?x": dir + "literal.mjs",
                     },
                 },
             });
-            Promise.all([
-                import("~/esm/query-map/static-importer.mjs"),
-                import("ns-query-map-pkg?x"),
-            ]).then(function (namespaces) {
-                expect(namespaces[0].dep.name).toBe("literal");
-                expect(namespaces[1].name).toBe("literal");
+            bothForms("static-importer.mjs", "ns-query-map-pkg?x", name).then(function (results) {
+                expect(results).toEqual(["literal", "literal"]);
                 done();
-            }).catch(function (error) {
-                reportRejection(error, done);
+            });
+        });
+
+        it("applies no entry of the query-less specifier to either form", function (done) {
+            nsModule.configureLoader({
+                importMap: { imports: { "ns-query-map-unmapped": dir + "stripped.mjs" } },
+            });
+            bothForms("static-unmapped.mjs", "ns-query-map-unmapped?x", name).then(function (results) {
+                expect(results[0]).toContain("Cannot find module 'ns-query-map-unmapped?x'");
+                expect(results[1]).toContain("Cannot find module 'ns-query-map-unmapped?x'");
+                done();
+            });
+        });
+
+        it("matches a prefix entry rather than the query-less specifier's exact entry",
+           function (done) {
+            nsModule.configureLoader({
+                importMap: {
+                    imports: {
+                        "ns-query-map-dir/": dir + "dir/",
+                        "ns-query-map-dir/sub.mjs": dir + "stripped.mjs",
+                    },
+                },
+            });
+            bothForms("static-prefix.mjs", "ns-query-map-dir/sub.mjs?x", name).then(function (results) {
+                expect(results).toEqual(["sub", "sub"]);
+                done();
+            });
+        });
+
+        it("keeps the query on a prefix entry's http(s) target", function (done) {
+            nsModule.configureLoader({
+                importMap: { imports: { "ns-query-map-http/": origin + "/esm/" } },
+            });
+            bothForms("static-http-prefix.mjs", "ns-query-map-http/query.mjs?k=pfx", function (ns) {
+                return ns.query;
+            }).then(function (results) {
+                expect(results).toEqual(["k=pfx", "k=pfx"]);
+                done();
+            });
+        });
+
+        it("applies a scope to import() as to a static import", function (done) {
+            var scopes = {};
+            scopes[appRoot + "/esm/query-map/"] = { "ns-query-map-scoped?x": dir + "literal.mjs" };
+            nsModule.configureLoader({
+                importMap: {
+                    imports: { "ns-query-map-scoped": dir + "stripped.mjs" },
+                    scopes: scopes,
+                },
+            });
+            bothForms("static-scoped.mjs", "ns-query-map-scoped?x", name).then(function (results) {
+                expect(results).toEqual(["literal", "literal"]);
+                done();
+            });
+        });
+
+        it("loads the file a relative or ~/ specifier names, whatever its query or fragment",
+           function (done) {
+            var specs = [
+                "./file.mjs?v=1",
+                "./file.mjs#frag",
+                dir + "file.mjs?v=1",
+                "./file.mjs?from=/../../nope",
+            ];
+            Promise.all([
+                settle(import(dir + "static-files.mjs"), function (ns) {
+                    return [ns.query.name, ns.fragment.name, ns.tilde.name, ns.dotsInQuery.name];
+                }),
+                Promise.all(specs.map(function (spec) {
+                    return settle(dynamicImport(spec), name);
+                })),
+            ]).then(function (results) {
+                expect(results[0]).toEqual(["file", "file", "file", "file"]);
+                expect(results[1]).toEqual(["file", "file", "file", "file"]);
+                done();
             });
         });
     });

@@ -34,6 +34,11 @@ ModuleUrl ParseModuleUrl(const std::string& input, const std::string& base);
 // not an http(s) URL.
 std::string NormalizeHttpModuleUrl(const std::string& input);
 
+// The key the blob URL store is looked up by for `input`, per the File API's
+// blob URL resolution: the URL serialized without its fragment, a query kept.
+// Empty when `input` is not an absolute blob: URL.
+std::string BlobStoreUrl(const std::string& input);
+
 // Whether `s` starts with a URL scheme and ':' (`node:fs`, `blob:…`,
 // `http://…`) rather than being a filesystem path.
 bool HasUrlScheme(const std::string& s);
@@ -41,9 +46,23 @@ bool HasUrlScheme(const std::string& s);
 // The URL a module or script is reported under (script origin,
 // import.meta.url, inspector target), from its registry key or path: an
 // http(s) URL as NormalizeHttpModuleUrl spells it; any other string that
-// carries a URL scheme unchanged; a filesystem path as `file://` plus the
-// absolute path, `file:///app/` for an empty one. The only place a `file://`
-// URL is built from a path.
+// carries a URL scheme unchanged; a filesystem path, or a file module key, as
+// `file://` plus the absolute path verbatim (not percent-encoded) and then the
+// key's query, `file:///app/` for an empty one. The only place a `file://` URL
+// is built from a path.
 std::string ReportedModuleUrl(const std::string& keyOrPath);
+
+// The query of `specifier` as the URL parser serializes it, '?' included, the
+// fragment dropped: what a file module's registry key carries after its path.
+// "?" for an empty query, which the URL standard keeps distinct from none;
+// empty when there is no query.
+std::string ModuleQuery(const std::string& specifier);
+
+// The filesystem path a file module's registry key, or a `file://` URL as
+// ReportedModuleUrl spells it, names: everything before the first '?'. Empty
+// for an empty string and for a key or URL with any other scheme. The one way
+// a module key or script URL is read as a path; a file whose name contains
+// '?' is read as path plus query.
+std::string FileModulePath(const std::string& keyOrUrl);
 
 }  // namespace tns

@@ -487,10 +487,11 @@ const stale = getLoadedModuleUrls().filter((url) => url.includes("/src/"));
 invalidateModules(stale);
 ```
 
-`getLoadedModuleUrls()` reports the **URL-like** keys only: registry entries
-that are `blob:`-prefixed or contain `://`. A module keyed by a plain
-filesystem path is not in the result, so the eviction set a dev client computes
-from it covers served modules rather than the app's own bundled files.
+`getLoadedModuleUrls()` reports the **URL-like** keys only: `blob:` URLs and
+http(s) URLs. A file module, keyed by its filesystem path and any query it was
+imported with, is never in the result, even when that query holds `://`, so the
+eviction set a dev client computes from it covers served modules rather than
+the app's own bundled files.
 
 `createRequire` gives a module-relative `require` from anywhere, including an
 ES module that has no `__filename`:
@@ -565,7 +566,8 @@ ending in `/` must have a target ending in `/`.
 
 A **scope key is matched as a plain prefix of the importing module's canonical
 registry key** — an absolute `http(s)` URL for a served module, or a canonical
-absolute path for a file on disk. That key is this runtime's analogue of the
+absolute path for a file on disk, without the query a file module may have been
+imported with. That key is this runtime's analogue of the
 web's resolved referrer URL, which is what scope prefixes match in a browser.
 An `http(s)` scope key is spelled the way registry keys are (see
 [Registry canonicalization](#registry-canonicalization)) when the map is
@@ -811,16 +813,57 @@ lowercase host, no default port).
 An import-map entry is never refused — it is explicit configuration, so it may
 point an HTTP module at a `~/` path — though a relative or root-relative target
 still resolves against the importer's URL. A specifier with any other URL
-scheme (`data:`, `file:/x`) is never looked up on disk, and `import()` of a
-`blob:nativescript/…` URL loads from the blob store. A refused specifier fails
+scheme (`data:`, `file:/x`) is never looked up on disk. A refused specifier fails
 before anything is fetched or read from disk, with an `Error` whose message
 names the specifier, the importer and what to use instead;
 `createRequire(<file path>)` is the explicit way for an HTTP module to reach
 CommonJS or ES modules on disk.
 
-From a file module, a static `import 'pkg?x'` and `import('pkg?x')` alike look
-`pkg?x` up in the import map as written. An import-map target is never looked
-up in the map a second time, by a static import or by `import()`.
+From a file module, `import 'pkg?x'` and `import('pkg?x')` both look `pkg?x`
+up in the import map, exactly as written: an entry for `pkg` does not match it,
+while a `pkg/` prefix entry matches `pkg/x.js?v=1`. A query or fragment is
+dropped only when a file path is derived, so `./x.js?v=1` and `./x.js#f` load
+`x.js`.
+
+#### File module identity
+
+As in browsers and Node, the query is part of a file module's identity:
+`./x.js?v=1`, `./x.js?v=2` and `./x.js` are three instances of one file, each
+evaluated once, whether imported statically or with `import()`; an import-map
+target's query counts the same way. `./x.js?` is a fourth: the URL standard
+keeps an empty query distinct from none. The fragment is not part of the
+identity — `./x.js#a` and `./x.js#b` are the `./x.js` instance — matching how
+this loader keys http(s) modules. The query is kept as the URL parser
+serializes it.
+
+Inside such a module, `import.meta.url` carries the query
+(`file://<app root>/x.js?v=1`) while `import.meta.dirname` does not, and
+relative imports, `createRequire(import.meta.url)`, `new Worker('./w.js')` and
+import-map scopes resolve exactly as for the module without a query. Anything
+that names a file without a specifier — the entry module, a worker's script,
+`require()` of an ES module — loads the instance without a query. The code
+cache is per file, shared by every instance. File modules are not listed by
+`getLoadedModuleUrls()`, with or without a query, and `invalidateModules()`
+given a `file://` URL with a query drops only that instance.
+
+A module's `file://` URL spells its path verbatim after `file://`, so a `#` in
+a directory or file name is part of the path there, not a fragment: a relative
+`import()`, `createRequire(import.meta.url)` and `new Worker('./w.js')` from a
+script under `a#b/` resolve inside `a#b/`. A `?` in a file name is not
+supported: wherever a module's key or URL is read as a path, a `?` starts its
+query.
+
+`import()` resolves its specifier once, by the same rules and against the same
+importer as a static import from the module that calls it, so the import map is
+applied once: an entry's target is never looked up in the map again, and a
+`./x` or `../x` that names no file is reported as written
+(`Cannot find module './x' (tried <path>)`), as a static import reports it.
+
+`import()` of a `blob:` URL loads from the blob store, from any importer. The
+store is looked up the way the File API resolves a blob URL: without the
+fragment and with the query, so `blobUrl + '#f'` loads the blob and
+`blobUrl + '?x'` rejects with `Blob not found`. A blob URL with and without a
+fragment is one module. A static import of a `blob:` URL does not resolve.
 
 ### The `require()` specifier
 

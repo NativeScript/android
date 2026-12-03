@@ -149,6 +149,8 @@ require('./tests/testRuntimeBoundDispatch');
 require('./tests/testConcurrentProxyGeneration');
 // Fetches from the in-app loopback fixture server, so it goes last
 require('./tests/testEsmHttpLoader');
+// What import() settles with, per importer kind and specifier shape
+require('./tests/testDynamicImport');
 // Node-API addon surface
 require('./tests/NapiTests');
 require('./tests/NapiCoverageTests');
