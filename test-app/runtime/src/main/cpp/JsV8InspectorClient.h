@@ -132,8 +132,8 @@ class JsV8InspectorClient : V8InspectorClient, v8_inspector::V8Inspector::Channe
 
         // The runtime's effect of Network.clearBrowserCache and
         // Network.setCacheDisabled on the HTTP module cache (HttpLoader.h).
-        // Socket thread.
-        void ClearModuleHttpCacheFromInspector();
+        // Socket thread. The clear returns the error message when it failed.
+        std::optional<std::string> ClearModuleHttpCacheFromInspector();
         void SetCacheDisabledBy(jobject socket, bool cacheDisabled);
         void AnnounceWorkerTargets();
 

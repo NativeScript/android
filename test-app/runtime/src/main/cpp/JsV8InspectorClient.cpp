@@ -65,6 +65,20 @@ std::string FinishResponse(json& response, const std::string& sessionId) {
     return JsonDump(response);
 }
 
+// CDP integers are int32: Chromium's protocol bindings reject anything else,
+// though an integral double such as 5.0 still counts.
+bool GetInt32(const json& value, long long& out) {
+    if (!value.is_number()) {
+        return false;
+    }
+    double number = value.get<double>();
+    if (number != std::trunc(number) || number < INT32_MIN || number > INT32_MAX) {
+        return false;
+    }
+    out = static_cast<long long>(number);
+    return true;
+}
+
 bool IsNetworkCacheMethod(const std::string& method) {
     return method == "Network.setCacheDisabled" || method == "Network.clearBrowserCache";
 }
@@ -92,20 +106,26 @@ json NetworkCacheReply(long long id, const std::string& method, const json& mess
 }
 
 // `message` parsed, when it is a Network.setCacheDisabled or
-// Network.clearBrowserCache command with an id for the main session.
+// Network.clearBrowserCache command with an id for the main session, its id
+// as an integer. Classified the way handleMessageOnSocketThread classifies
+// it: the text check only skips the parse for messages that can't name either
+// method, and a \u escape could spell the name.
 std::optional<json> ParseMainSessionNetworkCacheCommand(const std::string& message) {
     if (message.find("Network.setCacheDisabled") == std::string::npos &&
-        message.find("Network.clearBrowserCache") == std::string::npos) {
+        message.find("Network.clearBrowserCache") == std::string::npos &&
+        message.find("\\u") == std::string::npos) {
         return std::nullopt;
     }
     auto parsed = json::parse(message, nullptr, false);
+    long long id = -1;
     if (parsed.is_discarded() || !parsed.is_object() || !parsed.contains("method") ||
         !parsed["method"].is_string() || !IsNetworkCacheMethod(parsed["method"].get<std::string>()) ||
-        !parsed.contains("id") || !parsed["id"].is_number_integer() ||
+        !parsed.contains("id") || !GetInt32(parsed["id"], id) ||
         (parsed.contains("sessionId") && parsed["sessionId"].is_string() &&
          !parsed["sessionId"].get<std::string>().empty())) {
         return std::nullopt;
     }
+    parsed["id"] = id;
     return parsed;
 }
 
@@ -236,20 +256,6 @@ size_t TruncateUTF8ToByteSize(const uint8_t* data, size_t length) {
         }
     }
     return 0;
-}
-
-// CDP integers are int32: Chromium's protocol bindings reject anything else,
-// though an integral double such as 5.0 still counts.
-bool GetInt32(const json& value, long long& out) {
-    if (!value.is_number()) {
-        return false;
-    }
-    double number = value.get<double>();
-    if (number != std::trunc(number) || number < INT32_MIN || number > INT32_MAX) {
-        return false;
-    }
-    out = static_cast<long long>(number);
-    return true;
 }
 
 // Opt-out via nativescript.config.ts (serialized into the bundled
@@ -602,9 +608,10 @@ bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message
     std::string method = parsed.contains("method") && parsed["method"].is_string()
                          ? parsed["method"].get<std::string>()
                          : "";
-    long long msgId = parsed.contains("id") && parsed["id"].is_number()
-                      ? parsed["id"].get<long long>()
-                      : -1;
+    long long msgId = -1;
+    if (parsed.contains("id")) {
+        GetInt32(parsed["id"], msgId);
+    }
     std::string sessionId = parsed.contains("sessionId") && parsed["sessionId"].is_string()
                             ? parsed["sessionId"].get<std::string>()
                             : "";
@@ -780,7 +787,15 @@ bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message
             }
         }
         if (method == "Network.clearBrowserCache") {
-            ClearModuleHttpCacheFromInspector();
+            // A failed clear is answered here, for every session, so the JS
+            // handler can't report success for it.
+            if (std::optional<std::string> failure = ClearModuleHttpCacheFromInspector()) {
+                if (msgId >= 0) {
+                    json error = {{"id", msgId}, {"error", {{"code", -32000}, {"message", *failure}}}};
+                    response = FinishResponse(error, sessionId);
+                }
+                return true;
+            }
         } else if (std::optional<bool> cacheDisabled = SetCacheDisabledParam(parsed)) {
             SetCacheDisabledBy(socket, *cacheDisabled);
         }
@@ -820,15 +835,20 @@ bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message
     return false;
 }
 
-void JsV8InspectorClient::ClearModuleHttpCacheFromInspector() {
+std::optional<std::string> JsV8InspectorClient::ClearModuleHttpCacheFromInspector() {
+    std::string failure = "Could not clear the HTTP module cache";
     try {
         ClearModuleHttpCache();
+        return std::nullopt;
     } catch (NativeScriptException& e) {
-        DEBUG_WRITE_FORCE("Network.clearBrowserCache: could not clear the HTTP module cache: %s",
-                          e.GetErrorMessage().c_str());
+        const std::string detail = e.GetErrorMessage();
+        if (!detail.empty()) {
+            failure += ": " + detail;
+        }
     } catch (...) {
-        DEBUG_WRITE_FORCE("Network.clearBrowserCache: could not clear the HTTP module cache");
     }
+    DEBUG_WRITE_FORCE("Network.clearBrowserCache: %s", failure.c_str());
+    return failure;
 }
 
 void JsV8InspectorClient::SetCacheDisabledBy(jobject socket, bool cacheDisabled) {
