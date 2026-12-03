@@ -5,8 +5,6 @@ import org.json.JSONObject;
 import org.json.JSONArray;
 import android.os.Build;
 import android.util.Log;
-import java.util.ArrayList;
-import java.util.List;
 
 class AppConfig {
     protected enum KnownKeys {
@@ -17,15 +15,16 @@ class AppConfig {
         MemoryCheckInterval("memoryCheckInterval", 0),
         FreeMemoryRatio("freeMemoryRatio", 0.0),
         Profiling("profiling", ""),
-        MarkingMode("markingMode", com.tns.MarkingMode.none),
         HandleTimeZoneChanges("handleTimeZoneChanges", false),
         MaxLogcatObjectSize("maxLogcatObjectSize", 1024),
         ForceLog("forceLog", false),
         DiscardUncaughtJsExceptions("discardUncaughtJsExceptions", false),
         EnableLineBreakpoins("enableLineBreakpoints", false),
         EnableMultithreadedJavascript("enableMultithreadedJavascript", false),
-        // Appended last: native code reads this array by ordinal.
-        UncaughtErrorPolicy("uncaughtErrorPolicy", "report");
+        UncaughtErrorPolicy("uncaughtErrorPolicy", "report"),
+        InterfaceProxies("interfaceProxies", false),
+        WrapperLifetimeMode("mode", "resurrecting"),
+        WrapperLifetimeScope("scope", "extended");
 
         private final String name;
         private final Object defaultValue;
@@ -45,12 +44,26 @@ class AppConfig {
 
     private final static String AndroidKey = "android";
     private final static String SecurityKey = "security";
+    // Top level, like iOS, so one app config selects the mode on both platforms.
+    private final static String WrapperLifetimeKey = "wrapperLifetime";
+    // Top level, next to security, like iOS.
+    private final static String ModuleHttpCacheKey = "moduleHttpCache";
 
     private final Object[] values;
     
     // Security config
     private boolean allowRemoteModules = false;
-    private List<String> remoteModuleAllowlist = new ArrayList<>();
+    // Null when the list is not in force (absent, not an array, or empty);
+    // otherwise one slot per item, null for an item that is not a string.
+    // Items are kept raw: the native gate decides what each one matches.
+    private String[] remoteModuleAllowlist = null;
+
+    private boolean moduleHttpCache = true;
+
+    private final static String ModuleFetchConcurrencyKey = "moduleFetchConcurrency";
+    private final static int MaxModuleFetchConcurrency = 64;
+    // { loopback, remote }; 0 leaves the runtime's default for that host class.
+    private final int[] moduleFetchConcurrency = {0, 0};
 
     public AppConfig(File appDir) {
         values = makeDefaultOptions();
@@ -63,20 +76,38 @@ class AppConfig {
         try {
             rootObject = FileSystem.readJSONFile(packageInfo);
             if (rootObject != null) {
+                // First, and never throwing: a malformed key further down ends
+                // the whole read.
+                if (rootObject.has(WrapperLifetimeKey)) {
+                    readWrapperLifetime(rootObject.opt(WrapperLifetimeKey));
+                }
+                if (rootObject.has(ModuleHttpCacheKey)) {
+                    Object value = rootObject.opt(ModuleHttpCacheKey);
+                    if (value instanceof Boolean) {
+                        moduleHttpCache = (Boolean) value;
+                    } else if (value instanceof Number) {
+                        // As iOS reads it: 0 is false, any other number true.
+                        moduleHttpCache = ((Number) value).doubleValue() != 0;
+                    } else {
+                        Log.w("JS", String.format("moduleHttpCache must be a boolean, not %s; the HTTP module cache stays enabled.", JSONObject.quote(String.valueOf(value))));
+                    }
+                }
+
                 // Parse security configuration
                 if (rootObject.has(SecurityKey)) {
                     JSONObject securityObject = rootObject.getJSONObject(SecurityKey);
                     if (securityObject.has("allowRemoteModules")) {
                         allowRemoteModules = securityObject.getBoolean("allowRemoteModules");
                     }
-                    if (securityObject.has("remoteModuleAllowlist")) {
-                        JSONArray allowlist = securityObject.getJSONArray("remoteModuleAllowlist");
-                        for (int i = 0; i < allowlist.length(); i++) {
-                            String url = allowlist.optString(i);
-                            if (url != null && !url.isEmpty()) {
-                                remoteModuleAllowlist.add(url);
-                            }
+                    JSONArray allowlist = securityObject.optJSONArray("remoteModuleAllowlist");
+                    if (allowlist != null && allowlist.length() > 0) {
+                        String[] items = new String[allowlist.length()];
+                        for (int i = 0; i < items.length; i++) {
+                            // Not optString: it turns 42 into "42" and null into "null".
+                            Object item = allowlist.opt(i);
+                            items[i] = item instanceof String ? (String) item : null;
                         }
+                        remoteModuleAllowlist = items;
                     }
                 }
                 
@@ -107,6 +138,11 @@ class AppConfig {
                 }
                 if (rootObject.has(AndroidKey)) {
                     JSONObject androidObject = rootObject.getJSONObject(AndroidKey);
+                    // First, and never throwing: a malformed key further down
+                    // ends the whole read.
+                    if (androidObject.has(ModuleFetchConcurrencyKey)) {
+                        readModuleFetchConcurrency(androidObject.opt(ModuleFetchConcurrencyKey));
+                    }
                     if (androidObject.has(KnownKeys.V8FlagsKey.getName())) {
                         values[KnownKeys.V8FlagsKey.ordinal()] = androidObject.getString(KnownKeys.V8FlagsKey.getName());
                     }
@@ -125,17 +161,9 @@ class AppConfig {
                     if (androidObject.has(KnownKeys.FreeMemoryRatio.getName())) {
                         values[KnownKeys.FreeMemoryRatio.ordinal()] = androidObject.getDouble(KnownKeys.FreeMemoryRatio.getName());
                     }
-                    if (androidObject.has(KnownKeys.MarkingMode.getName())) {
-                        try {
-                            String markingModeString = androidObject.getString(KnownKeys.MarkingMode.getName());
-                            MarkingMode markingMode = MarkingMode.valueOf(markingModeString);
-                            values[KnownKeys.MarkingMode.ordinal()] = markingMode;
-                        } catch (Exception e) {
-                            Log.e("JS", String.format("Failed to parse marking mode: %s. The default %s will be used!", e.getMessage(), ((MarkingMode)KnownKeys.MarkingMode.getDefaultValue()).name()));
-                            if (com.tns.Runtime.isDebuggable()) {
-                                e.printStackTrace();
-                            }
-                        }
+                    String markingMode = androidObject.optString("markingMode", "none");
+                    if (!markingMode.equals("none")) {
+                        Log.w("JS", String.format("markingMode \"%s\" is no longer supported; \"none\" is used.", markingMode));
                     }
                     if (androidObject.has(KnownKeys.HandleTimeZoneChanges.getName())) {
                         values[KnownKeys.HandleTimeZoneChanges.ordinal()] = androidObject.getBoolean(KnownKeys.HandleTimeZoneChanges.getName());
@@ -152,17 +180,108 @@ class AppConfig {
                     if (androidObject.has(KnownKeys.EnableMultithreadedJavascript.getName())) {
                         values[KnownKeys.EnableMultithreadedJavascript.ordinal()] = androidObject.getBoolean(KnownKeys.EnableMultithreadedJavascript.getName());
                     }
+                    if (androidObject.has(KnownKeys.InterfaceProxies.getName())) {
+                        values[KnownKeys.InterfaceProxies.ordinal()] = androidObject.getBoolean(KnownKeys.InterfaceProxies.getName());
+                    }
                 }
             }
         } catch (Exception e) {
+            Log.w("JS", "Could not read the app config past a malformed value; the keys read after it keep their defaults: " + e);
             if (com.tns.Runtime.isDebuggable()) {
                 e.printStackTrace();
             }
         }
     }
 
-    public Object[] getAsArray() {
-        return values;
+    private void readWrapperLifetime(Object config) {
+        if (!(config instanceof JSONObject)) {
+            Log.w("JS", "wrapperLifetime must be an object; using the defaults.");
+            return;
+        }
+        JSONObject object = (JSONObject) config;
+        Object mode = object.opt(KnownKeys.WrapperLifetimeMode.getName());
+        if (mode != null) {
+            if ("resurrecting".equals(mode) || "canary".equals(mode)) {
+                values[KnownKeys.WrapperLifetimeMode.ordinal()] = mode;
+            } else if ("rooted".equals(mode)) {
+                Log.w("JS", "wrapperLifetime mode \"rooted\" reads native retain counts and is iOS-only; using \"resurrecting\".");
+            } else {
+                Log.w("JS", String.format("Unknown wrapperLifetime mode %s; using \"resurrecting\".", JSONObject.quote(String.valueOf(mode))));
+            }
+        }
+        Object scope = object.opt(KnownKeys.WrapperLifetimeScope.getName());
+        if (scope != null) {
+            if ("extended".equals(scope) || "all".equals(scope)) {
+                values[KnownKeys.WrapperLifetimeScope.ordinal()] = scope;
+            } else {
+                Log.w("JS", String.format("Unknown wrapperLifetime scope %s; using \"extended\".", JSONObject.quote(String.valueOf(scope))));
+            }
+        }
+    }
+
+    private void readModuleFetchConcurrency(Object config) {
+        if (!(config instanceof JSONObject)) {
+            Log.w("JS", "android.moduleFetchConcurrency must be an object like { \"loopback\": 6, \"remote\": 32 }; using the defaults.");
+            return;
+        }
+        JSONObject object = (JSONObject) config;
+        moduleFetchConcurrency[0] = readModuleFetchConcurrencyValue(object, "loopback");
+        moduleFetchConcurrency[1] = readModuleFetchConcurrencyValue(object, "remote");
+    }
+
+    private static int readModuleFetchConcurrencyValue(JSONObject object, String key) {
+        if (!object.has(key)) {
+            return 0;
+        }
+        Object value = object.opt(key);
+        long count = 0;
+        if (value instanceof Integer || value instanceof Long) {
+            count = ((Number) value).longValue();
+        } else if (value instanceof Number) {
+            double d = ((Number) value).doubleValue();
+            if (d == Math.rint(d) && !Double.isInfinite(d)) {
+                count = (long) d;
+            }
+        }
+        if (count <= 0) {
+            Log.w("JS", String.format("android.moduleFetchConcurrency.%s must be a positive integer, not %s; using the default.", key, JSONObject.quote(String.valueOf(value))));
+            return 0;
+        }
+        if (count > MaxModuleFetchConcurrency) {
+            Log.w("JS", String.format("android.moduleFetchConcurrency.%s is %d; using the maximum, %d.", key, count, MaxModuleFetchConcurrency));
+            return MaxModuleFetchConcurrency;
+        }
+        return (int) count;
+    }
+
+    /** The top-level moduleHttpCache: false starts the HTTP module cache disabled. */
+    public boolean getModuleHttpCache() {
+        return moduleHttpCache;
+    }
+
+    /** { loopback, remote }, each 0 when not configured. */
+    public int[] getModuleFetchConcurrency() {
+        return moduleFetchConcurrency.clone();
+    }
+
+    public String getWrapperLifetimeMode() {
+        return (String)values[KnownKeys.WrapperLifetimeMode.ordinal()];
+    }
+
+    public String getWrapperLifetimeScope() {
+        return (String)values[KnownKeys.WrapperLifetimeScope.ordinal()];
+    }
+
+    public String getV8Flags() {
+        return (String)values[KnownKeys.V8FlagsKey.ordinal()];
+    }
+
+    public boolean getCodeCache() {
+        return (boolean)values[KnownKeys.CodeCacheKey.ordinal()];
+    }
+
+    public String getProfilerOutputDir() {
+        return (String)values[KnownKeys.ProfilerOutputDirKey.ordinal()];
     }
 
     private static Object[] makeDefaultOptions() {
@@ -189,9 +308,6 @@ class AppConfig {
         return (String)values[KnownKeys.Profiling.ordinal()];
     }
 
-    public MarkingMode getMarkingMode() {
-        return (MarkingMode)values[KnownKeys.MarkingMode.ordinal()];
-    }
 
     public boolean handleTimeZoneChanges() {
         return (boolean)values[KnownKeys.HandleTimeZoneChanges.ordinal()];
@@ -221,6 +337,14 @@ class AppConfig {
         return (boolean)values[KnownKeys.EnableMultithreadedJavascript.ordinal()];
     }
 
+    /**
+     * Implement an interface that has no class in the APK with a java.lang.reflect.Proxy
+     * instead of generating, writing and loading a dex for it.
+     */
+    public boolean getInterfaceProxies() {
+        return (boolean)values[KnownKeys.InterfaceProxies.ordinal()];
+    }
+
     // Security conf
     
     /**
@@ -232,17 +356,10 @@ class AppConfig {
     }
     
     /**
-     * Returns the list of allowed URL prefixes for remote module loading.
-     * Only used when allowRemoteModules is true.
-     */
-    public List<String> getRemoteModuleAllowlist() {
-        return remoteModuleAllowlist;
-    }
-    
-    /**
-     * Returns the allowlist
+     * The raw security.remoteModuleAllowlist items, or null when the list is
+     * not in force. An item that is not a string is a null slot.
      */
     public String[] getRemoteModuleAllowlistArray() {
-        return remoteModuleAllowlist.toArray(new String[0]);
+        return remoteModuleAllowlist == null ? null : remoteModuleAllowlist.clone();
     }
 }

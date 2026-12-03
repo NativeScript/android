@@ -1,4 +1,5 @@
 #include "MetadataNode.h"
+#include "WrapperLifetimeCanary.h"
 #include "RuntimeState.h"
 #include "NativeScriptAssert.h"
 #include "Constants.h"
@@ -10,13 +11,18 @@
 #include "CallbackHandlers.h"
 #include "NativeScriptException.h"
 #include "Runtime.h"
+#include <algorithm>
 #include <sstream>
 #include <cctype>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <android/log.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "ManualInstrumentation.h"
+#include "ExtendFileIdentifier.h"
 #include "JSONObjectHelper.h"
 
 
@@ -27,6 +33,34 @@ using namespace v8;
 using namespace std;
 using namespace tns;
 
+// Objects that get more members than this are moved to dictionary mode before the members are
+// added: adding properties one by one to a fast-mode object copies its descriptors each time.
+static constexpr size_t kManyMembers = 64;
+
+// V8 has no API for this; deleting a property other than the last one added does it.
+static void MoveToDictionaryMode(Isolate* isolate, Local<Context> context, Local<Object> object) {
+    auto first = String::NewFromUtf8Literal(isolate, "__ns_dictionary_a");
+    auto second = String::NewFromUtf8Literal(isolate, "__ns_dictionary_b");
+    object->Set(context, first, v8::True(isolate)).Check();
+    object->Set(context, second, v8::True(isolate)).Check();
+    object->Delete(context, first).Check();
+    object->Delete(context, second).Check();
+}
+
+// For everything but class constructors and static methods: V8 builds a prototype object and
+// an instance map for each constructible API function it instantiates, which a method never uses.
+static Local<FunctionTemplate> NewNonConstructor(Isolate* isolate, FunctionCallback callback,
+                                                 Local<Value> data = Local<Value>()) {
+    return FunctionTemplate::New(isolate, callback, data, Local<Signature>(), 0,
+                                 ConstructorBehavior::kThrow);
+}
+
+// Property names are internalized by V8 anyway; creating them internalized skips a copy.
+static Local<String> NewMemberName(Isolate* isolate, std::string_view name) {
+    return String::NewFromUtf8(isolate, name.data(), NewStringType::kInternalized,
+                               static_cast<int>(name.size())).ToLocalChecked();
+}
+
 void MetadataNode::Init(Isolate* isolate) {
     auto key = ArgConverter::ConvertToV8String(isolate, "tns::MetadataKey");
     auto cache = GetMetadataNodeCache(isolate);
@@ -35,10 +69,9 @@ void MetadataNode::Init(Isolate* isolate) {
         isolate, ArgConverter::ConvertToV8String(isolate, "tns::PackageKey"));
 }
 
-// Deliberately not V8GetPrivateValue: that one resolves the creation context,
-// which hard-crashes on values that have none (a revoked proxy), and throws
-// when the lookup comes back Nothing. Callers here take arbitrary values, so a
-// failed read must also leave no exception pending for whoever calls next.
+// Deliberately not V8GetPrivateValue: that one throws when the lookup comes
+// back Nothing. Callers here take arbitrary values, so a failed read must also
+// leave no exception pending for whoever calls next.
 static void* TryReadPrivateExternal(Isolate* isolate, const Local<Object>& value, Persistent<String>* key) {
     if (key == nullptr) {
         return nullptr;
@@ -60,9 +93,56 @@ static void* TryReadPrivateExternal(Isolate* isolate, const Local<Object>& value
     return hidden.As<External>()->Value(v8::kExternalPointerTypeTagDefault);
 }
 
+static NativeScriptException ProxyTypeError(Isolate* isolate, const string& message) {
+    return NativeScriptException(isolate, Exception::TypeError(ArgConverter::ConvertToV8String(isolate, message)), message);
+}
+
+// Reactive frameworks put Java wrappers behind a Proxy, which carries none of
+// the wrapper's internal fields or private symbols.
+static Local<Object> ResolveProxyReceiver(Isolate* isolate, const Local<Object>& receiver, const char* verb, const string& member, bool requireJavaObject) {
+    if (!receiver->IsProxy()) {
+        return receiver;
+    }
+
+    auto target = ObjectManager::UnwrapProxy(receiver);
+    if (!target->IsObject()) {
+        throw ProxyTypeError(isolate, string("Cannot ") + verb + " '" + member + "' on a revoked Proxy");
+    }
+
+    auto object = target.As<Object>();
+    if (requireJavaObject && !ObjectManager::IsJsRuntimeObject(object)) {
+        throw ProxyTypeError(isolate, string("Cannot ") + verb + " '" + member + "' on a Proxy whose target is not a Java object");
+    }
+
+    return object;
+}
+
+static string DottedClassName(string className) {
+    std::replace(className.begin(), className.end(), '/', '.');
+    return className;
+}
+
+static Local<Object> ResolveImplementationObject(Isolate* isolate, const Local<Object>& implementationObject) {
+    if (!implementationObject->IsProxy()) {
+        return implementationObject;
+    }
+
+    auto target = ObjectManager::UnwrapProxy(implementationObject);
+    if (!target->IsObject()) {
+        throw ProxyTypeError(isolate, "Cannot use a revoked Proxy as an implementation object");
+    }
+
+    return target.As<Object>();
+}
+
 bool MetadataNode::TryGetInstanceTypeName(Isolate* isolate, const Local<Object>& value, std::string& out) {
-    auto cache = GetMetadataNodeCache(isolate);
-    auto node = static_cast<MetadataNode*>(TryReadPrivateExternal(isolate, value, cache->MetadataKey));
+    MetadataNode* node;
+    if (ObjectManager::HasMetadataField(value)) {
+        node = GetInstanceMetadata(isolate, value);
+    } else {
+        auto cache = GetMetadataNodeCache(isolate);
+        node = static_cast<MetadataNode*>(TryReadPrivateExternal(isolate, value, cache->MetadataKey));
+    }
     if (node == nullptr) {
         return false;
     }
@@ -92,6 +172,9 @@ Local<ObjectTemplate> MetadataNode::GetOrCreateArrayObjectTemplate(Isolate* isol
     arrayObjectTemplate->SetInternalFieldCount(static_cast<int>(ObjectManager::MetadataNodeKeys::END));
     arrayObjectTemplate->SetHandler(IndexedPropertyHandlerConfiguration(
             ArrayIndexedPropertyGetterCallback, ArrayIndexedPropertySetterCallback));
+    WrapperLifetimeCanary::ConfigureInstanceTemplate(
+            arrayObjectTemplate, WrapperLifetimeCanary::TemplateKind::kPlain,
+            Runtime::GetObjectManager(isolate));
 
     cache->ArrayObjectTemplate = new Persistent<ObjectTemplate>(isolate, arrayObjectTemplate);
 
@@ -108,31 +191,50 @@ MetadataNode::MetadataNode(MetadataTreeNode* treeNode) :
 
     m_isArray = s_metadataReader.IsNodeTypeArray(parentNodeType);
 
-    bool isInterface = s_metadataReader.IsNodeTypeInterface(nodeType);
+    m_isInterface = s_metadataReader.IsNodeTypeInterface(nodeType);
 
-    if (!m_isArray && isInterface) {
-        bool isPrefix;
-        auto impTypeName = s_metadataReader.ReadInterfaceImplementationTypeName(m_treeNode, isPrefix);
-        m_implType = isPrefix
-                     ? (impTypeName + m_name)
-                     :
-                     impTypeName;
+    if (!m_isArray && m_isInterface) {
+        m_implType = TNS_PREFIX + m_name;
     }
 }
 
-Local<Object> MetadataNode::CreateExtendedJSWrapper(Isolate* isolate, ObjectManager* objectManager, const string& proxyClassName) {
+Local<Object> MetadataNode::CreateExtendedJSWrapper(Isolate* isolate, ObjectManager* objectManager, const string& proxyClassName,
+                                                    const Persistent<ObjectTemplate>** instanceTemplate,
+                                                    DispatchOverrides** dispatchOverrides) {
     Local<Object> extInstance;
 
     auto cacheData = GetCachedExtendedClassData(isolate, proxyClassName);
     if (cacheData.node != nullptr) {
-        extInstance = objectManager->GetEmptyObject(isolate);
-        extInstance->SetInternalField(static_cast<int>(ObjectManager::MetadataNodeKeys::CallSuper), True(isolate));
-        auto extdCtorFunc = Local<Function>::New(isolate, *cacheData.extendedCtorFunction);
-        auto context = Runtime::GetRuntime(isolate)->GetContext();
-        extInstance->SetPrototype(context, extdCtorFunc->Get(context, V8StringConstants::GetPrototype(isolate)).ToLocalChecked());
-        extInstance->Set(context, ArgConverter::ConvertToV8String(isolate, "constructor"), extdCtorFunc);
+        auto cache = GetMetadataNodeCache(isolate);
+        if (!cache->SharedExtendedClasses.empty()) {
+            auto shared = cache->SharedExtendedClasses.find(proxyClassName);
+            if (shared != cache->SharedExtendedClasses.end() && !shared->second) {
+                shared->second = true;
+                __android_log_print(ANDROID_LOG_WARN, "JS",
+                                    "Java created an instance of %s by its class name, but more than one extend() call shares that class; using the implementation of the first one. Give the class a unique name, e.g. with @JavaProxy.",
+                                    DottedClassName(proxyClassName).c_str());
+            }
+        }
 
-        SetInstanceMetadata(isolate, extInstance, cacheData.node);
+        // Starts on the extended class's initial map, with its prototype, and without
+        // running its constructor callback.
+        auto context = Runtime::GetRuntime(isolate)->GetContext();
+        *instanceTemplate = cacheData.instanceTemplate;
+        *dispatchOverrides = cacheData.dispatchOverrides;
+        if (cacheData.instanceTemplate->Get(isolate)->NewInstance(context).ToLocal(&extInstance)) {
+            // V8 may copy instances from a cached instantiation of the template, which keeps the
+            // prototype the class had then. This only matters if code reassigns the extended
+            // class's `prototype` property, which nothing in the runtime or core does; consider
+            // dropping the check.
+            auto extdCtorFunc = Local<Function>::New(isolate, *cacheData.extendedCtorFunction);
+            Local<Value> prototype;
+            if (extdCtorFunc->Get(context, V8StringConstants::GetPrototype(isolate)).ToLocal(&prototype) &&
+                !prototype->StrictEquals(extInstance->GetPrototype())) {
+                extInstance->SetPrototype(context, prototype);
+            }
+            extInstance->SetInternalField(static_cast<int>(ObjectManager::MetadataNodeKeys::CallSuper), True(isolate));
+            SetInstanceMetadata(isolate, extInstance, cacheData.node);
+        }
     }
 
     return extInstance;
@@ -162,6 +264,13 @@ MetadataNode* MetadataNode::GetOrCreate(const string& className) {
 
     std::lock_guard<std::mutex> lock(s_nodeCacheMutex);
     return s_name2NodeCache.emplace(className, node).first->second;
+}
+
+void MetadataNode::RegisterInterfaceProxyClass(const string& proxyClassName, const string& interfaceName) {
+    MetadataNode* node = GetOrCreate(interfaceName);
+
+    std::lock_guard<std::mutex> lock(s_nodeCacheMutex);
+    s_name2NodeCache.emplace(proxyClassName, node);
 }
 
 MetadataNode* MetadataNode::GetOrCreateInternal(MetadataTreeNode* treeNode) {
@@ -201,17 +310,20 @@ MetadataTreeNode* MetadataNode::GetOrCreateTreeNodeByName(const string& classNam
     return s_name2TreeNodeCache.emplace(className, result).first->second;
 }
 
-string MetadataNode::GetName() {
+const string& MetadataNode::GetName() {
     return m_name;
 }
 
 bool MetadataNode::IsNodeTypeInterface() {
-    uint8_t nodeType = s_metadataReader.GetNodeType(m_treeNode);
-    return s_metadataReader.IsNodeTypeInterface(nodeType);
+    return m_isInterface;
 }
 
 string MetadataNode::GetTypeMetadataName(Isolate* isolate, Local<Value>& value) {
-    auto data = GetTypeMetadata(isolate, value.As<Function>());
+    auto target = ObjectManager::UnwrapProxy(value);
+    auto data = target->IsFunction() ? GetTypeMetadata(isolate, target.As<Function>()) : nullptr;
+    if (data == nullptr) {
+        throw NativeScriptException(string("Expected a Java class or interface constructor"));
+    }
 
     return data->name;
 }
@@ -239,19 +351,31 @@ Local<Object> MetadataNode::CreateWrapper(Isolate* isolate) {
     return handle_scope.Escape(obj);
 }
 
+Persistent<ObjectTemplate>* MetadataNode::GetInstanceTemplate(Isolate* isolate, InstanceData& data) {
+    if (data.instanceTemplate == nullptr) {
+        // Throws for a class missing at runtime, which has no template.
+        GetConstructorFunction(isolate);
+        auto cache = GetMetadataNodeCache(isolate);
+        auto ft = Local<FunctionTemplate>::New(isolate, *cache->CtorFuncCache.at(m_treeNode).ft);
+        data.instanceTemplate = new Persistent<ObjectTemplate>(isolate, ft->InstanceTemplate());
+    }
+    return data.instanceTemplate;
+}
+
 Local<Object> MetadataNode::CreateJSWrapper(Isolate* isolate, ObjectManager* objectManager) {
     Local<Object> obj;
 
     if (m_isArray) {
         obj = CreateArrayWrapper(isolate);
     } else {
-        obj = objectManager->GetEmptyObject(isolate);
-        if (!obj.IsEmpty()) {
-            auto ctorFunc = GetConstructorFunction(isolate);
-            auto context = isolate->GetCurrentContext();
-            obj->Set(context, ArgConverter::ConvertToV8String(isolate, "constructor"), ctorFunc);
-            obj->SetPrototype(context, ctorFunc->Get(context, V8StringConstants::GetPrototype(isolate)).ToLocalChecked());
-            SetInstanceMetadata(isolate, obj, this);
+        auto& data = GetInstanceData(isolate);
+        auto instanceTemplate = GetInstanceTemplate(isolate, data)->Get(isolate);
+        // Starts on the class's initial map, with the constructor's prototype, and
+        // without running the constructor callback.
+        auto context = isolate->GetCurrentContext();
+        if (instanceTemplate->NewInstance(context).ToLocal(&obj)) {
+            obj->SetInternalField(static_cast<int>(ObjectManager::MetadataNodeKeys::Metadata),
+                                  data.metadata->Get(isolate));
         }
     }
 
@@ -278,7 +402,8 @@ void MetadataNode::ArrayLengthGetterCallack(Local<Name> property, const Property
 }
 
 Local<Object> MetadataNode::CreateArrayWrapper(Isolate* isolate) {
-    auto node = GetOrCreate("java/lang/Object");
+    // Nodes are shared by every runtime and never freed.
+    static MetadataNode* const node = GetOrCreate("java/lang/Object");
     auto ctorFunc = node->GetConstructorFunction(isolate);
 
     auto arrayObjectTemplate = GetOrCreateArrayObjectTemplate(isolate);
@@ -300,10 +425,10 @@ Local<Object> MetadataNode::CreatePackageObject(Isolate* isolate) {
     auto ctx = isolate->GetCurrentContext();
     auto extData = External::New(isolate, this, v8::kExternalPointerTypeTagDefault);
 
-    // Every child is a native data property, so anything that reads a property
-    // descriptor off a package object - console formatting, most notably -
-    // would materialize the whole subtree. The marker lets such callers
-    // recognize a package and stop.
+    // Every child is a lazy data property (replaced by its value on first read),
+    // so anything that reads a property descriptor off a package object -
+    // console formatting, most notably - would materialize the whole subtree.
+    // The marker lets such callers recognize a package and stop.
     auto cache = GetMetadataNodeCache(isolate);
     packageObj->SetPrivate(ctx,
                            Private::ForApi(isolate, Local<String>::New(isolate, *cache->PackageKey)),
@@ -312,12 +437,15 @@ Local<Object> MetadataNode::CreatePackageObject(Isolate* isolate) {
     auto ptrChildren = this->m_treeNode->children;
     if (ptrChildren != nullptr) {
         const auto& children = *ptrChildren;
+        if (children.size() > kManyMembers) {
+            MoveToDictionaryMode(isolate, ctx, packageObj);
+        }
         for (auto childNode: children) {
-            packageObj->SetNativeDataProperty(ctx,
-                                              ArgConverter::ConvertToV8String(isolate, childNode->name),
-                                              PackageGetterCallback,
-                                              nullptr,
-                                              extData).ToChecked();
+            packageObj->SetLazyDataProperty(ctx,
+                                            NewMemberName(isolate, childNode->name),
+                                            PackageGetterCallback,
+                                            extData,
+                                            PropertyAttribute::ReadOnly).ToChecked();
         }
     }
 
@@ -328,7 +456,7 @@ void MetadataNode::SetClassAccessor(Local<Function>& ctorFunction) {
     auto isolate = v8::Isolate::GetCurrent();
     auto classFieldName = ArgConverter::ConvertToV8String(isolate, "class");
     auto context = isolate->GetCurrentContext();
-    auto classGetter = FunctionTemplate::New(isolate, ClassAccessorGetterCallback)
+    auto classGetter = NewNonConstructor(isolate, ClassAccessorGetterCallback)
                            ->GetFunction(context).ToLocalChecked();
     ctorFunction->SetAccessorProperty(classFieldName, classGetter, Local<Function>(),
                                       PropertyAttribute::DontDelete);
@@ -336,9 +464,12 @@ void MetadataNode::SetClassAccessor(Local<Function>& ctorFunction) {
 
 void MetadataNode::ClassAccessorGetterCallback(const FunctionCallbackInfo<Value>& info) {
     try {
-        auto thiz = info.This();
         auto isolate = info.GetIsolate();
-        auto data = GetTypeMetadata(isolate, thiz.As<Function>());
+        auto thiz = ResolveProxyReceiver(isolate, info.This(), "read", "class", false);
+        auto data = thiz->IsFunction() ? GetTypeMetadata(isolate, thiz.As<Function>()) : nullptr;
+        if (data == nullptr) {
+            throw NativeScriptException(string("'class' can only be read from a Java class constructor"));
+        }
 
         auto value = CallbackHandlers::FindClass(isolate, data->name);
         info.GetReturnValue().Set(value);
@@ -360,19 +491,34 @@ void MetadataNode::NullObjectAccessorGetterCallback(const FunctionCallbackInfo<V
         DEBUG_WRITE("NullObjectAccessorGetterCallback called");
         auto isolate = info.GetIsolate();
 
-        auto thiz = info.This();
-        Local<Value> hiddenVal;
-        V8GetPrivateValue(isolate, thiz, V8StringConstants::GetNullNodeName(isolate), hiddenVal);
-        if (hiddenVal.IsEmpty()) {
+        auto thiz = ResolveProxyReceiver(isolate, info.This(), "read", "null", false);
+        auto context = isolate->GetCurrentContext();
+        auto nullObjectKey = V8StringConstants::GetNullObjectPrivate(isolate);
+
+        // A separate object, cached on the receiver so X.null is stable. Never tag
+        // or modify the constructor: anything carrying the null-node private
+        // converts to a Java null, and a constructor's valueOf may be a static
+        // Java method. Through the accessor a JS-extended class inherits, This is
+        // the subclass and Data the Java base class node, so that typed null is
+        // of the base class.
+        Local<Value> nullObject;
+        if (!thiz->GetPrivate(context, nullObjectKey).ToLocal(&nullObject) || !nullObject->IsObject()) {
             auto node = reinterpret_cast<MetadataNode*>(info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
-            V8SetPrivateValue(isolate, thiz, V8StringConstants::GetNullNodeName(isolate), External::New(isolate, node, v8::kExternalPointerTypeTagDefault));
-            auto funcTemplate = FunctionTemplate::New(isolate, MetadataNode::NullValueOfCallback);
-            auto context = isolate->GetCurrentContext();
-            thiz->Delete(context, V8StringConstants::GetValueOf(isolate));
-            thiz->Set(context, V8StringConstants::GetValueOf(isolate), funcTemplate->GetFunction(context).ToLocalChecked());
+            // A plain object: argument conversion never reads the null-node private
+            // from a Java wrapper.
+            auto sentinel = Object::New(isolate);
+            V8SetPrivateValue(isolate, sentinel, V8StringConstants::GetNullNodePrivate(isolate), External::New(isolate, node, v8::kExternalPointerTypeTagDefault));
+            // Function::New does not cache its template in the context, so the
+            // function lives only as long as the sentinel.
+            auto valueOf = Function::New(context, MetadataNode::NullValueOfCallback, Local<Value>(), 0,
+                                         ConstructorBehavior::kThrow).ToLocalChecked();
+            sentinel->DefineOwnProperty(context, V8StringConstants::GetValueOf(isolate), valueOf,
+                                        PropertyAttribute::DontEnum).Check();
+            thiz->SetPrivate(context, nullObjectKey, sentinel).Check();
+            nullObject = sentinel;
         }
 
-        info.GetReturnValue().Set(thiz);
+        info.GetReturnValue().Set(nullObject);
     } catch (NativeScriptException& e) {
         e.ReThrowToV8();
     } catch (std::exception e) {
@@ -405,14 +551,14 @@ void MetadataNode::NullValueOfCallback(const FunctionCallbackInfo<Value>& args) 
 
 void MetadataNode::FieldAccessorGetterCallback(const FunctionCallbackInfo<Value>& info) {
     try {
-        auto thiz = info.This();
         auto fieldCallbackData = reinterpret_cast<FieldCallbackData*>(info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
         auto &fieldCallbackMetadata = fieldCallbackData->metadata;
+        auto thiz = ResolveProxyReceiver(info.GetIsolate(), info.This(),
+                                         "read Java field", fieldCallbackMetadata.getName(),
+                                         !fieldCallbackMetadata.isStatic);
 
-        auto objectManager =
-            Runtime::GetRuntime(info.GetIsolate())->GetObjectManager();
         if ((!fieldCallbackMetadata.isStatic &&
-             !objectManager->IsJsRuntimeObject(thiz))
+             !ObjectManager::IsJsRuntimeObject(thiz))
                 // check whether there's a declaring type to get the class from it
                 || (fieldCallbackMetadata.getDeclaringType() == "")) {
             info.GetReturnValue().SetUndefined();
@@ -434,33 +580,113 @@ void MetadataNode::FieldAccessorGetterCallback(const FunctionCallbackInfo<Value>
         nsEx.ReThrowToV8();
     }
 }
+void MetadataNode::StaticFieldGetterCallback(Local<Name> property, const PropertyCallbackInfo<Value>& info) {
+    try {
+        auto fieldCallbackData = reinterpret_cast<FieldCallbackData*>(info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
+        if (fieldCallbackData->metadata.getDeclaringType() == "") {
+            info.GetReturnValue().SetUndefined();
+            return;
+        }
+        auto isolate = info.GetIsolate();
+        info.GetReturnValue().Set(CallbackHandlers::GetJavaField(isolate, info.Holder(), fieldCallbackData));
+    } catch (NativeScriptException& e) {
+        e.ReThrowToV8();
+    } catch (std::exception e) {
+        stringstream ss;
+        ss << "Error: c++ exception: " << e.what() << endl;
+        NativeScriptException nsEx(ss.str());
+        nsEx.ReThrowToV8();
+    } catch (...) {
+        NativeScriptException nsEx(std::string("Error: c++ exception!"));
+        nsEx.ReThrowToV8();
+    }
+}
+
+void MetadataNode::StaticFieldSetterCallback(Local<Name> property, Local<Value> value, const PropertyCallbackInfo<Boolean>& info) {
+    try {
+        auto fieldCallbackData = reinterpret_cast<FieldCallbackData*>(info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
+        auto &fieldCallbackMetadata = fieldCallbackData->metadata;
+        if (fieldCallbackMetadata.getIsFinal()) {
+            stringstream ss;
+            ss << "You are trying to set \"" << fieldCallbackMetadata.getName() << "\" which is a final field! Final fields can only be read.";
+            throw NativeScriptException(ss.str());
+        }
+        CallbackHandlers::SetJavaField(info.GetIsolate(), info.Holder(), value, fieldCallbackData);
+    } catch (NativeScriptException& e) {
+        e.ReThrowToV8();
+    } catch (std::exception e) {
+        stringstream ss;
+        ss << "Error: c++ exception: " << e.what() << endl;
+        NativeScriptException nsEx(ss.str());
+        nsEx.ReThrowToV8();
+    } catch (...) {
+        NativeScriptException nsEx(std::string("Error: c++ exception!"));
+        nsEx.ReThrowToV8();
+    }
+}
+
+void MetadataNode::SetInstanceField(Isolate* isolate, const Local<Object>& thiz,
+                                    const Local<Value>& value, FieldCallbackData* fieldData) {
+    auto &fieldCallbackMetadata = fieldData->metadata;
+    if (fieldCallbackMetadata.getIsFinal()) {
+        stringstream ss;
+        ss << "You are trying to set \"" << fieldCallbackMetadata.getName() << "\" which is a final field! Final fields can only be read.";
+        throw NativeScriptException(ss.str());
+    }
+    CallbackHandlers::SetJavaField(isolate, thiz, value, fieldData);
+}
+
 void MetadataNode::FieldAccessorSetterCallback(const FunctionCallbackInfo<Value>& info) {
     auto value = info[0];
     try {
-        auto thiz = info.This();
         auto fieldCallbackData = reinterpret_cast<FieldCallbackData*>(info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
         auto &fieldCallbackMetadata = fieldCallbackData->metadata;
+        auto thiz = ResolveProxyReceiver(info.GetIsolate(), info.This(),
+                                         "write Java field", fieldCallbackMetadata.getName(),
+                                         !fieldCallbackMetadata.isStatic);
 
-        auto objectManager =
-            Runtime::GetRuntime(info.GetIsolate())->GetObjectManager();
         if (!fieldCallbackMetadata.isStatic &&
-            !objectManager->IsJsRuntimeObject(thiz)) {
+            !ObjectManager::IsJsRuntimeObject(thiz)) {
             auto isolate = info.GetIsolate();
             info.GetReturnValue().Set(v8::Undefined(isolate));
             return;
         }
 
-        if (fieldCallbackMetadata.getIsFinal()) {
-            stringstream ss;
-            ss << "You are trying to set \"" << fieldCallbackMetadata.getName() << "\" which is a final field! Final fields can only be read.";
-            string exceptionMessage = ss.str();
+        SetInstanceField(info.GetIsolate(), thiz, value, fieldCallbackData);
+        info.GetReturnValue().Set(value);
+    } catch (NativeScriptException& e) {
+        e.ReThrowToV8();
+    } catch (std::exception e) {
+        stringstream ss;
+        ss << "Error: c++ exception: " << e.what() << endl;
+        NativeScriptException nsEx(ss.str());
+        nsEx.ReThrowToV8();
+    } catch (...) {
+        NativeScriptException nsEx(std::string("Error: c++ exception!"));
+        nsEx.ReThrowToV8();
+    }
+}
 
-            throw NativeScriptException(exceptionMessage);
-        } else {
-            auto isolate = info.GetIsolate();
-            CallbackHandlers::SetJavaField(isolate, thiz, value, fieldCallbackData);
-            info.GetReturnValue().Set(value);
-        }
+FieldCallbackData* MetadataNode::InstanceFieldOf(Local<Context> context,
+                                                 Local<Private> fieldTableKey,
+                                                 Local<Object> owner, Local<Name> property) {
+    Local<Value> table;
+    if (!owner->GetPrivate(context, fieldTableKey).ToLocal(&table) || !table->IsObject()) {
+        return nullptr;
+    }
+    Local<Value> entry;
+    if (!table.As<Object>()->GetRealNamedProperty(context, property).ToLocal(&entry) ||
+        !entry->IsExternal()) {
+        return nullptr;
+    }
+    return static_cast<FieldCallbackData*>(
+            entry.As<External>()->Value(v8::kExternalPointerTypeTagDefault));
+}
+
+void MetadataNode::SetInstanceFieldFromJs(Isolate* isolate, Local<Object> receiver,
+                                          Local<Value> value, FieldCallbackData* field) {
+    try {
+        SetInstanceField(isolate, receiver, value, field);
     } catch (NativeScriptException& e) {
         e.ReThrowToV8();
     } catch (std::exception e) {
@@ -481,12 +707,11 @@ void MetadataNode::PropertyAccessorGetterCallback(const FunctionCallbackInfo<Val
         auto thiz = info.This();
         auto propertyCallbackData = reinterpret_cast<PropertyCallbackData*>(info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
 
-        std::string getterMethodName = propertyCallbackData->getterMethodName;
-        if(getterMethodName == ""){
+        if (propertyCallbackData->getterName.IsEmpty()) {
             throw NativeScriptException("Missing getter method for property: " + propertyCallbackData->propertyName);
         }
 
-        auto getter = thiz->Get(context, v8::String::NewFromUtf8(isolate, getterMethodName.c_str()).ToLocalChecked()).ToLocalChecked();
+        auto getter = thiz->Get(context, propertyCallbackData->getterName.Get(isolate)).ToLocalChecked();
         auto value = getter.As<Function>()->Call(context, thiz, 0, nullptr).ToLocalChecked();
         info.GetReturnValue().Set(value);
     } catch (NativeScriptException& e) {
@@ -509,12 +734,11 @@ void MetadataNode::PropertyAccessorSetterCallback(const FunctionCallbackInfo<Val
         auto thiz = info.This();
         auto propertyCallbackData = reinterpret_cast<PropertyCallbackData*>(info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
 
-        std::string setterMethodName = propertyCallbackData->setterMethodName;
-        if(setterMethodName == ""){
+        if (propertyCallbackData->setterName.IsEmpty()) {
             throw NativeScriptException("Missing setter method for property: " + propertyCallbackData->propertyName);
         }
 
-        auto setter = thiz->Get(context, v8::String::NewFromUtf8(isolate, setterMethodName.c_str()).ToLocalChecked()).ToLocalChecked();
+        auto setter = thiz->Get(context, propertyCallbackData->setterName.Get(isolate)).ToLocalChecked();
         setter.As<Function>()->Call(context, thiz, 1, &value).ToLocalChecked();
         info.GetReturnValue().Set(value);
     } catch (NativeScriptException& e) {
@@ -532,9 +756,9 @@ void MetadataNode::PropertyAccessorSetterCallback(const FunctionCallbackInfo<Val
 
 void MetadataNode::SuperAccessorGetterCallback(const FunctionCallbackInfo<Value>& info) {
     try {
-        auto thiz = info.This();
         auto isolate = info.GetIsolate();
-        auto key = ArgConverter::ConvertToV8String(isolate, "supervalue");
+        auto thiz = ResolveProxyReceiver(isolate, info.This(), "read", "super", true);
+        auto key = V8StringConstants::GetSuperValuePrivate(isolate);
         Local<Value> hidenVal;
         V8GetPrivateValue(isolate, thiz, key, hidenVal);
         auto superValue = hidenVal.As<Object>();
@@ -552,6 +776,25 @@ void MetadataNode::SuperAccessorGetterCallback(const FunctionCallbackInfo<Value>
             superValue->SetPrototype(context, thiz->GetPrototype().As<Object>()->GetPrototype().As<Object>()->GetPrototype());
             V8SetPrivateValue(isolate, thiz, key, superValue);
             objectManager->CloneLink(thiz, superValue);
+
+            // The alias is tracked on the object that owns the link, which for
+            // the TypeScript layout is the prototype rather than `thiz`.
+            auto owner = ObjectManager::IsJsRuntimeObject(thiz) ? ObjectManager::GetJSInstanceInfoOwner(thiz) : Local<Object>();
+            if (owner.IsEmpty()) {
+                owner = thiz;
+            }
+            V8SetPrivateValue(isolate, superValue, ArgConverter::ConvertToV8String(isolate, "superowner"), owner);
+            auto aliasesKey = ArgConverter::ConvertToV8String(isolate, "superaliases");
+            Local<Value> aliasesValue;
+            V8GetPrivateValue(isolate, owner, aliasesKey, aliasesValue);
+            Local<Array> aliases;
+            if (!aliasesValue.IsEmpty() && aliasesValue->IsArray()) {
+                aliases = aliasesValue.As<Array>();
+            } else {
+                aliases = Array::New(isolate);
+                V8SetPrivateValue(isolate, owner, aliasesKey, aliases);
+            }
+            aliases->CreateDataProperty(context, aliases->Length(), superValue).Check();
 
             DEBUG_WRITE("superValue.GetPrototype=%d", superValue->GetPrototype().As<Object>()->GetIdentityHash());
 
@@ -586,9 +829,8 @@ public:
         }
 
         Local<External> funcData = External::New(isolate, methodInfo, v8::kExternalPointerTypeTagDefault);
-        Local<FunctionTemplate> funcTemplate = FunctionTemplate::New(isolate, MetadataNode::MethodCallback, funcData);
-        Local<String> nameString = ArgConverter::ConvertToV8String(isolate, name);
-        m_protoTemplate->Set(nameString, funcTemplate);
+        Local<FunctionTemplate> funcTemplate = NewNonConstructor(isolate, MetadataNode::MethodCallback, funcData);
+        m_protoTemplate->Set(NewMemberName(isolate, name), funcTemplate);
         m_addedNames.insert(name);
     }
 
@@ -600,13 +842,19 @@ public:
         }
 
         Local<External> fieldData = External::New(isolate, fieldInfo, v8::kExternalPointerTypeTagDefault);
-        Local<Name> nameString = ArgConverter::ConvertToV8String(isolate, name);
+        Local<Name> nameString = NewMemberName(isolate, name);
         m_protoTemplate->SetAccessorProperty(
                 nameString,
-                FunctionTemplate::New(isolate, MetadataNode::FieldAccessorGetterCallback, fieldData),
-                FunctionTemplate::New(isolate, MetadataNode::FieldAccessorSetterCallback, fieldData),
+                NewNonConstructor(isolate, MetadataNode::FieldAccessorGetterCallback, fieldData),
+                NewNonConstructor(isolate, MetadataNode::FieldAccessorSetterCallback, fieldData),
                 PropertyAttribute::DontDelete);
         m_addedNames.insert(name);
+        m_fields.emplace_back(name, fieldInfo);
+    }
+
+    // The instance fields installed, in order.
+    const std::vector<std::pair<std::string, FieldCallbackData*>>& Fields() const {
+        return m_fields;
     }
 
     void FillPrototypeProperty(Isolate* isolate, const std::string& name,
@@ -617,11 +865,11 @@ public:
         }
 
         Local<External> propertyData = External::New(isolate, propertyInfo, v8::kExternalPointerTypeTagDefault);
-        Local<Name> nameString = ArgConverter::ConvertToV8String(isolate, name);
+        Local<Name> nameString = NewMemberName(isolate, name);
         m_protoTemplate->SetAccessorProperty(
                 nameString,
-                FunctionTemplate::New(isolate, MetadataNode::PropertyAccessorGetterCallback, propertyData),
-                FunctionTemplate::New(isolate, MetadataNode::PropertyAccessorSetterCallback, propertyData),
+                NewNonConstructor(isolate, MetadataNode::PropertyAccessorGetterCallback, propertyData),
+                NewNonConstructor(isolate, MetadataNode::PropertyAccessorSetterCallback, propertyData),
                 PropertyAttribute::DontDelete);
         m_addedNames.insert(name);
     }
@@ -629,9 +877,10 @@ public:
 private:
     Local<ObjectTemplate> m_protoTemplate;
     std::unordered_set<std::string> m_addedNames;
+    std::vector<std::pair<std::string, FieldCallbackData*>> m_fields;
 };
 
-std::vector<MetadataNode::MethodCallbackData*> MetadataNode::SetInstanceMembers(
+void MetadataNode::SetInstanceMembers(
         Isolate* isolate, Local<FunctionTemplate>& ctorFuncTemplate,
         PrototypeTemplateFiller& protoFiller,
         vector<MethodCallbackData*>& instanceMethodsCallbackData,
@@ -640,17 +889,18 @@ std::vector<MetadataNode::MethodCallbackData*> MetadataNode::SetInstanceMembers(
     auto hasCustomMetadata = treeNode->metadata != nullptr;
 
     if (hasCustomMetadata) {
-        return SetInstanceMembersFromRuntimeMetadata(
+        SetInstanceMembersFromRuntimeMetadata(
             isolate, protoFiller, instanceMethodsCallbackData,
             baseInstanceMethodsCallbackData, treeNode);
+        return;
     }
 
-    return SetInstanceMethodsFromStaticMetadata(
+    SetInstanceMethodsFromStaticMetadata(
         isolate, ctorFuncTemplate, protoFiller, instanceMethodsCallbackData,
         baseInstanceMethodsCallbackData, treeNode, curPtr);
 }
 
-vector<MetadataNode::MethodCallbackData *> MetadataNode::SetInstanceMethodsFromStaticMetadata(
+void MetadataNode::SetInstanceMethodsFromStaticMetadata(
         Isolate *isolate, Local<FunctionTemplate> &ctorFuncTemplate,
         PrototypeTemplateFiller& protoFiller,
         vector<MethodCallbackData *> &instanceMethodsCallbackData,
@@ -658,19 +908,10 @@ vector<MetadataNode::MethodCallbackData *> MetadataNode::SetInstanceMethodsFromS
         MetadataTreeNode *treeNode, uint8_t* &curPtr) {
     SET_PROFILER_FRAME();
 
-    std::vector<MethodCallbackData *> instanceMethodData;
-
-    curPtr = s_metadataReader.GetValueData() + treeNode->offsetValue + 1;
-
-    auto nodeType = s_metadataReader.GetNodeType(treeNode);
+    uint8_t sections = s_metadataReader.GetClassSections(treeNode);
+    curPtr = s_metadataReader.GetClassMembers(treeNode);
 
     auto curType = s_metadataReader.ReadTypeName(treeNode);
-
-    curPtr += sizeof(uint16_t /* baseClassId */);
-
-    if (s_metadataReader.IsNodeTypeInterface(nodeType)) {
-        curPtr += sizeof(uint8_t) + sizeof(uint32_t);
-    }
 
     string lastMethodName;
     MethodCallbackData *callbackData = nullptr;
@@ -680,8 +921,19 @@ vector<MetadataNode::MethodCallbackData *> MetadataNode::SetInstanceMethodsFromS
 
     robin_hood::unordered_map<std::string, MethodCallbackData *> collectedExtensionMethodDatas;
 
-    auto extensionFunctionsCount = *reinterpret_cast<uint16_t *>(curPtr);
-    curPtr += sizeof(uint16_t);
+    // The base class is fully built, so its method names stay put while this class is.
+    robin_hood::unordered_flat_map<std::string_view, MethodCallbackData *> baseMethodsByName;
+    baseMethodsByName.reserve(baseInstanceMethodsCallbackData.size());
+    for (auto baseMethod: baseInstanceMethodsCallbackData) {
+        baseMethodsByName.emplace(baseMethod->candidates.front().name, baseMethod);
+    }
+    auto findBaseMethod = [&baseMethodsByName](const std::string &name) -> MethodCallbackData * {
+        auto itFound = baseMethodsByName.find(std::string_view(name));
+        return itFound != baseMethodsByName.end() ? itFound->second : nullptr;
+    };
+
+    auto extensionFunctionsCount = MetadataReader::ReadSectionCount(
+            sections, MetadataReader::SECTION_EXTENSION_FUNCTIONS, &curPtr);
     for (auto i = 0; i < extensionFunctionsCount; i++) {
         auto entry = MetadataReader::ReadExtensionFunctionEntry(&curPtr);
 
@@ -704,8 +956,8 @@ vector<MetadataNode::MethodCallbackData *> MetadataNode::SetInstanceMethodsFromS
 
 
     //get candidates from instance methods metadata
-    auto instanceMethodCount = *reinterpret_cast<uint16_t *>(curPtr);
-    curPtr += sizeof(uint16_t);
+    auto instanceMethodCount = MetadataReader::ReadSectionCount(
+            sections, MetadataReader::SECTION_INSTANCE_METHODS, &curPtr);
 
     for (auto i = 0; i < instanceMethodCount; i++) {
         auto entry = MetadataReader::ReadInstanceMethodEntry(&curPtr);
@@ -724,21 +976,12 @@ vector<MetadataNode::MethodCallbackData *> MetadataNode::SetInstanceMethodsFromS
                 collectedExtensionMethodDatas.emplace(p);
             }
 
-            instanceMethodData.push_back(callbackData);
-
             instanceMethodsCallbackData.push_back(callbackData);
-            auto itBegin = baseInstanceMethodsCallbackData.begin();
-            auto itEnd = baseInstanceMethodsCallbackData.end();
-            auto itFound = find_if(itBegin, itEnd, [&methodName](MethodCallbackData *x) {
-                return x->candidates.front().name == methodName;
-            });
-            if (itFound != itEnd) {
-                callbackData->parent = *itFound;
-            }
+            callbackData->parent = findBaseMethod(methodName);
 
             if (s_profilerEnabled.load(std::memory_order_relaxed)) {
                 Local<External> funcData = External::New(isolate, callbackData, v8::kExternalPointerTypeTagDefault);
-                Local<FunctionTemplate> funcTemplate = FunctionTemplate::New(isolate, MethodCallback, funcData);
+                Local<FunctionTemplate> funcTemplate = NewNonConstructor(isolate, MethodCallback, funcData);
                 auto func = funcTemplate->GetFunction(context).ToLocalChecked();
                 std::string origin = Constants::APP_ROOT_FOLDER_PATH + GetOrCreateInternal(treeNode)->m_name;
                 Local<Function> wrapperFunc = Wrap(isolate, func, methodName, origin,
@@ -763,46 +1006,39 @@ vector<MetadataNode::MethodCallbackData *> MetadataNode::SetInstanceMethodsFromS
     }
 
     //get candidates from instance fields metadata
-    auto instanceFieldCout = *reinterpret_cast<uint16_t*>(curPtr);
-    curPtr += sizeof(uint16_t);
+    auto instanceFieldCout = MetadataReader::ReadSectionCount(
+            sections, MetadataReader::SECTION_INSTANCE_FIELDS, &curPtr);
     for (auto i = 0; i < instanceFieldCout; i++) {
-        auto entry = MetadataReader::ReadInstanceFieldEntry(&curPtr);
+        auto entry = s_metadataReader.ReadInstanceFieldEntry(&curPtr);
         auto fieldName = entry.getName();
         auto fieldInfo = cache->Own<FieldCallbackData>(entry);
         fieldInfo->metadata.declaringType = curType;
         protoFiller.FillPrototypeField(isolate, fieldName, fieldInfo);
     }
 
-    auto kotlinPropertiesCount = *reinterpret_cast<uint16_t*>(curPtr);
-    curPtr += sizeof(uint16_t);
+    auto kotlinPropertiesCount = MetadataReader::ReadSectionCount(
+            sections, MetadataReader::SECTION_PROPERTIES, &curPtr);
     for (int i = 0; i < kotlinPropertiesCount; ++i) {
-        uint32_t nameOffset = *reinterpret_cast<uint32_t*>(curPtr);
-        string propertyName = s_metadataReader.ReadName(nameOffset);
-        curPtr += sizeof(uint32_t);
+        string propertyName = s_metadataReader.ReadName(s_metadataReader.ReadNameOffset(curPtr));
+        curPtr += s_metadataReader.NameBytes();
 
-        auto hasGetter = *reinterpret_cast<uint16_t*>(curPtr);
-        curPtr += sizeof(uint16_t);
+        uint8_t accessors = *curPtr++;
 
         std::string getterMethodName = "";
-        if(hasGetter>=1){
+        if (accessors & MetadataReader::PROPERTY_HAS_GETTER) {
             auto entry = MetadataReader::ReadInstanceMethodEntry(&curPtr);
             getterMethodName = entry.getName();
         }
 
-        auto hasSetter = *reinterpret_cast<uint16_t*>(curPtr);
-        curPtr += sizeof(uint16_t);
-
         std::string setterMethodName = "";
-        if(hasSetter >= 1){
+        if (accessors & MetadataReader::PROPERTY_HAS_SETTER) {
             auto entry = MetadataReader::ReadInstanceMethodEntry(&curPtr);
             setterMethodName = entry.getName();
         }
 
-        auto propertyInfo = cache->Own<PropertyCallbackData>(propertyName, getterMethodName, setterMethodName);
+        auto propertyInfo = cache->Own<PropertyCallbackData>(isolate, propertyName, getterMethodName, setterMethodName);
         protoFiller.FillPrototypeProperty(isolate, propertyName, propertyInfo);
     }
-
-    return instanceMethodData;
 }
 
 MetadataNode::MethodCallbackData *MetadataNode::tryGetExtensionMethodCallbackData(
@@ -823,7 +1059,7 @@ MetadataNode::MethodCallbackData *MetadataNode::tryGetExtensionMethodCallbackDat
 }
 
 
-vector<MetadataNode::MethodCallbackData*> MetadataNode::SetInstanceMembersFromRuntimeMetadata(
+void MetadataNode::SetInstanceMembersFromRuntimeMetadata(
         Isolate* isolate, PrototypeTemplateFiller& protoFiller,
         vector<MethodCallbackData*>& instanceMethodsCallbackData,
         const vector<MethodCallbackData*>& baseInstanceMethodsCallbackData,
@@ -831,8 +1067,6 @@ vector<MetadataNode::MethodCallbackData*> MetadataNode::SetInstanceMembersFromRu
     SET_PROFILER_FRAME();
 
     NS_DCHECK(treeNode->metadata != nullptr);
-
-    std::vector<MethodCallbackData*> instanceMethodData;
 
     string line;
     const string& metadata = *treeNode->metadata;
@@ -851,6 +1085,11 @@ vector<MetadataNode::MethodCallbackData*> MetadataNode::SetInstanceMembersFromRu
     auto cache = GetMetadataNodeCache(isolate);
 
     while (getline(s, line)) {
+        // Implemented interfaces; SetInterfaceMethodsFromRuntimeMetadata reads them.
+        if (!line.empty() && line[0] == 'N') {
+            continue;
+        }
+
         stringstream tmp(line);
         tmp >> kind >> name >> signature >> paramCount;
 
@@ -869,7 +1108,6 @@ vector<MetadataNode::MethodCallbackData*> MetadataNode::SetInstanceMembersFromRu
         if (chKind == 'M') {
             if (entry.name != lastMethodName) {
                 callbackData = cache->Own<MethodCallbackData>(this);
-                instanceMethodData.push_back(callbackData);
 
                 instanceMethodsCallbackData.push_back(callbackData);
                 auto itBegin = baseInstanceMethodsCallbackData.begin();
@@ -890,7 +1128,89 @@ vector<MetadataNode::MethodCallbackData*> MetadataNode::SetInstanceMembersFromRu
             protoFiller.FillPrototypeField(isolate, entry.name, fieldInfo);
         }
     }
-    return instanceMethodData;
+}
+
+/*
+ * Adds to a runtime-resolved class the methods of its public interfaces (the
+ * `N` lines, most specific first) under every name the class chain does not
+ * already have. The interface's own callback data is installed, so a call
+ * resolves the method on the interface, never on the class: Android 9 hides
+ * some boot classes' members from reflection and from JNI lookups made with app
+ * code on the stack, while the interface method is public API.
+ *
+ * Only interfaces in the build-time metadata count: the point is the public API
+ * the platform hides, not the members of non-SDK interfaces, and those are never
+ * resolved at run time for this. An interface that fails to materialize is
+ * skipped; the class's wrapper does not depend on it.
+ */
+void MetadataNode::SetInterfaceMethodsFromRuntimeMetadata(
+        Isolate* isolate, PrototypeTemplateFiller& protoFiller,
+        const Local<FunctionTemplate>& baseFuncTemplate, MetadataTreeNode* treeNode) {
+    NS_DCHECK(treeNode->metadata != nullptr);
+
+    vector<string> interfaceNames;
+    {
+        stringstream s(*treeNode->metadata);
+        string line;
+        while (getline(s, line)) {
+            if (line.size() > 2 && line[0] == 'N' && line[1] == ' ') {
+                interfaceNames.push_back(line.substr(2));
+            }
+        }
+    }
+    if (interfaceNames.empty()) {
+        return;
+    }
+
+    auto context = isolate->GetCurrentContext();
+
+    Local<Object> basePrototype;
+    if (!baseFuncTemplate.IsEmpty()) {
+        Local<Function> baseFunc;
+        Local<Value> prototype;
+        if (baseFuncTemplate->GetFunction(context).ToLocal(&baseFunc) &&
+            baseFunc->Get(context, V8StringConstants::GetPrototype(isolate)).ToLocal(&prototype) &&
+            prototype->IsObject()) {
+            basePrototype = prototype.As<Object>();
+        }
+    }
+
+    for (const auto& interfaceName : interfaceNames) {
+        auto interfaceTreeNode = s_metadataReader.FindStaticTreeNodeByName(interfaceName);
+        if (interfaceTreeNode == nullptr) {
+            continue;
+        }
+
+        vector<MethodCallbackData*> interfaceMethods;
+        try {
+            auto interfaceNode = GetOrCreateInternal(interfaceTreeNode);
+            if (!interfaceNode->IsNodeTypeInterface()) {
+                continue;
+            }
+            auto interfaceTemplate = interfaceNode->GetConstructorFunctionTemplate(
+                    isolate, interfaceNode->m_treeNode, interfaceMethods);
+            if (interfaceTemplate.IsEmpty()) {
+                continue;
+            }
+        } catch (NativeScriptException&) {
+            DEBUG_WRITE("Skipping interface %s of %s: it cannot be materialized",
+                        interfaceName.c_str(), m_name.c_str());
+            continue;
+        }
+
+        for (auto* methodData : interfaceMethods) {
+            if (methodData->candidates.empty()) {
+                continue;
+            }
+            const auto& methodName = methodData->candidates.front().name;
+            if (!basePrototype.IsEmpty() &&
+                basePrototype->Has(context, NewMemberName(isolate, methodName)).FromMaybe(true)) {
+                continue;
+            }
+            // A name the class itself declares, or an earlier interface added, is kept.
+            protoFiller.FillPrototypeMethod(isolate, methodName, methodData);
+        }
+    }
 }
 
 
@@ -905,18 +1225,21 @@ void MetadataNode::SetStaticMembers(Isolate* isolate, Local<Function>& ctorFunct
 
         auto origin = Constants::APP_ROOT_FOLDER_PATH + GetOrCreateInternal(treeNode)->m_name;
 
+        uint8_t sections = s_metadataReader.GetClassSections(treeNode);
+
         //get candidates from static methods metadata
-        auto staticMethodCout = *reinterpret_cast<uint16_t*>(curPtr);
-        curPtr += sizeof(uint16_t);
+        auto staticMethodCout = MetadataReader::ReadSectionCount(
+                sections, MetadataReader::SECTION_STATIC_METHODS, &curPtr);
         for (auto i = 0; i < staticMethodCout; i++) {
             auto entry = MetadataReader::ReadStaticMethodEntry(&curPtr);
             auto &methodName = entry.getName();
             if (methodName != lastMethodName) {
                 callbackData = cache->Own<MethodCallbackData>(this);
                 auto funcData = External::New(isolate, callbackData, v8::kExternalPointerTypeTagDefault);
+                // Constructible on purpose: `new X.staticFactory()` returns the factory's object.
                 auto funcTemplate = FunctionTemplate::New(isolate, MethodCallback, funcData);
                 auto func = funcTemplate->GetFunction(context).ToLocalChecked();
-                auto funcName = ArgConverter::ConvertToV8String(isolate, methodName);
+                auto funcName = NewMemberName(isolate, methodName);
                 ctorFunction->Set(context, funcName, Wrap(isolate, func, methodName, origin, false /* isCtorFunc */));
                 lastMethodName = methodName;
             }
@@ -925,20 +1248,43 @@ void MetadataNode::SetStaticMembers(Isolate* isolate, Local<Function>& ctorFunct
 
         //attach .extend function
         auto extendFuncName = V8StringConstants::GetExtend(isolate);
-        auto extendFuncTemplate = FunctionTemplate::New(isolate, ExtendMethodCallback, External::New(isolate, this, v8::kExternalPointerTypeTagDefault));
+        auto extendFuncTemplate = NewNonConstructor(isolate, ExtendMethodCallback, External::New(isolate, this, v8::kExternalPointerTypeTagDefault));
         ctorFunction->Set(context, extendFuncName, extendFuncTemplate->GetFunction(context).ToLocalChecked());
 
         //get candidates from static fields metadata
-        auto staticFieldCout = *reinterpret_cast<uint16_t*>(curPtr);
-        curPtr += sizeof(uint16_t);
+        auto staticFieldCout = MetadataReader::ReadSectionCount(
+                sections, MetadataReader::SECTION_STATIC_FIELDS, &curPtr);
+        // A class with many static fields (every android.R inner class) installs all of them
+        // on first touch. Native accessors skip creating a getter and a setter function per
+        // field, but adding them one by one to a fast-mode object copies its descriptors each
+        // time, so such a class is moved to dictionary mode first. Its final fields become
+        // their value on first read (read-only), since a native accessor on a dictionary-mode
+        // object is slower to call than reading a plain property.
+        bool manyFields = staticFieldCout > kManyMembers;
+        if (manyFields) {
+            MoveToDictionaryMode(isolate, context, ctorFunction);
+        }
         for (auto i = 0; i < staticFieldCout; i++) {
-            auto entry = MetadataReader::ReadStaticFieldEntry(&curPtr);
+            auto entry = s_metadataReader.ReadStaticFieldEntry(&curPtr);
+            // A static field that does not name its declaring type is this class's own.
+            entry.treeNode = treeNode;
 
-            auto fieldName = ArgConverter::ConvertToV8String(isolate, entry.getName());
+            auto fieldName = NewMemberName(isolate, s_metadataReader.ReadNameView(s_metadataReader.FieldNameOffset(entry.field)));
             auto fieldData = External::New(isolate, cache->Own<FieldCallbackData>(entry), v8::kExternalPointerTypeTagDefault);
-            auto fieldGetter = FunctionTemplate::New(isolate, FieldAccessorGetterCallback, fieldData)
+            if (manyFields) {
+                if (entry.getIsFinal()) {
+                    ctorFunction->SetLazyDataProperty(context, fieldName, StaticFieldGetterCallback, fieldData,
+                                                      static_cast<PropertyAttribute>(PropertyAttribute::ReadOnly | PropertyAttribute::DontDelete)).ToChecked();
+                } else {
+                    ctorFunction->SetNativeDataProperty(context, fieldName, StaticFieldGetterCallback,
+                                                        StaticFieldSetterCallback, fieldData,
+                                                        PropertyAttribute::DontDelete).ToChecked();
+                }
+                continue;
+            }
+            auto fieldGetter = NewNonConstructor(isolate, FieldAccessorGetterCallback, fieldData)
                                    ->GetFunction(context).ToLocalChecked();
-            auto fieldSetter = FunctionTemplate::New(isolate, FieldAccessorSetterCallback, fieldData)
+            auto fieldSetter = NewNonConstructor(isolate, FieldAccessorSetterCallback, fieldData)
                                    ->GetFunction(context).ToLocalChecked();
             ctorFunction->SetAccessorProperty(fieldName, fieldGetter, fieldSetter,
                                               PropertyAttribute::DontDelete);
@@ -948,7 +1294,7 @@ void MetadataNode::SetStaticMembers(Isolate* isolate, Local<Function>& ctorFunct
 
         Local<Value> nullObjectData = External::New(isolate, this, v8::kExternalPointerTypeTagDefault);
         auto nullObjectGetter =
-            FunctionTemplate::New(isolate, NullObjectAccessorGetterCallback, nullObjectData)
+            NewNonConstructor(isolate, NullObjectAccessorGetterCallback, nullObjectData)
                 ->GetFunction(context).ToLocalChecked();
         ctorFunction->SetAccessorProperty(nullObjectName, nullObjectGetter);
 
@@ -961,12 +1307,13 @@ void MetadataNode::SetInnerTypes(v8::Isolate* isolate, Local<Function>& ctorFunc
         auto context = isolate->GetCurrentContext();
         const auto &children = *treeNode->children;
         for (auto curChild: children) {
-            bool hasOwnProperty = ctorFunction->HasOwnProperty(context, ArgConverter::ConvertToV8String(isolate, curChild->name)).ToChecked();
+            auto childName = NewMemberName(isolate, curChild->name);
+            bool hasOwnProperty = ctorFunction->HasOwnProperty(context, childName).ToChecked();
                 // Child is defined as a function already when the inner type is a companion object
                 if (!hasOwnProperty) {
                     ctorFunction->SetNativeDataProperty(
                         context,
-                        v8::String::NewFromUtf8(isolate, curChild->name.c_str()).ToLocalChecked(),
+                        childName,
                         InnerTypeAccessorGetterCallback, nullptr,
                         v8::External::New(isolate, curChild, v8::kExternalPointerTypeTagDefault)
                 ).ToChecked();
@@ -1062,19 +1409,25 @@ Local<FunctionTemplate> MetadataNode::GetConstructorFunctionTemplate(Isolate* is
     }
     ctorFuncTemplate->SetClassName(v8::String::NewFromUtf8(isolate, finalName.c_str()).ToLocalChecked());
     ctorFuncTemplate->InstanceTemplate()->SetInternalFieldCount(static_cast<int>(ObjectManager::MetadataNodeKeys::END));
+    // An interface's constructor builds implementations, which Java calls into.
+    WrapperLifetimeCanary::ConfigureInstanceTemplate(
+            ctorFuncTemplate->InstanceTemplate(),
+            isInterface ? WrapperLifetimeCanary::TemplateKind::kExtended
+                        : WrapperLifetimeCanary::TemplateKind::kPlain,
+            Runtime::GetObjectManager(isolate));
 
     Local<Function> baseCtorFunc;
+    Local<FunctionTemplate> baseFuncTemplate;
     std::vector<MethodCallbackData*> baseInstanceMethodsCallbackData;
     auto tmpTreeNode = treeNode;
-    std::vector<MetadataTreeNode*> skippedBaseTypes;
     while (true) {
         auto baseTreeNode = s_metadataReader.GetBaseClassNode(tmpTreeNode);
-        if (CheckClassHierarchy(env, currentClass, treeNode, baseTreeNode, skippedBaseTypes)) {
+        if (CheckClassHierarchy(env, currentClass, treeNode, baseTreeNode)) {
             tmpTreeNode = baseTreeNode;
             continue;
         }
         if ((baseTreeNode != treeNode) && (baseTreeNode != nullptr) && (baseTreeNode->offsetValue > 0)) {
-            auto baseFuncTemplate = GetConstructorFunctionTemplate(isolate, baseTreeNode, baseInstanceMethodsCallbackData);
+            baseFuncTemplate = GetConstructorFunctionTemplate(isolate, baseTreeNode, baseInstanceMethodsCallbackData);
             if (!baseFuncTemplate.IsEmpty()) {
                 ctorFuncTemplate->Inherit(baseFuncTemplate);
                 baseCtorFunc = Local<Function>::New(isolate, *GetOrCreateInternal(baseTreeNode)->GetPersistentConstructorFunction(isolate));
@@ -1087,15 +1440,33 @@ Local<FunctionTemplate> MetadataNode::GetConstructorFunctionTemplate(Isolate* is
 
     uint8_t* curPtr = nullptr;
 
-    auto instanceMethodData = node->SetInstanceMembers(
+    node->SetInstanceMembers(
             isolate, ctorFuncTemplate, protoFiller, instanceMethodsCallbackData,
             baseInstanceMethodsCallbackData, treeNode, curPtr);
-    if (!skippedBaseTypes.empty()) {
-        node->SetMissingBaseMethods(isolate, skippedBaseTypes, instanceMethodData, protoFiller);
+
+    if (treeNode->metadata != nullptr && !isInterface) {
+        node->SetInterfaceMethodsFromRuntimeMetadata(isolate, protoFiller, baseFuncTemplate, treeNode);
     }
 
     auto context = isolate->GetCurrentContext();
     auto ctorFunc = ctorFuncTemplate->GetFunction(context).ToLocalChecked();
+
+    if (WrapperLifetimeCanary::Enabled() && !protoFiller.Fields().empty()) {
+        // For the canary write handler, which runs a field's setter itself.
+        auto fieldTableKey = Runtime::GetObjectManager(isolate)->InstanceFieldTableKey();
+        Local<Value> prototype;
+        if (!fieldTableKey.IsEmpty() &&
+            ctorFunc->Get(context, V8StringConstants::GetPrototype(isolate)).ToLocal(&prototype) &&
+            prototype->IsObject()) {
+            auto table = Object::New(isolate, Null(isolate), nullptr, nullptr, 0);
+            for (const auto& [name, fieldData] : protoFiller.Fields()) {
+                (void) table->CreateDataProperty(
+                        context, NewMemberName(isolate, name),
+                        External::New(isolate, fieldData, v8::kExternalPointerTypeTagDefault));
+            }
+            (void) prototype.As<Object>()->SetPrivate(context, fieldTableKey, table);
+        }
+    }
 
     auto origin = Constants::APP_ROOT_FOLDER_PATH + node->m_name;
 
@@ -1127,6 +1498,11 @@ Local<FunctionTemplate> MetadataNode::GetConstructorFunctionTemplate(Isolate* is
 }
 
 Local<Function> MetadataNode::GetConstructorFunction(Isolate* isolate) {
+    auto cache = GetMetadataNodeCache(isolate);
+    auto itFound = cache->CtorFunctions.find(this);
+    if (itFound != cache->CtorFunctions.end()) {
+        return Local<Function>::New(isolate, *itFound->second);
+    }
     GetConstructorFunctionTemplate(isolate, m_treeNode);
     auto ctorFunc = Local<Function>::New(isolate, *GetPersistentConstructorFunction(isolate));
 
@@ -1147,17 +1523,37 @@ Persistent<Function>* MetadataNode::GetPersistentConstructorFunction(Isolate* is
 
 MetadataNode::TypeMetadata* MetadataNode::GetTypeMetadata(Isolate* isolate, const Local<Function>& value) {
     Local<Value> hiddenVal;
-    V8GetPrivateValue(isolate, value, String::NewFromUtf8(isolate, "typemetadata").ToLocalChecked(), hiddenVal);
+    V8GetPrivateValue(isolate, value, V8StringConstants::GetTypeMetadataPrivate(isolate), hiddenVal);
+    if (hiddenVal.IsEmpty() || !hiddenVal->IsExternal()) {
+        return nullptr;
+    }
 
     auto data = reinterpret_cast<TypeMetadata*>(hiddenVal.As<External>()->Value(v8::kExternalPointerTypeTagDefault));
     return data;
 }
 
 void MetadataNode::SetTypeMetadata(Isolate* isolate, Local<Function> value, TypeMetadata* data) {
-    V8SetPrivateValue(isolate, value, String::NewFromUtf8(isolate, "typemetadata").ToLocalChecked(),  External::New(isolate, data, v8::kExternalPointerTypeTagDefault));
+    V8SetPrivateValue(isolate, value, V8StringConstants::GetTypeMetadataPrivate(isolate), External::New(isolate, data, v8::kExternalPointerTypeTagDefault));
+}
+
+MetadataNode::InstanceData& MetadataNode::GetInstanceData(Isolate* isolate) {
+    auto cache = GetMetadataNodeCache(isolate);
+    auto& data = cache->Instances[this];
+    if (data.metadata == nullptr) {
+        data.metadata = new Persistent<External>(isolate, External::New(isolate, this, v8::kExternalPointerTypeTagDefault));
+    }
+    return data;
 }
 
 MetadataNode* MetadataNode::GetInstanceMetadata(Isolate* isolate, const Local<Object>& value) {
+    if (ObjectManager::HasMetadataField(value)) {
+        auto field = value->GetInternalField(static_cast<int>(ObjectManager::MetadataNodeKeys::Metadata)).As<Value>();
+        if (!field->IsExternal()) {
+            return nullptr;
+        }
+        return static_cast<MetadataNode*>(field.As<External>()->Value(v8::kExternalPointerTypeTagDefault));
+    }
+
     MetadataNode* node = nullptr;
     auto cache = GetMetadataNodeCache(isolate);
     auto key = Local<String>::New(isolate, *cache->MetadataKey);
@@ -1172,6 +1568,14 @@ MetadataNode* MetadataNode::GetInstanceMetadata(Isolate* isolate, const Local<Ob
 }
 
 void MetadataNode::SetInstanceMetadata(Isolate* isolate, Local<Object> object, MetadataNode* node) {
+    if (ObjectManager::HasMetadataField(object)) {
+        // node is null for `super` read through an object that is not a Java instance.
+        Local<Data> metadata = node == nullptr ? Local<Data>(Undefined(isolate))
+                                               : node->GetInstanceData(isolate).metadata->Get(isolate);
+        object->SetInternalField(static_cast<int>(ObjectManager::MetadataNodeKeys::Metadata), metadata);
+        return;
+    }
+
     auto cache = GetMetadataNodeCache(isolate);
     auto key = Local<String>::New(isolate, *cache->MetadataKey);
     V8SetPrivateValue(isolate, object, key, External::New(isolate, node, v8::kExternalPointerTypeTagDefault));
@@ -1196,13 +1600,15 @@ void MetadataNode::ExtendedClassConstructorCallback(const v8::FunctionCallbackIn
 
         SetInstanceMetadata(isolate, thiz, extData->node);
         thiz->SetInternalField(static_cast<int>(ObjectManager::MetadataNodeKeys::CallSuper), True(isolate));
-        V8SetPrivateValue(isolate, thiz, V8StringConstants::GetImplementationObject(isolate), implementationObject);
+        V8SetPrivateValue(isolate, thiz, V8StringConstants::GetImplementationObjectPrivate(isolate), implementationObject);
 
         ArgsWrapper argWrapper(info, ArgType::Class);
 
-        string fullClassName = extData->fullClassName;
-
-        bool success = CallbackHandlers::RegisterInstance(isolate, thiz, fullClassName, argWrapper, implementationObject, false, extData->node->m_name);
+        bool success = CallbackHandlers::RegisterInstance(isolate, thiz, extData->fullClassName, argWrapper, implementationObject, false, extData->node->m_name, extData->defaultOverrides,
+                                                          extData->contentMemberNames ? &*extData->contentMemberNames : nullptr,
+                                                          &extData->resolvedClass,
+                                                          &extData->instanceTemplate,
+                                                          extData->dispatchOverrides);
     } catch (NativeScriptException& e) {
         e.ReThrowToV8();
     } catch (std::exception e) {
@@ -1239,7 +1645,7 @@ void MetadataNode::InterfaceConstructorCallback(const v8::FunctionCallbackInfo<v
             if (!info[0]->IsObject()) {
                 throw NativeScriptException(string("First argument must be implementation object"));
             }
-            implementationObject = info[0]->ToObject(context).ToLocalChecked();
+            implementationObject = ResolveImplementationObject(isolate, info[0].As<Object>());
         } else if (info.Length() == 2) {
             if (!info[0]->IsString()) {
                 throw NativeScriptException(string("First argument must be string"));
@@ -1249,12 +1655,17 @@ void MetadataNode::InterfaceConstructorCallback(const v8::FunctionCallbackInfo<v
             }
 
             v8ExtendName = info[0]->ToString(context).ToLocalChecked();
-            implementationObject = info[1]->ToObject(context).ToLocalChecked();
+            implementationObject = ResolveImplementationObject(isolate, info[1].As<Object>());
         } else {
             throw NativeScriptException(string("Invalid number of arguments"));
         }
 
-        auto className = node->m_implType;
+        uint64_t defaultOverrides = node->GetDefaultOverrides(isolate, implementationObject);
+        std::string overridingClassName;
+        if (defaultOverrides != 0) {
+            overridingClassName = node->m_implType + DEFAULT_OVERRIDING_SUFFIX;
+        }
+        const auto& className = defaultOverrides != 0 ? overridingClassName : node->m_implType;
         SetInstanceMetadata(isolate, thiz, node);
 
         //@@@ Refactor
@@ -1262,11 +1673,15 @@ void MetadataNode::InterfaceConstructorCallback(const v8::FunctionCallbackInfo<v
 
         implementationObject->SetPrototype(context, thiz->GetPrototype());
         thiz->SetPrototype(context, implementationObject);
-        V8SetPrivateValue(isolate, thiz, V8StringConstants::GetImplementationObject(isolate), implementationObject);
+        V8SetPrivateValue(isolate, thiz, V8StringConstants::GetImplementationObjectPrivate(isolate), implementationObject);
 
         ArgsWrapper argWrapper(info, ArgType::Interface);
 
-        auto success = CallbackHandlers::RegisterInstance(isolate, thiz, className, argWrapper, implementationObject, true);
+        auto success = CallbackHandlers::RegisterInstance(isolate, thiz, className, argWrapper, implementationObject, true, std::string(), defaultOverrides,
+                                                          nullptr, nullptr,
+                                                          WrapperLifetimeCanary::Enabled()
+                                                              ? node->GetInstanceTemplate(isolate, node->GetInstanceData(isolate))
+                                                              : nullptr);
 
         if (frame.check()) {
             frame.log("Interface constructor: " + node->m_name);
@@ -1294,15 +1709,12 @@ void MetadataNode::ClassConstructorCallback(const v8::FunctionCallbackInfo<v8::V
         auto isolate = info.GetIsolate();
         auto node = reinterpret_cast<MetadataNode*>(info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
 
-        string extendName;
-        auto className = node->m_name;
-
         SetInstanceMetadata(isolate, thiz, node);
 
         ArgsWrapper argWrapper(info, ArgType::Class);
 
-        string fullClassName = CreateFullClassName(className, extendName);
-        bool success = CallbackHandlers::RegisterInstance(isolate, thiz, fullClassName, argWrapper, Local<Object>(), false, className);
+        const auto& className = node->m_name;
+        bool success = CallbackHandlers::RegisterInstance(isolate, thiz, className, argWrapper, Local<Object>(), false, className);
     } catch (NativeScriptException& e) {
         e.ReThrowToV8();
     } catch (std::exception e) {
@@ -1322,8 +1734,8 @@ void MetadataNode::MethodCallback(const v8::FunctionCallbackInfo<v8::Value>& inf
 
         auto e = info.Data().As<External>();
 
-        auto callbackData = reinterpret_cast<MethodCallbackData*>(e->Value(v8::kExternalPointerTypeTagDefault));
         auto initialCallbackData = reinterpret_cast<MethodCallbackData*>(e->Value(v8::kExternalPointerTypeTagDefault));
+        auto callbackData = initialCallbackData;
 
         // Number of arguments the method is invoked with
         int argLength = info.Length();
@@ -1360,16 +1772,17 @@ void MetadataNode::MethodCallback(const v8::FunctionCallbackInfo<v8::Value>& inf
             }
         }
 
-        auto thiz = info.This();
+        auto thiz = ResolveProxyReceiver(info.GetIsolate(), info.This(),
+                                         "call Java method", methodName, !first.isStatic);
 
         auto isSuper = false;
-        if (!first.isStatic) {
+        if (!first.isStatic && ObjectManager::IsJsRuntimeObject(thiz)) {
             auto superValue = thiz->GetInternalField(static_cast<int>(ObjectManager::MetadataNodeKeys::CallSuper)).As<Value>();
             isSuper = !superValue.IsEmpty() && superValue->IsTrue();
         }
 
         if ((argLength == 0) && (methodName == V8StringConstants::VALUE_OF)) {
-            info.GetReturnValue().Set(thiz);
+            info.GetReturnValue().Set(info.This());
         } else {
             bool isFromInterface = initialCallbackData->node->IsNodeTypeInterface();
             CallbackHandlers::CallJavaMethod(thiz, *className, methodName, entry, isFromInterface, first.isStatic, isSuper, info);
@@ -1393,9 +1806,9 @@ Intercepted MetadataNode::ArrayIndexedPropertyGetterCallback(uint32_t index, con
         auto isolate = info.GetIsolate();
         auto context = isolate->GetCurrentContext();
 
-        auto node = GetNodeFromHandle(thiz);
+        auto node = GetNodeFromHandle(isolate, thiz);
 
-        auto element = CallbackHandlers::GetArrayElement(context, thiz, index, node->m_name);
+        auto element = CallbackHandlers::GetArrayElement(isolate, context, thiz, index, node->m_name);
 
         info.GetReturnValue().Set(element);
     } catch (NativeScriptException& e) {
@@ -1418,9 +1831,9 @@ Intercepted MetadataNode::ArrayIndexedPropertySetterCallback(uint32_t index, Loc
         auto isolate = info.GetIsolate();
         auto context = isolate->GetCurrentContext();
 
-        auto node = GetNodeFromHandle(thiz);
+        auto node = GetNodeFromHandle(isolate, thiz);
 
-        CallbackHandlers::SetArrayElement(context, thiz, index, node->m_name, value);
+        CallbackHandlers::SetArrayElement(isolate, context, thiz, index, node->m_name, value);
     } catch (NativeScriptException& e) {
         e.ReThrowToV8();
     } catch (std::exception e) {
@@ -1445,14 +1858,14 @@ Local<Object> MetadataNode::GetImplementationObject(Isolate* isolate, const Loca
     Local<Object> implementationObject;
 
     Local<Value> hiddenVal;
-    V8GetPrivateValue(isolate, object, V8StringConstants::GetImplementationObject(isolate), hiddenVal);
+    V8GetPrivateValue(isolate, object, V8StringConstants::GetImplementationObjectPrivate(isolate), hiddenVal);
     implementationObject = hiddenVal.As<Object>();
 
     if (!implementationObject.IsEmpty()) {
         return implementationObject;
     }
 
-    auto context = object->GetCreationContext(isolate).ToLocalChecked();
+    auto context = GetCreationContextOrCurrent(isolate, object);
     if (object->HasOwnProperty(context, V8StringConstants::GetIsPrototypeImplementationObject(isolate)).ToChecked()) {
         auto v8Prototype = V8StringConstants::GetPrototype(isolate);
         auto maybeHasOwnProperty = object->HasOwnProperty(context, v8Prototype);
@@ -1588,6 +2001,79 @@ void MetadataNode::PackageGetterCallback(Local<Name> property, const PropertyCal
     }
 }
 
+// SimpleNameChar of the dex 035 format the proxy generator writes. Later formats add only
+// space characters, which no Java identifier can contain either.
+static bool IsDexSimpleNameChar(uint32_t c) {
+    if (c < 0x80) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '$' || c == '-' || c == '_';
+    }
+    return (c >= 0xA1 && c <= 0x1FFF) || (c >= 0x2010 && c <= 0x2027) ||
+           (c >= 0x2030 && c <= 0xD7FF) || (c >= 0xE000 && c <= 0xFFEF) ||
+           (c >= 0x10000 && c <= 0x10FFFF);
+}
+
+// Rejects only names no class can have. A part that is a dex name but not a Java
+// identifier still generates at runtime; the static binding generator cannot compile it.
+static void ValidateDottedExtendName(const string& name) {
+    bool isJavaName = true;
+    size_t partStart = 0;
+    while (true) {
+        // ClassResolver reads '/' as '.'.
+        size_t partEnd = name.find_first_of("./", partStart);
+        if (partEnd == string::npos) {
+            partEnd = name.size();
+        }
+        if (partEnd == partStart) {
+            throw NativeScriptException("Invalid extend() name \"" + name + "\": a class name cannot have an empty part between dots.");
+        }
+
+        string part = name.substr(partStart, partEnd - partStart);
+        for (size_t i = 0; i < part.size();) {
+            unsigned char lead = part[i];
+            uint32_t c;
+            size_t length;
+            if (lead < 0x80) {
+                c = lead;
+                length = 1;
+            } else if ((lead & 0xE0) == 0xC0) {
+                c = lead & 0x1F;
+                length = 2;
+            } else if ((lead & 0xF0) == 0xE0) {
+                c = lead & 0x0F;
+                length = 3;
+            } else {
+                c = lead & 0x07;
+                length = 4;
+            }
+            for (size_t k = 1; k < length && i + k < part.size(); k++) {
+                c = (c << 6) | (static_cast<unsigned char>(part[i + k]) & 0x3F);
+            }
+            if (!IsDexSimpleNameChar(c)) {
+                char codePoint[16];
+                snprintf(codePoint, sizeof(codePoint), "U+%04X", c);
+                throw NativeScriptException("Invalid extend() name \"" + name + "\": \"" + part + "\" contains a character a class name cannot contain (" + codePoint + ").");
+            }
+            i += length;
+        }
+
+        if ((part[0] >= '0' && part[0] <= '9') || part.find('-') != string::npos) {
+            isJavaName = false;
+        }
+
+        if (partEnd == name.size()) {
+            break;
+        }
+        partStart = partEnd + 1;
+    }
+
+    if (!isJavaName) {
+        __android_log_print(ANDROID_LOG_WARN, "JS",
+                            "extend() name \"%s\" is not a Java class name (a part starts with a digit or contains '-'). The static binding generator cannot compile it, so the class is only ever generated at runtime.",
+                            name.c_str());
+    }
+}
+
 bool MetadataNode::ValidateExtendArguments(const FunctionCallbackInfo<Value>& info, bool extendLocationFound, string& extendLocation, v8::Local<v8::String>& extendName, Local<Object>& implementationObject, bool isTypeScriptExtend) {
     auto isolate = info.GetIsolate();
 
@@ -1674,6 +2160,57 @@ string MetadataNode::CreateFullClassName(const std::string& className, const std
     return fullClassName;
 }
 
+void MetadataNode::InitContentKeyedBindings(const vector<string>& collisions) {
+    static std::once_flag once;
+    std::call_once(once, [&collisions]() {
+        auto bindings = new ContentKeyedBindings();
+        bindings->collisions.insert(collisions.begin(), collisions.end());
+        s_contentKeyedBindings.store(bindings, std::memory_order_release);
+    });
+}
+
+// JS source spells a nested type like a package, `a.B.C`, and the static binding
+// generator reads names from JS source; both separators become '.'.
+static string CanonicalTypeName(string name) {
+    std::replace(name.begin(), name.end(), '/', '.');
+    std::replace(name.begin(), name.end(), '$', '.');
+    return name;
+}
+
+static string JoinSortedUnique(vector<string>& values) {
+    values.erase(std::remove(values.begin(), values.end(), string()), values.end());
+    std::sort(values.begin(), values.end());
+    values.erase(std::unique(values.begin(), values.end()), values.end());
+
+    string joined;
+    for (size_t i = 0; i < values.size(); i++) {
+        if (i > 0) {
+            joined += ",";
+        }
+        joined += values[i];
+    }
+    return joined;
+}
+
+string MetadataNode::CreateContentKey(const string& baseClassName, vector<string> interfaceNames, vector<string> memberNames) {
+    for (auto& interfaceName : interfaceNames) {
+        interfaceName = CanonicalTypeName(interfaceName);
+    }
+
+    string payload = CanonicalTypeName(baseClassName) + "|" + JoinSortedUnique(interfaceNames) + "|" + JoinSortedUnique(memberNames);
+
+    uint64_t hash = 0xcbf29ce484222325ULL;
+    for (unsigned char c : payload) {
+        hash ^= c;
+        hash *= 0x100000001b3ULL;
+    }
+
+    char key[18];
+    snprintf(key, sizeof(key), "h%016llx", static_cast<unsigned long long>(hash));
+    DEBUG_WRITE("CreateContentKey: %s -> %s", payload.c_str(), key);
+    return key;
+}
+
 void MetadataNode::ExtendMethodCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
     tns::instrumentation::Frame frame;
     try {
@@ -1708,6 +2245,9 @@ void MetadataNode::ExtendMethodCallback(const v8::FunctionCallbackInfo<v8::Value
             }
             string strName = ArgConverter::ConvertToString(info[0].As<String>());
             hasDot = strName.find('.') != string::npos;
+            if (hasDot) {
+                ValidateDottedExtendName(strName);
+            }
         } else if (info.Length() == 3) {
             auto context = isolate->GetCurrentContext();
             if (info[2]->IsBoolean() && info[2]->BooleanValue(isolate)) {
@@ -1726,12 +2266,14 @@ void MetadataNode::ExtendMethodCallback(const v8::FunctionCallbackInfo<v8::Value
                 return;
             }
         }
+        implementationObject = ResolveImplementationObject(isolate, implementationObject);
 
         auto node = reinterpret_cast<MetadataNode*>(info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
 
-        DEBUG_WRITE("ExtendsCallMethodHandler: called with %s", ArgConverter::ConvertToString(extendName).c_str());
+        string extendNameString = ArgConverter::ConvertToString(extendName);
+        DEBUG_WRITE("ExtendsCallMethodHandler: called with %s", extendNameString.c_str());
 
-        string extendNameAndLocation = extendLocation + ArgConverter::ConvertToString(extendName);
+        string extendNameAndLocation = extendLocation + extendNameString;
         string fullClassName;
         string baseClassName = node->m_name;
         if (!hasDot) {
@@ -1740,14 +2282,73 @@ void MetadataNode::ExtendMethodCallback(const v8::FunctionCallbackInfo<v8::Value
             fullClassName = ArgConverter::ConvertToString(info[0].As<String>());
         }
 
-        //resolve class (pre-generated or generated runtime from dex generator)
         uint8_t nodeType = s_metadataReader.GetNodeType(node->m_treeNode);
         bool isInterface = s_metadataReader.IsNodeTypeInterface(nodeType);
-        auto clazz = CallbackHandlers::ResolveClass(isolate, baseClassName, fullClassName, implementationObject, isInterface);
+
+        // The call-site name identifies the extend() call within a runtime even when
+        // the Java class is named after its content and shared with other calls.
+        const string siteClassName = fullClassName;
+        auto contentKeyedBindings = s_contentKeyedBindings.load(std::memory_order_acquire);
+        bool contentKeyed = contentKeyedBindings != nullptr && !hasDot && !isInterface;
+        string contentClassName;
+        std::optional<vector<string>> contentMemberNames;
+        auto cache = GetMetadataNodeCache(isolate);
+        if (contentKeyed) {
+            auto cachedData = GetCachedExtendedClassData(isolate, siteClassName);
+            if (cachedData.extendedCtorFunction != nullptr) {
+                info.GetReturnValue().Set(Local<Function>::New(isolate, *cachedData.extendedCtorFunction));
+                return;
+            }
+
+            contentMemberNames = CallbackHandlers::CollectContentMemberNames(isolate, implementationObject);
+            auto contentKey = CreateContentKey(baseClassName, CallbackHandlers::CollectImplementedInterfaceNames(isolate, implementationObject), *contentMemberNames);
+            contentClassName = TNS_PREFIX + CreateFullClassName(baseClassName, extendNameString.empty() ? contentKey : extendNameString + "_" + contentKey);
+
+            // Java finds a named extend's implementation by its class name alone, so a
+            // named content-keyed class belongs to one call site: the generator's
+            // collision list names the ones it saw at more than one, and otherwise
+            // the first call site in this runtime keeps it.
+            bool useSiteClassName = false;
+            if (!extendNameString.empty()) {
+                auto owner = cache->ContentNameOwners.find(contentClassName);
+                useSiteClassName = (owner != cache->ContentNameOwners.end() && owner->second != siteClassName) ||
+                                   contentKeyedBindings->collisions.count(DottedClassName(contentClassName)) > 0;
+            }
+            if (!useSiteClassName) {
+                fullClassName = contentClassName;
+            }
+        }
+
+        // Every instance of the extend shares its implementation object, and so its mask.
+        uint64_t defaultOverrides = 0;
+        // Such an extend gets a class of its own call site rather than the interface's.
+        bool hasImplementedInterfaces = isInterface && !hasDot && CallbackHandlers::HasImplementedInterfaces(isolate, implementationObject);
+        if (isInterface && !hasDot && !hasImplementedInterfaces) {
+            defaultOverrides = node->GetDefaultOverrides(isolate, implementationObject);
+        }
+
+        //resolve class (pre-generated or generated runtime from dex generator)
+        auto clazz = defaultOverrides != 0
+                     ? CallbackHandlers::ResolveClass(isolate, string(), node->m_implType + DEFAULT_OVERRIDING_SUFFIX, Local<Object>(), isInterface)
+                     : CallbackHandlers::ResolveClass(isolate, baseClassName, fullClassName, implementationObject, isInterface,
+                                                      contentMemberNames ? &*contentMemberNames : nullptr, hasDot);
         auto fullExtendedName = CallbackHandlers::ResolveClassName(isolate, clazz);
         DEBUG_WRITE("ExtendsCallMethodHandler: extend full name %s", fullClassName.c_str());
+        if (defaultOverrides != 0 || hasImplementedInterfaces) {
+            // The constructor resolves the class by its own name, which can differ from the
+            // requested one ('$' became '_'), and must get this class, not another one the
+            // runtime would find or generate under that name.
+            JEnv env;
+            auto localClass = static_cast<jclass>(env.NewLocalRef(clazz));
+            env.InsertClassIntoCache(fullExtendedName, localClass);
+        }
 
-        auto cachedData = GetCachedExtendedClassData(isolate, fullExtendedName);
+        // Every anonymous extend of an interface resolves to the interface's one
+        // class, as do content-keyed extends with the same content, so keying
+        // their constructor by that class would hand each call site the
+        // implementation object of the first.
+        const string& extendedCtorKey = ((isInterface && !hasDot) || contentKeyed) ? siteClassName : fullExtendedName;
+        auto cachedData = GetCachedExtendedClassData(isolate, extendedCtorKey);
         if (cachedData.extendedCtorFunction != nullptr) {
             auto cachedExtendedCtorFunc = Local<Function>::New(isolate, *cachedData.extendedCtorFunction);
             info.GetReturnValue().Set(cachedExtendedCtorFunc);
@@ -1760,27 +2361,49 @@ void MetadataNode::ExtendMethodCallback(const v8::FunctionCallbackInfo<v8::Value
         V8GetPrivateValue(isolate, implementationObject, implementationObjectPropertyName, hiddenVal);
         auto implementationObjectProperty = hiddenVal.As<String>();
         if (implementationObjectProperty.IsEmpty()) {
-            //mark the implementationObject as such and set a pointer to it's class node inside it for reuse validation later
-            V8SetPrivateValue(isolate, implementationObject, implementationObjectPropertyName, String::NewFromUtf8(isolate, fullExtendedName.c_str()).ToLocalChecked());
+            // Holds the key of the constructor created for this object, so another call site
+            // can find it again.
+            V8SetPrivateValue(isolate, implementationObject, implementationObjectPropertyName, String::NewFromUtf8(isolate, extendedCtorKey.c_str()).ToLocalChecked());
         } else {
-            string usedClassName = ArgConverter::ConvertToString(implementationObjectProperty);
+            string usedCtorKey = ArgConverter::ConvertToString(implementationObjectProperty);
+            auto used = GetCachedExtendedClassData(isolate, usedCtorKey);
+            string usedClassName = used.extendedCtorFunction != nullptr ? used.extendedName : usedCtorKey;
+            // An object passed to anonymous extends of one interface at several call sites
+            // gets the constructor its first call site created, as all of them share the class.
+            if (isInterface && !hasDot && used.extendedCtorFunction != nullptr && usedClassName == fullExtendedName) {
+                auto usedCtorFunc = Local<Function>::New(isolate, *used.extendedCtorFunction);
+                ExtendedClassCacheData usedData(usedCtorFunc, Local<ObjectTemplate>::New(isolate, *used.instanceTemplate), used.extendedName, used.node);
+                usedData.dispatchOverrides = used.dispatchOverrides;
+                cache->ExtendedCtorFuncCache.emplace(extendedCtorKey, usedData);
+                info.GetReturnValue().Set(usedCtorFunc);
+                return;
+            }
             stringstream s;
             s << "This object is used to extend another class '" << usedClassName << "'";
             throw NativeScriptException(s.str());
         }
 
-        auto cache = GetMetadataNodeCache(isolate);
         auto baseClassCtorFunc = node->GetConstructorFunction(isolate);
-        auto extendData = External::New(isolate, cache->Own<ExtendedClassCallbackData>(node, extendNameAndLocation, implementationObject, fullExtendedName), v8::kExternalPointerTypeTagDefault);
+        auto extendedClassCallbackData = cache->Own<ExtendedClassCallbackData>(node, extendNameAndLocation, implementationObject, fullExtendedName);
+        extendedClassCallbackData->defaultOverrides = defaultOverrides;
+        extendedClassCallbackData->contentMemberNames = std::move(contentMemberNames);
+#ifdef APPLICATION_IN_DEBUG
+        extendedClassCallbackData->dispatchOverrides = cache->Own<DispatchOverrides>(isolate, implementationObject, DottedClassName(fullExtendedName));
+#endif
+        auto extendData = External::New(isolate, extendedClassCallbackData, v8::kExternalPointerTypeTagDefault);
         auto extendFuncTemplate = FunctionTemplate::New(isolate, ExtendedClassConstructorCallback, extendData);
         extendFuncTemplate->InstanceTemplate()->SetInternalFieldCount(static_cast<int>(ObjectManager::MetadataNodeKeys::END));
+        extendedClassCallbackData->instanceTemplate.Reset(isolate, extendFuncTemplate->InstanceTemplate());
+        WrapperLifetimeCanary::ConfigureInstanceTemplate(
+                extendFuncTemplate->InstanceTemplate(), WrapperLifetimeCanary::TemplateKind::kExtended,
+                Runtime::GetObjectManager(isolate));
 
         auto context = isolate->GetCurrentContext();
         auto extendFunc = extendFuncTemplate->GetFunction(context).ToLocalChecked();
         auto prototypeName = V8StringConstants::GetPrototype(isolate);
         implementationObject->SetPrototype(context, baseClassCtorFunc->Get(context, prototypeName).ToLocalChecked());
         auto superGetter =
-            FunctionTemplate::New(isolate, SuperAccessorGetterCallback, implementationObject)
+            NewNonConstructor(isolate, SuperAccessorGetterCallback, implementationObject)
                 ->GetFunction(context).ToLocalChecked();
         implementationObject->SetAccessorProperty(V8StringConstants::GetSuper(isolate), superGetter);
 
@@ -1798,8 +2421,25 @@ void MetadataNode::ExtendMethodCallback(const v8::FunctionCallbackInfo<v8::Value
             s_name2NodeCache.emplace(fullExtendedName, node);
         }
 
-        ExtendedClassCacheData cacheData(extendFunc, fullExtendedName, node);
-        cache->ExtendedCtorFuncCache.emplace(fullExtendedName, cacheData);
+        ExtendedClassCacheData cacheData(extendFunc, extendFuncTemplate->InstanceTemplate(), fullExtendedName, node);
+        cacheData.dispatchOverrides = extendedClassCallbackData->dispatchOverrides;
+        cache->ExtendedCtorFuncCache.emplace(extendedCtorKey, cacheData);
+        // CreateExtendedJSWrapper looks instances created from Java up by their
+        // class name; the first extend of the class keeps serving those. Each
+        // entry needs its own handles: the cache destructor frees them per entry.
+        bool usesContentClassName = contentKeyed && fullClassName == contentClassName;
+        if (extendedCtorKey != fullExtendedName) {
+            if (cache->ExtendedCtorFuncCache.find(fullExtendedName) == cache->ExtendedCtorFuncCache.end()) {
+                ExtendedClassCacheData classData(extendFunc, extendFuncTemplate->InstanceTemplate(), fullExtendedName, node);
+                classData.dispatchOverrides = extendedClassCallbackData->dispatchOverrides;
+                cache->ExtendedCtorFuncCache.emplace(fullExtendedName, classData);
+            } else if (usesContentClassName) {
+                cache->SharedExtendedClasses.emplace(fullExtendedName, false);
+            }
+        }
+        if (usesContentClassName && !extendNameString.empty()) {
+            cache->ContentNameOwners.emplace(contentClassName, siteClassName);
+        }
 
         if (frame.check()) {
             frame.log("Extending: " + node->m_name);
@@ -1855,6 +2495,8 @@ bool MetadataNode::GetExtendLocation(v8::Isolate* isolate, string& extendLocatio
             string srcFileName = ArgConverter::ConvertToString(scriptName);
 
             string fullPathToFile;
+            // ES modules (`.mjs`, and HTTP-loaded modules) have no CommonJS wrapper.
+            bool hasCommonJsPrologue = true;
             if (srcFileName == "<embedded>") {
                 // Corner case, extend call is coming from the heap snapshot script
                 // This is possible for lazily compiled code - e.g. from the body of a function
@@ -1882,6 +2524,7 @@ bool MetadataNode::GetExtendLocation(v8::Isolate* isolate, string& extendLocatio
                 stripPrefix(normalized, "file://");
                 if (normalized.rfind("http://", 0) == 0 ||
                     normalized.rfind("https://", 0) == 0) {
+                    hasCommonJsPrologue = false;
                     size_t schemeEnd = normalized.find("://");
                     size_t pathStart = normalized.find('/', schemeEnd + 3);
                     if (pathStart == string::npos) {
@@ -1906,39 +2549,13 @@ bool MetadataNode::GetExtendLocation(v8::Isolate* isolate, string& extendLocatio
                            s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
                 };
                 if (endsWith(normalized, ".mjs")) {
+                    hasCommonJsPrologue = false;
                     normalized.resize(normalized.size() - 4);
                 } else if (endsWith(normalized, ".js")) {
                     normalized.resize(normalized.size() - 3);
                 }
 
-                fullPathToFile = normalized;
-
-                for (char& ch : fullPathToFile) {
-                    const unsigned char c = static_cast<unsigned char>(ch);
-                    const bool isIdentifierChar =
-                            (c >= 'A' && c <= 'Z') ||
-                            (c >= 'a' && c <= 'z') ||
-                            (c >= '0' && c <= '9') ||
-                            ch == '_';
-                    if (!isIdentifierChar) {
-                        ch = '_';
-                    }
-                }
-
-                std::vector<std::string> pathParts;
-                Util::SplitString(fullPathToFile, "_", pathParts);
-
-                std::string lastPathPart;
-                for (auto it = pathParts.rbegin(); it != pathParts.rend(); ++it) {
-                    if (!it->empty()) {
-                        lastPathPart = *it;
-                        break;
-                    }
-                }
-                if (lastPathPart.empty()) {
-                    lastPathPart = "script";
-                }
-                fullPathToFile = lastPathPart;
+                fullPathToFile = ExtendFileIdentifier(normalized);
             }
 
             int lineNumber = frame->GetLineNumber();
@@ -1957,7 +2574,7 @@ bool MetadataNode::GetExtendLocation(v8::Isolate* isolate, string& extendLocatio
 
             // Account for the column length offset added by the addition of the Common JS function wrapper
             // See issue https://github.com/NativeScript/android-runtime/issues/975
-            if (lineNumber == 1) {
+            if (lineNumber == 1 && hasCommonJsPrologue) {
                 column = column - ModuleInternal::MODULE_PROLOGUE_LENGTH;
             }
 
@@ -1969,8 +2586,12 @@ bool MetadataNode::GetExtendLocation(v8::Isolate* isolate, string& extendLocatio
     return true;
 }
 
-MetadataNode* MetadataNode::GetNodeFromHandle(const Local<Object>& value) {
-    auto node = GetInstanceMetadata(Isolate::GetCurrent(), value);
+MetadataNode* MetadataNode::GetNodeFromHandle(Isolate* isolate, const Local<Object>& value) {
+    auto target = ObjectManager::UnwrapProxy(value);
+    if (!target->IsObject()) {
+        return nullptr;
+    }
+    auto node = GetInstanceMetadata(isolate, target.As<Object>());
     return node;
 }
 
@@ -1988,13 +2609,7 @@ MetadataEntry MetadataNode::GetChildMetadataForPackage(MetadataNode *node, const
             child.type = static_cast<NodeType>(s_metadataReader.GetNodeType(treeNodeChild));
 
             if (s_metadataReader.IsNodeTypeInterface((uint8_t) child.type)) {
-                bool isPrefix;
-                string declaringType = s_metadataReader.ReadInterfaceImplementationTypeName(
-                        treeNodeChild, isPrefix);
-                child.declaringType = isPrefix
-                                      ? (declaringType +
-                                         s_metadataReader.ReadTypeName(child.treeNode))
-                                      : declaringType;
+                child.declaringType = TNS_PREFIX + s_metadataReader.ReadTypeName(child.treeNode);
             }
         }
     }
@@ -2002,10 +2617,55 @@ MetadataEntry MetadataNode::GetChildMetadataForPackage(MetadataNode *node, const
     return child;
 }
 
-void MetadataNode::BuildMetadata(const string& filesPath) {
-    timeval time1;
-    gettimeofday(&time1, nullptr);
+namespace {
+    struct MappedMetadataFile {
+        uint8_t* data;
+        size_t length;
+    };
 
+    /*
+     * Maps one of the metadata files read-only rather than reading it into the
+     * heap. Its pages are the file's own, clean ones, which the system can drop
+     * under memory pressure and load again, where a heap copy is private memory.
+     *
+     * The whole file is read ahead and mapped up front. Left to fault in on
+     * first touch, that cost and its variance land on the first access of each
+     * class. Populated without the read-ahead, the pages arrive one read-ahead
+     * window at a time and a cold start takes longer than a plain read.
+     *
+     * The extractor replaces these files by renaming a new one over them, never
+     * by writing in place, so a mapping keeps the contents it was made from.
+     */
+    MappedMetadataFile MapMetadataFile(const string& dir, const char* name) {
+        string path = dir + "/" + name;
+
+        void* data = MAP_FAILED;
+        struct stat info{};
+        int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            if (fstat(fd, &info) == 0 && info.st_size > 0) {
+                posix_fadvise(fd, 0, info.st_size, POSIX_FADV_WILLNEED);
+                data = mmap(nullptr, static_cast<size_t>(info.st_size), PROT_READ,
+                            MAP_PRIVATE | MAP_POPULATE, fd, 0);
+            }
+            int error = errno;
+            close(fd);
+            errno = error;
+        }
+
+        if (data == MAP_FAILED) {
+            stringstream ss;
+            ss << "metadata file (" << name << ") couldn't be opened! (Error: ";
+            ss << errno;
+            ss << ") ";
+            throw NativeScriptException(ss.str());
+        }
+
+        return {static_cast<uint8_t*>(data), static_cast<size_t>(info.st_size)};
+    }
+}
+
+void MetadataNode::BuildMetadata(const string& filesPath) {
     string baseDir = filesPath;
     baseDir.append("/metadata");
 
@@ -2043,83 +2703,17 @@ void MetadataNode::BuildMetadata(const string& filesPath) {
         }
     }
 
-    string nodesFile = baseDir + "/treeNodeStream.dat";
-    string namesFile = baseDir + "/treeStringsStream.dat";
-    string valuesFile = baseDir + "/treeValueStream.dat";
+    auto nodes = MapMetadataFile(baseDir, "treeNodeStream.dat");
+    auto names = MapMetadataFile(baseDir, "treeStringsStream.dat");
+    auto values = MapMetadataFile(baseDir, "treeValueStream.dat");
 
-    FILE* f = fopen(nodesFile.c_str(), "rb");
-    if (f == nullptr) {
-        stringstream ss;
-        ss << "metadata file (treeNodeStream.dat) couldn't be opened! (Error: ";
-        ss << errno;
-        ss << ") ";
+    DEBUG_WRITE("lenNodes=%zu, lenNames=%zu, lenValues=%zu", nodes.length, names.length, values.length);
 
-        throw NativeScriptException(ss.str());
-    }
-    fseek(f, 0, SEEK_END);
-    int lenNodes = ftell(f);
-    if (lenNodes < 0 ||
-        (static_cast<size_t>(lenNodes) % sizeof(MetadataTreeNodeRawData)) != 0) {
-        fclose(f);
-        stringstream ss;
-        ss << "Metadata file " << nodesFile << " is " << lenNodes
-           << " bytes, which is not a whole number of "
-           << sizeof(MetadataTreeNodeRawData)
-           << "-byte records. The metadata is truncated or corrupt.";
-        throw NativeScriptException(ss.str());
-    }
-    char* nodes = new char[lenNodes];
-    rewind(f);
-    fread(nodes, 1, lenNodes, f);
-    fclose(f);
+    BuildMetadata(nodes.length, nodes.data, names.length, names.data, values.length, values.data);
 
-    const int _512KB = 524288;
-
-    f = fopen(namesFile.c_str(), "rb");
-    if (f == nullptr) {
-        stringstream ss;
-        ss << "metadata file (treeStringsStream.dat) couldn't be opened! (Error: ";
-        ss << errno;
-        ss << ") ";
-        throw NativeScriptException(ss.str());
-    }
-    fseek(f, 0, SEEK_END);
-    int lenNames = ftell(f);
-    char* names = new char[lenNames + _512KB];
-    rewind(f);
-    fread(names, 1, lenNames, f);
-    fclose(f);
-
-    f = fopen(valuesFile.c_str(), "rb");
-    if (f == nullptr) {
-        stringstream ss;
-        ss << "metadata file (treeValueStream.dat) couldn't be opened! (Error: ";
-        ss << errno;
-        ss << ") ";
-        throw NativeScriptException(ss.str());
-    }
-    fseek(f, 0, SEEK_END);
-    int lenValues = ftell(f);
-    char* values = new char[lenValues + _512KB];
-    rewind(f);
-    fread(values, 1, lenValues, f);
-    fclose(f);
-
-    timeval time2;
-    gettimeofday(&time2, nullptr);
-
-    DEBUG_WRITE("lenNodes=%d, lenNames=%d, lenValues=%d", lenNodes, lenNames, lenValues);
-
-    long millis1 = (time1.tv_sec * 1000) + (time1.tv_usec / 1000);
-    long millis2 = (time2.tv_sec * 1000) + (time2.tv_usec / 1000);
-
-    DEBUG_WRITE("time=%ld", (millis2 - millis1));
-
-    BuildMetadata(lenNodes, reinterpret_cast<uint8_t*>(nodes), lenNames, reinterpret_cast<uint8_t*>(names), lenValues, reinterpret_cast<uint8_t*>(values));
-
-    delete[] nodes;
-    //delete[] names;
-    //delete[] values;
+    // The tree is built from the nodes; the names and the values stay mapped for
+    // the life of the process.
+    munmap(nodes.data, nodes.length);
 }
 
 void MetadataNode::BuildMetadata(uint32_t nodesLength, uint8_t* nodeData, uint32_t nameLength, uint8_t* nameData, uint32_t valueLength, uint8_t* valueData) {
@@ -2236,7 +2830,7 @@ Local<Function> MetadataNode::Wrap(Isolate* isolate, const Local<Function>& func
     return ret;
 }
 
-bool MetadataNode::CheckClassHierarchy(JEnv& env, jclass currentClass, MetadataTreeNode* curentTreeNode, MetadataTreeNode* baseTreeNode, std::vector<MetadataTreeNode*>& skippedBaseTypes) {
+bool MetadataNode::CheckClassHierarchy(JEnv& env, jclass currentClass, MetadataTreeNode* curentTreeNode, MetadataTreeNode* baseTreeNode) {
     auto shouldSkipBaseClass = false;
     if ((currentClass != nullptr) && (baseTreeNode != curentTreeNode) && (baseTreeNode != nullptr) &&
             (baseTreeNode->offsetValue > 0)) {
@@ -2244,75 +2838,10 @@ bool MetadataNode::CheckClassHierarchy(JEnv& env, jclass currentClass, MetadataT
         auto baseClass = env.FindClass(baseNode->m_name);
         if (baseClass != nullptr) {
             auto isBaseClass = env.IsAssignableFrom(currentClass, baseClass) == JNI_TRUE;
-            if (!isBaseClass) {
-                skippedBaseTypes.push_back(baseTreeNode);
-                shouldSkipBaseClass = true;
-            }
+            shouldSkipBaseClass = !isBaseClass;
         }
     }
     return shouldSkipBaseClass;
-}
-
-/*
- * This method handles scenrios like Bundle/BaseBundle class hierarchy change in API level 21.
- * See https://github.com/NativeScript/android-runtime/issues/628
- */
-void MetadataNode::SetMissingBaseMethods(
-        Isolate* isolate, const vector<MetadataTreeNode*>& skippedBaseTypes,
-        const vector<MethodCallbackData*>& instanceMethodData,
-        PrototypeTemplateFiller& protoFiller) {
-    auto cache = GetMetadataNodeCache(isolate);
-    for (auto treeNode: skippedBaseTypes) {
-        uint8_t* curPtr = s_metadataReader.GetValueData() + treeNode->offsetValue + 1;
-
-        auto nodeType = s_metadataReader.GetNodeType(treeNode);
-
-        auto curType = s_metadataReader.ReadTypeName(treeNode);
-
-        curPtr += sizeof(uint16_t /* baseClassId */);
-
-        if (s_metadataReader.IsNodeTypeInterface(nodeType)) {
-            curPtr += sizeof(uint8_t) + sizeof(uint32_t);
-        }
-
-        //get candidates from instance methods metadata
-        auto instanceMethodCount = *reinterpret_cast<uint16_t*>(curPtr);
-        curPtr += sizeof(uint16_t);
-        MethodCallbackData* callbackData = nullptr;
-
-        for (auto i = 0; i < instanceMethodCount; i++) {
-            auto entry = MetadataReader::ReadInstanceMethodEntry(&curPtr);
-
-            auto isConstructor = entry.getName() == "<init>";
-            if (isConstructor) {
-                continue;
-            }
-
-            for (auto data: instanceMethodData) {
-                if (data->candidates.front().getName() == entry.getName()) {
-                    callbackData = data;
-                    break;
-                }
-            }
-
-            if (callbackData == nullptr) {
-                callbackData = cache->Own<MethodCallbackData>(this);
-                protoFiller.FillPrototypeMethod(isolate, entry.getName(), callbackData);
-            }
-
-            bool foundSameSig = false;
-            for (auto &m: callbackData->candidates) {
-                foundSameSig = m.sig == entry.getSig();
-                if (foundSameSig) {
-                    break;
-                }
-            }
-
-            if (!foundSameSig) {
-                callbackData->candidates.push_back(std::move(entry));
-            }
-        }
-    }
 }
 
 void MetadataNode::RegisterSymbolHasInstanceCallback(Isolate* isolate, MetadataEntry& entry, Local<Value> interface) {
@@ -2328,7 +2857,7 @@ void MetadataNode::RegisterSymbolHasInstanceCallback(Isolate* isolate, MetadataE
     }
 
     auto extData = External::New(isolate, clazz, v8::kExternalPointerTypeTagDefault);
-    auto hasInstanceTemplate = FunctionTemplate::New(isolate, MetadataNode::SymbolHasInstanceCallback, extData);
+    auto hasInstanceTemplate = NewNonConstructor(isolate, MetadataNode::SymbolHasInstanceCallback, extData);
     auto context = isolate->GetCurrentContext();
     auto hasInstanceFunc = hasInstanceTemplate->GetFunction(context).ToLocalChecked();
     PropertyDescriptor descriptor(hasInstanceFunc, false);
@@ -2337,37 +2866,48 @@ void MetadataNode::RegisterSymbolHasInstanceCallback(Isolate* isolate, MetadataE
 }
 
 void MetadataNode::SymbolHasInstanceCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
-    auto length = info.Length();
-    if (length != 1) {
-        throw NativeScriptException(string("Symbol.hasInstance must take exactly 1 argument"));
+    try {
+        auto length = info.Length();
+        if (length != 1) {
+            throw NativeScriptException(string("Symbol.hasInstance must take exactly 1 argument"));
+        }
+
+        auto arg = info[0];
+        if (!arg->IsObject()) {
+            info.GetReturnValue().Set(false);
+            return;
+        }
+
+        auto clazz = reinterpret_cast<jclass>(info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
+
+        auto isolate = info.GetIsolate();
+        auto runtime = Runtime::GetRuntime(isolate);
+
+        auto objectManager = runtime->GetObjectManager();
+        auto obj = objectManager->GetJavaObjectByJsObject(arg.As<Object>());
+
+        if (obj.IsNull()) {
+            // Couldn't find a corresponding java instance counterpart. This could happen
+            // if the "instanceof" operator is invoked on a pure javascript instance
+            info.GetReturnValue().Set(false);
+            return;
+        }
+
+        JEnv env;
+        auto isInstanceOf = env.IsInstanceOf(obj, clazz);
+
+        info.GetReturnValue().Set(isInstanceOf);
+    } catch (NativeScriptException& e) {
+        e.ReThrowToV8();
+    } catch (std::exception e) {
+        stringstream ss;
+        ss << "Error: c++ exception: " << e.what() << endl;
+        NativeScriptException nsEx(ss.str());
+        nsEx.ReThrowToV8();
+    } catch (...) {
+        NativeScriptException nsEx(std::string("Error: c++ exception!"));
+        nsEx.ReThrowToV8();
     }
-
-    auto arg = info[0];
-    if (arg->IsNullOrUndefined()) {
-        info.GetReturnValue().Set(false);
-        return;
-    }
-
-    auto clazz = reinterpret_cast<jclass>(info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
-
-    auto isolate = info.GetIsolate();
-    auto context = isolate->GetCurrentContext();
-    auto runtime = Runtime::GetRuntime(isolate);
-
-    auto objectManager = runtime->GetObjectManager();
-    auto obj = objectManager->GetJavaObjectByJsObject(arg->ToObject(context).ToLocalChecked());
-
-    if (obj.IsNull()) {
-        // Couldn't find a corresponding java instance counterpart. This could happen
-        // if the "instanceof" operator is invoked on a pure javascript instance
-        info.GetReturnValue().Set(false);
-        return;
-    }
-
-    JEnv env;
-    auto isInstanceOf = env.IsInstanceOf(obj, clazz);
-
-    info.GetReturnValue().Set(isInstanceOf);
 }
 
 std::string MetadataNode::GetJniClassName(MetadataEntry& entry) {
@@ -2388,10 +2928,82 @@ std::string MetadataNode::GetJniClassName(MetadataEntry& entry) {
     return fullClassName;
 }
 
-MetadataReader* MetadataNode::getMetadataReader() {
-    return &MetadataNode::s_metadataReader;
+const MetadataNode::DefaultMethodNames* MetadataNode::LoadDefaultMethodNames() {
+    static const DefaultMethodNames none;
+
+    const DefaultMethodNames* loaded = &none;
+    auto names = CallbackHandlers::GetDefaultMethodNames(m_name);
+    if (!names.empty()) {
+        if (names.size() > 64) {
+            names.resize(64);
+        }
+        loaded = new DefaultMethodNames{std::move(names)};
+    }
+
+    const DefaultMethodNames* published = nullptr;
+    if (!m_defaultMethodNames.compare_exchange_strong(published, loaded, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        if (loaded != &none) {
+            delete loaded;
+        }
+        return published;
+    }
+    return loaded;
 }
 
+uint64_t MetadataNode::GetDefaultOverrides(Isolate* isolate, const Local<Object>& implementationObject) {
+    auto defaults = m_defaultMethodNames.load(std::memory_order_acquire);
+    if (defaults == nullptr) {
+        defaults = LoadDefaultMethodNames();
+    }
+    if (defaults->names.empty()) {
+        return 0;
+    }
+
+    auto& keys = GetMetadataNodeCache(isolate)->DefaultMethodNameKeys[this];
+    if (keys.empty()) {
+        keys.reserve(defaults->names.size());
+        for (const auto& name : defaults->names) {
+            keys.emplace_back(isolate, String::NewFromUtf8(isolate, name.c_str(), NewStringType::kInternalized).ToLocalChecked());
+        }
+    }
+
+    auto context = isolate->GetCurrentContext();
+    TryCatch tc(isolate);
+    uint64_t mask = 0;
+    Local<String> getKey;
+    Local<String> setKey;
+    Local<String> valueKey;
+    for (size_t bit = 0; bit < keys.size(); bit++) {
+        auto key = keys[bit].Get(isolate);
+        if (!implementationObject->HasOwnProperty(context, key).FromMaybe(false)) {
+            continue;
+        }
+
+        Local<Value> descriptor;
+        if (!implementationObject->GetOwnPropertyDescriptor(context, key).ToLocal(&descriptor) || !descriptor->IsObject()) {
+            continue;
+        }
+        if (getKey.IsEmpty()) {
+            getKey = String::NewFromUtf8Literal(isolate, "get");
+            setKey = String::NewFromUtf8Literal(isolate, "set");
+            valueKey = String::NewFromUtf8Literal(isolate, "value");
+        }
+        auto fields = descriptor.As<Object>();
+        Local<Value> value;
+        bool isAccessor = fields->HasOwnProperty(context, getKey).FromMaybe(false) || fields->HasOwnProperty(context, setKey).FromMaybe(false);
+        if (isAccessor || (fields->Get(context, valueKey).ToLocal(&value) && value->IsFunction())) {
+            mask |= uint64_t{1} << bit;
+        }
+    }
+
+    // Only a Proxy implementation object can throw here, from one of its traps.
+    if (tc.HasCaught()) {
+        throw NativeScriptException(tc, "Could not read the properties of the implementation object");
+    }
+    return mask;
+}
+
+const char* const MetadataNode::DEFAULT_OVERRIDING_SUFFIX = "-defaults";
 string MetadataNode::TNS_PREFIX = "com/tns/gen/";
 MetadataReader MetadataNode::s_metadataReader;
 robin_hood::unordered_map<std::string, MetadataNode*> MetadataNode::s_name2NodeCache;
@@ -2399,4 +3011,5 @@ robin_hood::unordered_map<std::string, MetadataTreeNode*> MetadataNode::s_name2T
 robin_hood::unordered_map<MetadataTreeNode*, MetadataNode*> MetadataNode::s_treeNode2NodeCache;
 std::mutex MetadataNode::s_nodeCacheMutex;
 std::atomic<bool> MetadataNode::s_profilerEnabled{false};
+std::atomic<const MetadataNode::ContentKeyedBindings*> MetadataNode::s_contentKeyedBindings{nullptr};
 

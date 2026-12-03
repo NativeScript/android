@@ -13,19 +13,36 @@ if (CCACHE_FOUND AND (USE_CCACHE))
     set_property(GLOBAL PROPERTY RULE_LAUNCH_LINK ccache)
 endif (CCACHE_FOUND AND (USE_CCACHE))
 
+# Benchmark builds only (tools/perf): BenchVariant.h reads debug.ns.benchvariant
+# at load time so one APK can carry every label of an A/B. Never enable it for a
+# build that ships.
+option(NS_BENCH_VARIANTS "Read the run-time benchmark variant from debug.ns.benchvariant" OFF)
+if (NS_BENCH_VARIANTS)
+    MESSAGE(STATUS "## NS_BENCH_VARIANTS is ON: benchmark build, do not ship")
+    add_definitions(-DNS_BENCH_VARIANTS)
+endif ()
+
 # Command info: https://cmake.org/cmake/help/v3.4/command/message.html
 # we pass the android_ndk_root from gradle because for some reason
 # "-DANDROID_STL=c++_static" is just not enough for clang++ to find some libraries in the ndk
 MESSAGE(STATUS "## ANDROID_NDK_ROOT: " ${ANDROID_NDK_ROOT})
 
 
-set(COMMON_CMAKE_ARGUMENTS "-std=c++20 -Werror -Wno-unused-result -mstackrealign -fexceptions -fno-builtin-stpcpy -fno-rtti -DV8_31BIT_SMIS_ON_64BIT_ARCH -DV8_31BIT_SMIS_ON_64BIT_ARCH -DV8_ENABLE_REGEXP_INTERPRETER_THREADED_DISPATCH -DV8_EMBEDDED_BUILTINS  -Wno-vla-extension -Wno-deprecated -Wno-vla-cxx-extension")
+# These are appended to CMAKE_CXX_FLAGS, never assigned over it: the NDK toolchain
+# puts its ABI flags there, among them -march=armv7-a and, for x86 below API 24,
+# -mstackrealign.
+set(COMMON_CMAKE_ARGUMENTS "-std=c++20 -Werror -Wno-unused-result -fexceptions -fno-builtin-stpcpy -fno-rtti -DV8_31BIT_SMIS_ON_64BIT_ARCH -DV8_31BIT_SMIS_ON_64BIT_ARCH -DV8_ENABLE_REGEXP_INTERPRETER_THREADED_DISPATCH -DV8_EMBEDDED_BUILTINS  -Wno-vla-extension -Wno-deprecated -Wno-vla-cxx-extension")
 
 
 if("${ANDROID_ABI}" MATCHES "arm64-v8a$" OR "${ANDROID_ABI}" MATCHES "x86_64$")
     # Enable pointer compression on 64 bit platforms
     set(COMMON_CMAKE_ARGUMENTS "${COMMON_CMAKE_ARGUMENTS} -DV8_COMPRESS_POINTERS")
 endif()
+
+# Opts out of the NDK's -fstack-protector-strong and -D_FORTIFY_SOURCE=2 defaults:
+# their checks cost code size and time on the runtime's hot paths. Must follow
+# the NDK flags, so the last -U/-f wins.
+string(APPEND COMMON_CMAKE_ARGUMENTS " -fno-stack-protector -U_FORTIFY_SOURCE")
 
 
 # AOSP has switched to using LLD by default and the NDK will use it by default in the next release.
@@ -49,9 +66,6 @@ endif()
 
 # Command info: https://cmake.org/cmake/help/v3.4/command/include_directories.html
 include_directories(
-        # V8 uses a custom STL compiled with the LIBCPP_ABI_UNSTABLE flag. To maintain the ABI
-        # compatibility we use this same STL headers for building the runtime
-        src/main/cpp/include/libc++
         src/main/cpp
         src/main/cpp/include
         src/main/cpp/v8_inspector
@@ -71,23 +85,34 @@ set(RUNTIME_BUILTIN_JS
         ${RUNTIME_BUILTIN_JS_DIR}/abort-signal.js
         ${RUNTIME_BUILTIN_JS_DIR}/base64.js
         ${RUNTIME_BUILTIN_JS_DIR}/blob-url.js
+        ${RUNTIME_BUILTIN_JS_DIR}/broadcast-channel.js
         ${RUNTIME_BUILTIN_JS_DIR}/dom-exception.js
         ${RUNTIME_BUILTIN_JS_DIR}/error-events.js
         ${RUNTIME_BUILTIN_JS_DIR}/events.js
         ${RUNTIME_BUILTIN_JS_DIR}/inspect.js
+        ${RUNTIME_BUILTIN_JS_DIR}/interop-globals.js
         ${RUNTIME_BUILTIN_JS_DIR}/json-helper.js
+        ${RUNTIME_BUILTIN_JS_DIR}/message-channel.js
+        ${RUNTIME_BUILTIN_JS_DIR}/message-event.js
         ${RUNTIME_BUILTIN_JS_DIR}/node-module.js
         ${RUNTIME_BUILTIN_JS_DIR}/node-url.js
         ${RUNTIME_BUILTIN_JS_DIR}/node-util.js
+        ${RUNTIME_BUILTIN_JS_DIR}/node-worker-threads.js
+        ${RUNTIME_BUILTIN_JS_DIR}/ns-interop-android.js
+        ${RUNTIME_BUILTIN_JS_DIR}/ns-interop.js
         ${RUNTIME_BUILTIN_JS_DIR}/ns-module.js
         ${RUNTIME_BUILTIN_JS_DIR}/ns-runtime.js
+        ${RUNTIME_BUILTIN_JS_DIR}/ns-url.js
         ${RUNTIME_BUILTIN_JS_DIR}/ns-util.js
+        ${RUNTIME_BUILTIN_JS_DIR}/ns-worker-threads.js
         ${RUNTIME_BUILTIN_JS_DIR}/performance.js
         ${RUNTIME_BUILTIN_JS_DIR}/primordials.js
         ${RUNTIME_BUILTIN_JS_DIR}/require-factory.js
         ${RUNTIME_BUILTIN_JS_DIR}/structured-clone.js
         ${RUNTIME_BUILTIN_JS_DIR}/text-encoding.js
+        ${RUNTIME_BUILTIN_JS_DIR}/weak-collections.js
         ${RUNTIME_BUILTIN_JS_DIR}/weak-ref.js
+        ${RUNTIME_BUILTIN_JS_DIR}/worker-events.js
 )
 set(RUNTIME_BUILTINS_GENERATED_DIR ${PROJECT_SOURCE_DIR}/src/main/cpp/generated)
 get_filename_component(RUNTIME_BUILTINS_JS2C ${PROJECT_SOURCE_DIR}/../../tools/js2c.mjs ABSOLUTE)
@@ -113,14 +138,17 @@ add_custom_command(
 # nativescript-regular.aar and selected for apps that set useV8Symbols, so it
 # must carry the release flags. Only a local Debug build keeps plain -g.
 if (OPTIMIZED_BUILD OR OPTIMIZED_WITH_INSPECTOR_BUILD OR NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
-    set(CMAKE_CXX_FLAGS "${COMMON_CMAKE_ARGUMENTS} -O3 -fvisibility=hidden -ffunction-sections -fno-data-sections")
+    string(APPEND CMAKE_CXX_FLAGS " ${COMMON_CMAKE_ARGUMENTS} -O3 -fvisibility=hidden -ffunction-sections")
     # CMake appends CMAKE_CXX_FLAGS_<CONFIG> after CMAKE_CXX_FLAGS and clang honours the
     # last -O, so the -O3 above only survives in configs that carry no -O of their own
     # (Debug). AGP builds the release variant as RelWithDebInfo, whose default -O2 would
     # otherwise win.
     string(APPEND CMAKE_CXX_FLAGS_RELWITHDEBINFO " -O3")
+    # ada at -Os instead of -O3: about 50 KB less per ABI for URL parses that
+    # are 7-19% (tens of nanoseconds) slower.
+    set_source_files_properties(src/main/cpp/ada/ada.cpp PROPERTIES COMPILE_OPTIONS "-Os")
 else ()
-    set(CMAKE_CXX_FLAGS "${COMMON_CMAKE_ARGUMENTS} -g")
+    string(APPEND CMAKE_CXX_FLAGS " ${COMMON_CMAKE_ARGUMENTS} -g")
 endif ()
 
 if (NOT OPTIMIZED_BUILD OR OPTIMIZED_WITH_INSPECTOR_BUILD)
@@ -136,9 +164,17 @@ if (NOT OPTIMIZED_BUILD OR OPTIMIZED_WITH_INSPECTOR_BUILD)
         src/main/cpp/v8_inspector/ns-v8-tracing-agent-impl.cpp
         src/main/cpp/v8_inspector/Utils.cpp
     )
+
+    # ns:runtime findLeakCycles(); release builds keep a stub that throws.
+    set(
+        DEBUG_TOOL_SOURCES
+
+        src/main/cpp/LeakProbe.cpp
+    )
 else ()
     # When building in Release mode we do not include the V8 inspector sources
     set(INSPECTOR_SOURCES)
+    set(DEBUG_TOOL_SOURCES)
 endif ()
 
 # The Node-API test addons back the NapiTests/NapiCoverageTests specs of the
@@ -177,10 +213,10 @@ add_library(
         src/main/cpp/ConcurrentQueue.cpp
         src/main/cpp/Constants.cpp
         src/main/cpp/CrashBreadcrumbs.cpp
-        src/main/cpp/DirectBuffer.cpp
         src/main/cpp/ErrorEvents.cpp
         src/main/cpp/EventLoop.cpp
         src/main/cpp/Events.cpp
+        src/main/cpp/ExtendFileIdentifier.cpp
         src/main/cpp/FrameCallbacks.cpp
         src/main/cpp/FieldAccessor.cpp
         src/main/cpp/File.cpp
@@ -188,6 +224,7 @@ add_library(
         src/main/cpp/IsolateTracked.cpp
         src/main/cpp/JEnv.cpp
         src/main/cpp/DesugaredInterfaceCompanionClassNameResolver.cpp
+        src/main/cpp/DispatchOverrides.cpp
         src/main/cpp/JType.cpp
         src/main/cpp/JniSignatureParser.cpp
         src/main/cpp/JsArgConverter.cpp
@@ -201,10 +238,12 @@ add_library(
         src/main/cpp/MetadataReader.cpp
         src/main/cpp/MetadataTreeNode.cpp
         src/main/cpp/MetadataEntry.cpp
+        src/main/cpp/Messaging.cpp
         src/main/cpp/MethodCache.cpp
         src/main/cpp/ModuleBinding.cpp
         src/main/cpp/ModuleInternal.cpp
         src/main/cpp/ModuleInternalCallbacks.cpp
+        src/main/cpp/ModuleUrl.cpp
         src/main/cpp/NativeScriptAssert.cpp
         src/main/cpp/NativeScriptException.cpp
         src/main/cpp/NativeScriptPlatform.cpp
@@ -215,6 +254,7 @@ add_library(
         src/main/cpp/Profiler.cpp
         src/main/cpp/ReadWriteLock.cpp
         src/main/cpp/Runtime.cpp
+        src/main/cpp/RuntimeGates.cpp
         src/main/cpp/RuntimeState.cpp
         src/main/cpp/SimpleAllocator.cpp
         src/main/cpp/SimpleProfiler.cpp
@@ -225,15 +265,14 @@ add_library(
         src/main/cpp/V8GlobalHelpers.cpp
         src/main/cpp/V8StringConstants.cpp
         src/main/cpp/WeakRef.cpp
+        src/main/cpp/WrapperLifetime.cpp
+        src/main/cpp/WrapperLifetimeCanary.cpp
+        src/main/cpp/WorkerEvents.cpp
         src/main/cpp/WorkerWrapper.cpp
         src/main/cpp/Timers.cpp
         src/main/cpp/com_tns_AssetExtractor.cpp
         src/main/cpp/com_tns_Runtime.cpp
         src/main/cpp/console/Console.cpp
-        src/main/cpp/conversions/JSToJavaConverter.cpp
-        src/main/cpp/conversions/objects/JSToJavaObjectsConverter.cpp
-        src/main/cpp/conversions/arrays/JSToJavaArraysConverter.cpp
-        src/main/cpp/conversions/primitives/JSToJavaPrimitivesConverter.cpp
         src/main/cpp/ada/ada.cpp
         src/main/cpp/URLImpl.cpp
         src/main/cpp/URLSearchParamsImpl.cpp
@@ -253,6 +292,7 @@ add_library(
 
         # V8 inspector source files will be included only in Release mode
         ${INSPECTOR_SOURCES}
+        ${DEBUG_TOOL_SOURCES}
 
         # Node-API test addons, local Debug builds only
         ${NAPI_TEST_SOURCES}
@@ -260,18 +300,29 @@ add_library(
 
 set(NATIVES_BLOB_INCLUDE_DIRECTORIES ${PROJECT_SOURCE_DIR}/src/main/libs/${ANDROID_ABI}/include)
 
+# Calls between this library's own exported functions bind directly instead of going
+# through the PLT. Exported functions stay callable from plugins; data symbols stay
+# interposable so a plugin and the runtime never end up with two copies of one variable.
+set(NS_SYMBOLIC_FUNCTIONS "-Wl,-Bsymbolic-functions")
+
+# Lets lld merge string tails across SHF_MERGE sections.
+set(NS_RELEASE_LINK_OPTIMIZATION "-Wl,-O2")
+
 if (OPTIMIZED_BUILD OR OPTIMIZED_WITH_INSPECTOR_BUILD)
     set_target_properties(
             NativeScript
             # The version script keeps V8's public API linkable for plugins while hiding
             # the ~60k v8::internal:: symbols the static monolith would otherwise export.
-            PROPERTIES LINK_FLAGS "-Wl,--allow-multiple-definition -Wl,--gc-sections -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exported-symbols.map"
+            # --icf=all folds identical functions even when their addresses are taken;
+            # --icf=safe folds nothing here, as V8's objects carry no address-significance
+            # tables.
+            PROPERTIES LINK_FLAGS "-Wl,--allow-multiple-definition -Wl,--gc-sections -Wl,--icf=all -Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exported-symbols.map ${NS_SYMBOLIC_FUNCTIONS} ${NS_RELEASE_LINK_OPTIMIZATION}"
             INTERFACE_INCLUDE_DIRECTORIES NATIVES_BLOB_INCLUDE_DIRECTORIES
     )
 else ()
     set_target_properties(
             NativeScript
-            PROPERTIES LINK_FLAGS -Wl,--allow-multiple-definition
+            PROPERTIES LINK_FLAGS "-Wl,--allow-multiple-definition ${NS_SYMBOLIC_FUNCTIONS}"
             INTERFACE_INCLUDE_DIRECTORIES NATIVES_BLOB_INCLUDE_DIRECTORIES
     )
 endif ()
@@ -286,8 +337,11 @@ MESSAGE(STATUS "# CMAKE_C_FLAGS: " ${CMAKE_C_FLAGS})
 MESSAGE(STATUS "# CMAKE_CXX_FLAGS: " ${CMAKE_CXX_FLAGS})
 
 # Command info: https://cmake.org/cmake/help/v3.4/command/target_link_libraries.html
-# linking v8 and custom STL libraries to the runtime (NativeScript library)
 target_link_libraries(NativeScript ${PROJECT_SOURCE_DIR}/src/main/libs/${ANDROID_ABI}/libzip.a)
+# libv8_monolith.a carries the NDK libc++ it was compiled against, and libc++ is
+# only ABI-compatible with itself, so v8-buildscripts has to build V8 with the
+# same NDK the runtime uses (its android_ndk_root gn arg) -- see
+# docs/knowledge/v8-14-migration.md.
 target_link_libraries(NativeScript ${PROJECT_SOURCE_DIR}/src/main/libs/${ANDROID_ABI}/libv8_monolith.a)
 
 

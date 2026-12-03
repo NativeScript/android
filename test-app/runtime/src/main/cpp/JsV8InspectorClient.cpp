@@ -1,5 +1,7 @@
 #include "JsV8InspectorClient.h"
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <include/libplatform/libplatform.h>
 #include <src/inspector/string-util.h>
@@ -17,6 +19,8 @@
 #include "ArgConverter.h"
 #include "Constants.h"
 #include "File.h"
+#include "HttpLoader.h"
+#include "ModuleUrl.h"
 #include "Util.h"
 #include "Utils.h"
 #include "WorkerInspectorClient.h"
@@ -62,6 +66,87 @@ std::string FinishResponse(json& response, const std::string& sessionId) {
     return JsonDump(response);
 }
 
+// CDP integers are int32: Chromium's protocol bindings reject anything else,
+// though an integral double such as 5.0 still counts.
+bool GetInt32(const json& value, long long& out) {
+    if (!value.is_number()) {
+        return false;
+    }
+    double number = value.get<double>();
+    if (number != std::trunc(number) || number < INT32_MIN || number > INT32_MAX) {
+        return false;
+    }
+    out = static_cast<long long>(number);
+    return true;
+}
+
+bool IsNetworkCacheMethod(const std::string& method) {
+    return method == "Network.setCacheDisabled" || method == "Network.clearBrowserCache";
+}
+
+// Network.setCacheDisabled's required boolean `cacheDisabled`, if present.
+std::optional<bool> SetCacheDisabledParam(const json& message) {
+    if (!message.contains("params") || !message["params"].is_object()) {
+        return std::nullopt;
+    }
+    const json& params = message["params"];
+    if (!params.contains("cacheDisabled") || !params["cacheDisabled"].is_boolean()) {
+        return std::nullopt;
+    }
+    return params["cacheDisabled"].get<bool>();
+}
+
+// What the runtime answers a Network cache command with when no JS handler
+// does: `{}`, or an invalid-parameters error for a setCacheDisabled without a
+// boolean `cacheDisabled`.
+json NetworkCacheReply(long long id, const std::string& method, const json& message) {
+    if (method == "Network.setCacheDisabled" && !SetCacheDisabledParam(message).has_value()) {
+        return {{"id", id}, {"error", {{"code", -32602}, {"message", "Invalid parameters"}}}};
+    }
+    return {{"id", id}, {"result", json::object()}};
+}
+
+// `message` parsed, when it is a Network.setCacheDisabled or
+// Network.clearBrowserCache command with an id for the main session, its id
+// as an integer. Classified the way handleMessageOnSocketThread classifies
+// it: the text check only skips the parse for messages that can't name either
+// method, and a \u escape could spell the name.
+std::optional<json> ParseMainSessionNetworkCacheCommand(const std::string& message) {
+    if (message.find("Network.setCacheDisabled") == std::string::npos &&
+        message.find("Network.clearBrowserCache") == std::string::npos &&
+        message.find("\\u") == std::string::npos) {
+        return std::nullopt;
+    }
+    auto parsed = json::parse(message, nullptr, false);
+    long long id = -1;
+    if (parsed.is_discarded() || !parsed.is_object() || !parsed.contains("method") ||
+        !parsed["method"].is_string() || !IsNetworkCacheMethod(parsed["method"].get<std::string>()) ||
+        !parsed.contains("id") || !GetInt32(parsed["id"], id) ||
+        (parsed.contains("sessionId") && parsed["sessionId"].is_string() &&
+         !parsed["sessionId"].get<std::string>().empty())) {
+        return std::nullopt;
+    }
+    parsed["id"] = id;
+    return parsed;
+}
+
+// The runtime's reply to `message` when it is a main-session
+// Network.setCacheDisabled or Network.clearBrowserCache command.
+std::optional<std::string> MainSessionNetworkCacheReply(const std::string& message) {
+    std::optional<json> parsed = ParseMainSessionNetworkCacheCommand(message);
+    if (!parsed) {
+        return std::nullopt;
+    }
+    return JsonDump(NetworkCacheReply((*parsed)["id"].get<long long>(),
+                                      (*parsed)["method"].get<std::string>(), *parsed));
+}
+
+json SessionNotFoundReply(long long id, const std::string& sessionId) {
+    return {{"id", id},
+            {"sessionId", sessionId},
+            {"error", {{"code", -32001}, {"message", "Session not found"}}}};
+}
+
 // Target.attachedToTarget event announcing a worker as a child target.
 std::string BuildWorkerAttachedEvent(WorkerInspectorClient* client) {
     json attached = {{"method", "Target.attachedToTarget"},
@@ -104,6 +189,74 @@ std::string Base64Encode(const char* data, size_t length) {
         encoded.push_back('=');
     }
     return encoded;
+}
+
+// The IO stream helpers below follow Chromium (base::IsStringUTF8,
+// base::TruncateUTF8ToByteSize, DevToolsStreamFile) so IO.read behaves the
+// same as in Chrome for every client.
+
+// Length of the well-formed UTF-8 sequence starting at data[i] (no overlongs,
+// surrogates or code points past U+10FFFF), or 0 if it is ill-formed or cut
+// off at `length`.
+size_t DecodeUtf8(const uint8_t* data, size_t i, size_t length, uint32_t& codePoint) {
+    uint8_t lead = data[i];
+    if (lead < 0x80) {
+        codePoint = lead;
+        return 1;
+    }
+    if (lead < 0xC2 || lead > 0xF4) {
+        return 0;
+    }
+    static constexpr uint32_t kMinCodePoint[] = {0, 0, 0x80, 0x800, 0x10000};
+    size_t count = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2;
+    uint32_t min = kMinCodePoint[count];
+    codePoint = lead & (0x7F >> count);
+    if (length - i < count) {
+        return 0;
+    }
+    for (size_t k = 1; k < count; ++k) {
+        uint8_t trail = data[i + k];
+        if ((trail & 0xC0) != 0x80) {
+            return 0;
+        }
+        codePoint = (codePoint << 6) | (trail & 0x3F);
+    }
+    if (codePoint < min || codePoint > 0x10FFFF || (codePoint >= 0xD800 && codePoint <= 0xDFFF)) {
+        return 0;
+    }
+    return count;
+}
+
+// base::IsValidCharacter: excludes noncharacters as well as surrogates.
+bool IsValidCharacter(uint32_t c) {
+    return c < 0xD800 || (c >= 0xE000 && c < 0xFDD0) ||
+           (c > 0xFDEF && c <= 0x10FFFF && (c & 0xFFFE) != 0xFFFE);
+}
+
+bool IsStringUTF8(const std::string& value) {
+    const auto* data = reinterpret_cast<const uint8_t*>(value.data());
+    for (size_t i = 0; i < value.size();) {
+        uint32_t codePoint;
+        size_t count = DecodeUtf8(data, i, value.size(), codePoint);
+        if (count == 0 || !IsValidCharacter(codePoint)) {
+            return false;
+        }
+        i += count;
+    }
+    return true;
+}
+
+// base::TruncateUTF8ToByteSize: the length of the longest prefix of
+// data[0, length) that ends right after a valid character, or 0 if none does.
+size_t TruncateUTF8ToByteSize(const uint8_t* data, size_t length) {
+    for (size_t i = length; i-- > 0;) {
+        uint32_t codePoint;
+        size_t count = DecodeUtf8(data, i, length, codePoint);
+        if (count != 0 && IsValidCharacter(codePoint)) {
+            return i + count;
+        }
+    }
+    return 0;
 }
 
 // Opt-out via nativescript.config.ts (serialized into the bundled
@@ -164,7 +317,7 @@ std::string MaybeRewriteSourceMapURL(const std::string& message) {
 
     std::string path;
     if (sourceMapURL.rfind("file://", 0) == 0) {
-        path = sourceMapURL.substr(strlen("file://"));
+        path = FileModulePath(sourceMapURL);
     } else if (sourceMapURL[0] == '/') {
         path = sourceMapURL;
     } else {
@@ -173,7 +326,7 @@ std::string MaybeRewriteSourceMapURL(const std::string& message) {
         if (scriptUrl.rfind("file://", 0) != 0) {
             return message;
         }
-        std::string scriptPath = scriptUrl.substr(strlen("file://"));
+        std::string scriptPath = FileModulePath(scriptUrl);
         auto lastSlash = scriptPath.rfind('/');
         if (lastSlash == std::string::npos) {
             return message;
@@ -238,7 +391,21 @@ void JsV8InspectorClient::createInspectorSession() {
                                   v8_inspector::V8Inspector::kFullyTrusted);
 }
 
-void JsV8InspectorClient::disconnect() {
+void JsV8InspectorClient::disconnect(jobject closingSocket) {
+    JEnv env;
+    // A socket's close is posted to the main thread, so it can run after a
+    // newer frontend connected; that connect already tore the old one down.
+    auto replaced = [&]() {
+        return closingSocket != nullptr && connection_ != nullptr &&
+               !env.isSameObject(connection_, closingSocket);
+    };
+    {
+        std::lock_guard<std::mutex> lock(connectionMutex_);
+        if (replaced()) {
+            return;
+        }
+    }
+
     {
         // Streams only have meaning to the frontend that opened them; drop any
         // the old connection never read to the end (or never IO.close-d).
@@ -265,11 +432,10 @@ void JsV8InspectorClient::disconnect() {
 
     {
         std::lock_guard<std::mutex> lock(connectionMutex_);
-        if (connection_ == nullptr) {
+        if (connection_ == nullptr || replaced()) {
             return;
         }
 
-        JEnv env;
         env.DeleteGlobalRef(connection_);
         connection_ = nullptr;
         isConnected_ = false;
@@ -332,7 +498,9 @@ void JsV8InspectorClient::dispatchMessage(const std::string& message) {
         Local<v8::Function> domainMethodFunc = GetDebuggerFunctionFromObject(context, argObject, domainDebugger);
 
         Local<Value> result;
-        success = this->CallDomainHandlerFunction(context, domainMethodFunc, argObject, domainDebugger, result);
+        std::optional<std::string> thrownMessage;
+        success = this->CallDomainHandlerFunction(context, domainMethodFunc, argObject,
+                                                  domainDebugger, result, thrownMessage);
 
         if(success) {
             auto requestId = arg.As<Object>()->Get(context, tns::ArgConverter::ConvertToV8String(isolate_, "id")).ToLocalChecked();
@@ -343,8 +511,21 @@ void JsV8InspectorClient::dispatchMessage(const std::string& message) {
                 StringView messageView_(vector_.data(), vector_.size());
                 auto msg = StringBuffer::create(messageView_);
                 this->sendNotification(std::move(msg));
+            } else if (auto reply = MainSessionNetworkCacheReply(message)) {
+                this->SendRawToFrontend(*reply);
             }
             return;
+        }
+
+        // The handler owns these commands, so the runtime's own reply in
+        // doDispatchMessage must not answer them as well.
+        if (thrownMessage) {
+            if (std::optional<json> command = ParseMainSessionNetworkCacheCommand(message)) {
+                json error = {{"id", (*command)["id"]},
+                              {"error", {{"code", -32000}, {"message", *thrownMessage}}}};
+                this->SendRawToFrontend(JsonDump(error));
+                return;
+            }
         }
     }
 
@@ -392,6 +573,13 @@ v8::Local<v8::Context> JsV8InspectorClient::ensureDefaultContextInGroup(int cont
 }
 
 void JsV8InspectorClient::doDispatchMessage(const std::string& message) {
+    // V8 has no Network domain. These two reach here when no JS handler took
+    // them, or while paused, where JS handlers do not run; the runtime already
+    // applied them on the socket thread.
+    if (auto reply = MainSessionNetworkCacheReply(message)) {
+        this->SendRawToFrontend(*reply);
+        return;
+    }
     if (session_ == nullptr) {
         return;
     }
@@ -411,7 +599,8 @@ void JsV8InspectorClient::doDispatchMessage(const std::string& message) {
 // method handling never runs, and a worker must stay debuggable while the
 // main isolate is paused (and vice versa). None of this touches V8 except
 // the thread-safe RequestInterrupt.
-bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message, std::string& response) {
+bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message, jobject socket,
+                                                      std::string& response) {
     auto parsed = json::parse(message, nullptr, false);
     if (parsed.is_discarded() || !parsed.is_object()) {
         return false;
@@ -420,9 +609,10 @@ bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message
     std::string method = parsed.contains("method") && parsed["method"].is_string()
                          ? parsed["method"].get<std::string>()
                          : "";
-    long long msgId = parsed.contains("id") && parsed["id"].is_number()
-                      ? parsed["id"].get<long long>()
-                      : -1;
+    long long msgId = -1;
+    if (parsed.contains("id")) {
+        GetInt32(parsed["id"], msgId);
+    }
     std::string sessionId = parsed.contains("sessionId") && parsed["sessionId"].is_string()
                             ? parsed["sessionId"].get<std::string>()
                             : "";
@@ -440,19 +630,36 @@ bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message
 
     if (method == "IO.read" || method == "IO.close") {
         std::string handle;
-        int size = 0;
-        if (parsed.contains("params")) {
+        std::optional<long long> offset;
+        std::optional<long long> size;
+        bool validParams = true;
+        if (parsed.contains("params") && parsed["params"].is_object()) {
             const auto& params = parsed["params"];
-            if (params.contains("handle") && params["handle"].is_string()) {
-                handle = params["handle"].get<std::string>();
+            if (params.contains("handle")) {
+                validParams &= params["handle"].is_string();
+                if (params["handle"].is_string()) {
+                    handle = params["handle"].get<std::string>();
+                }
             }
-            if (params.contains("size") && params["size"].is_number_integer()) {
-                size = params["size"].get<int>();
+            for (auto [name, value] : {std::pair{"offset", &offset}, std::pair{"size", &size}}) {
+                if (params.contains(name)) {
+                    long long parsedValue = 0;
+                    validParams &= GetInt32(params[name], parsedValue);
+                    *value = parsedValue;
+                }
             }
         }
-        response = method == "IO.read"
-                   ? HandleIORead(msgId, handle, size, sessionId)
-                   : HandleIOClose(msgId, handle, sessionId);
+        if (!validParams) {
+            json error = {
+                {"id", msgId},
+                {"error", {{"code", -32602}, {"message", "Invalid parameters"}}}
+            };
+            response = FinishResponse(error, sessionId);
+        } else {
+            response = method == "IO.read"
+                       ? HandleIORead(msgId, handle, offset, size, sessionId)
+                       : HandleIOClose(msgId, handle, sessionId);
+        }
         return true;
     }
 
@@ -561,6 +768,46 @@ bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message
         return true;
     }
 
+    // The runtime's part of the HTTP module cache commands, from any session
+    // and even while paused. A main-session command then continues to the JS
+    // Network domain handler, if one is registered, for the response. Workers
+    // have no JS domain handlers, so a worker session is answered here.
+    // Without an int32 id the message is no command: it has no effect and goes
+    // on to the normal routing below, where V8 rejects it.
+    long long cacheCommandId = 0;
+    if (IsNetworkCacheMethod(method) && parsed.contains("id") &&
+            GetInt32(parsed["id"], cacheCommandId)) {
+        if (!sessionId.empty()) {
+            bool knownSession;
+            {
+                std::lock_guard<std::mutex> lock(workerTargetsMutex_);
+                knownSession = workerTargets_.count(sessionId) != 0;
+            }
+            if (!knownSession) {
+                json error = SessionNotFoundReply(cacheCommandId, sessionId);
+                response = JsonDump(error);
+                return true;
+            }
+        }
+        if (method == "Network.clearBrowserCache") {
+            // A failed clear is answered here, for every session, so the JS
+            // handler can't report success for it.
+            if (std::optional<std::string> failure = ClearModuleHttpCacheFromInspector()) {
+                json error = {{"id", cacheCommandId}, {"error", {{"code", -32000}, {"message", *failure}}}};
+                response = FinishResponse(error, sessionId);
+                return true;
+            }
+        } else if (std::optional<bool> cacheDisabled = SetCacheDisabledParam(parsed)) {
+            SetCacheDisabledBy(socket, *cacheDisabled);
+        }
+        if (sessionId.empty()) {
+            return false;
+        }
+        json reply = NetworkCacheReply(cacheCommandId, method, parsed);
+        response = FinishResponse(reply, sessionId);
+        return true;
+    }
+
     // Flat-session protocol: a top-level sessionId addresses a worker target.
     if (!sessionId.empty()) {
         this->RouteToWorker(sessionId, method, msgId, message);
@@ -587,6 +834,48 @@ bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message
     return false;
 }
 
+std::optional<std::string> JsV8InspectorClient::ClearModuleHttpCacheFromInspector() {
+    std::string failure = "Could not clear the HTTP module cache";
+    try {
+        ClearModuleHttpCache();
+        return std::nullopt;
+    } catch (NativeScriptException& e) {
+        const std::string detail = e.GetErrorMessage();
+        if (!detail.empty()) {
+            failure += ": " + detail;
+        }
+    } catch (...) {
+    }
+    DEBUG_WRITE_FORCE("Network.clearBrowserCache: %s", failure.c_str());
+    return failure;
+}
+
+void JsV8InspectorClient::SetCacheDisabledBy(jobject socket, bool cacheDisabled) {
+    if (socket == nullptr) {
+        return;
+    }
+    JEnv env;
+    std::lock_guard<std::mutex> lock(connectionMutex_);
+    auto holder = std::find_if(cacheDisabledBy_.begin(), cacheDisabledBy_.end(),
+                               [&](jobject held) { return env.isSameObject(held, socket); });
+    const bool holds = holder != cacheDisabledBy_.end();
+    if (cacheDisabled == holds) {
+        return;
+    }
+    if (cacheDisabled) {
+        cacheDisabledBy_.push_back(env.NewGlobalRef(socket));
+        AddModuleHttpCacheInspectorDisable(1);
+    } else {
+        env.DeleteGlobalRef(*holder);
+        cacheDisabledBy_.erase(holder);
+        AddModuleHttpCacheInspectorDisable(-1);
+    }
+}
+
+void JsV8InspectorClient::SocketClosed(jobject socket) {
+    SetCacheDisabledBy(socket, false);
+}
+
 void JsV8InspectorClient::RouteToWorker(const std::string& sessionId, const std::string& method,
                                         long long msgId, const std::string& message) {
     // Built under the lock, sent after releasing it: a blocking socket write
@@ -599,10 +888,7 @@ void JsV8InspectorClient::RouteToWorker(const std::string& sessionId, const std:
             // The worker died (or never existed): answer commands so the
             // frontend does not wait forever.
             if (msgId >= 0) {
-                json error = {{"id", msgId},
-                              {"sessionId", sessionId},
-                              {"error", {{"code", -32001}, {"message", "Session not found"}}}};
-                errorPayload = JsonDump(error);
+                errorPayload = JsonDump(SessionNotFoundReply(msgId, sessionId));
             }
         } else {
             // The lock keeps the client alive against a concurrent
@@ -710,7 +996,7 @@ std::string JsV8InspectorClient::HandleLoadNetworkResource(long long msgId, cons
     if (url.rfind(kSourceMapScheme, 0) == 0) {
         path = url.substr(strlen(kSourceMapScheme));
     } else if (url.rfind("file://", 0) == 0) {
-        path = url.substr(strlen("file://"));
+        path = FileModulePath(url);
     } else {
         // Reply with a protocol error (not success:false) so DevTools falls
         // back to loading the resource from the frontend host, which is the
@@ -770,13 +1056,22 @@ std::string JsV8InspectorClient::HandleLoadNetworkResource(long long msgId, cons
 
     json resource;
     if (loaded) {
+        // The headers an HTTP server would send for the file. With
+        // Content-Length, js-debug stops reading at the exact byte count and
+        // sends IO.close itself; without it, it never closes the stream.
+        json headers = {{"Content-Length", std::to_string(content.size())},
+                        {"Content-Type", "application/json"}};
+        bool binary = !IsStringUTF8(content);
         std::string handle;
         {
             std::lock_guard<std::mutex> lock(resourceStreamsMutex_);
             handle = "ns-network-resource-" + std::to_string(++lastStreamId_);
-            resourceStreams_[handle] = {std::move(content), 0};
+            resourceStreams_[handle] = {std::move(content), binary, 0};
         }
-        resource = {{"success", true}, {"httpStatusCode", 200}, {"stream", handle}};
+        resource = {{"success", true},
+                    {"httpStatusCode", 200},
+                    {"headers", std::move(headers)},
+                    {"stream", handle}};
     } else {
         resource = {{"success", false},
                     {"netError", -6},
@@ -788,33 +1083,68 @@ std::string JsV8InspectorClient::HandleLoadNetworkResource(long long msgId, cons
     return FinishResponse(response, sessionId);
 }
 
-std::string JsV8InspectorClient::HandleIORead(long long msgId, const std::string& handle, int size, const std::string& sessionId) {
+std::string JsV8InspectorClient::HandleIORead(long long msgId, const std::string& handle,
+                                              std::optional<long long> offset,
+                                              std::optional<long long> size,
+                                              const std::string& sessionId) {
+    auto error = [&](const char* message) {
+        json error = {
+            {"id", msgId},
+            {"error", {{"code", -32602}, {"message", message}}}
+        };
+        return FinishResponse(error, sessionId);
+    };
+
+    // Chromium defaults to 10 MB; smaller chunks keep socket frames and peak
+    // memory down on device.
+    constexpr long long kDefaultChunkSize = 1024 * 1024;
+    long long maxSize = size.value_or(kDefaultChunkSize);
+    if (maxSize <= 0) {
+        return error("Invalid max read size");
+    }
+
     std::lock_guard<std::mutex> lock(resourceStreamsMutex_);
     auto it = resourceStreams_.find(handle);
     if (it == resourceStreams_.end()) {
-        json error = {
-            {"id", msgId},
-            {"error", {{"code", -32602}, {"message", "Invalid stream handle"}}}
-        };
-        return FinishResponse(error, sessionId);
+        return error("Invalid stream handle");
     }
 
     ResourceStream& stream = it->second;
-    constexpr size_t kDefaultChunkSize = 1024 * 1024;
-    size_t chunkSize = size > 0 ? static_cast<size_t>(size) : kDefaultChunkSize;
-    size_t remaining = stream.data.size() - stream.offset;
-    chunkSize = std::min(chunkSize, remaining);
+    // A missing or negative offset continues from the previous read.
+    size_t position = offset.value_or(-1) >= 0 ? static_cast<size_t>(*offset) : stream.lastReadPos;
 
     json result;
-    if (chunkSize == 0) {
-        // DevTools ignores any data sent alongside eof, so only signal it once
-        // the whole stream has been delivered.
-        result = {{"data", ""}, {"eof", true}, {"base64Encoded", false}};
+    if (position >= stream.data.size()) {
+        // DevTools ignores any data sent alongside eof, so it only comes on the
+        // read after the last bytes.
+        result = {{"data", ""}, {"eof", true}, {"base64Encoded", stream.binary}};
     } else {
-        // Base64 keeps arbitrary file bytes intact through the JSON transport.
-        std::string encoded = Base64Encode(stream.data.data() + stream.offset, chunkSize);
-        stream.offset += chunkSize;
-        result = {{"data", encoded}, {"eof", false}, {"base64Encoded", true}};
+        const auto* bytes = reinterpret_cast<const uint8_t*>(stream.data.data()) + position;
+        size_t count = std::min(static_cast<size_t>(maxSize), stream.data.size() - position);
+        // Don't end a sufficiently large chunk inside a UTF-8 character:
+        // js-debug decodes every chunk on its own and advances its offset by
+        // the decoded length, so a split character is both garbled and skews
+        // that offset.
+        if (count > 6 && (bytes[count - 1] & 0x80) != 0) {
+            size_t truncated = TruncateUTF8ToByteSize(bytes, count);
+            // Nothing valid to cut at means binary data; leave it as is.
+            if (truncated != 0) {
+                count = truncated;
+            }
+        }
+        stream.lastReadPos = position + count;
+
+        // A read that starts inside a character, or one of 6 bytes or fewer,
+        // can cut a character at an end. Chromium's JSON encoder would drop
+        // those bytes; sending that one chunk as base64 keeps them.
+        bool wholeCharacters =
+                (bytes[0] & 0xC0) != 0x80 && TruncateUTF8ToByteSize(bytes, count) == count;
+        const char* chunk = reinterpret_cast<const char*>(bytes);
+        if (stream.binary || !wholeCharacters) {
+            result = {{"data", Base64Encode(chunk, count)}, {"eof", false}, {"base64Encoded", true}};
+        } else {
+            result = {{"data", std::string(chunk, count)}, {"eof", false}, {"base64Encoded", false}};
+        }
     }
 
     json response = {{"id", msgId}, {"result", result}};
@@ -822,11 +1152,15 @@ std::string JsV8InspectorClient::HandleIORead(long long msgId, const std::string
 }
 
 std::string JsV8InspectorClient::HandleIOClose(long long msgId, const std::string& handle, const std::string& sessionId) {
+    bool closed;
     {
         std::lock_guard<std::mutex> lock(resourceStreamsMutex_);
-        resourceStreams_.erase(handle);
+        closed = resourceStreams_.erase(handle) != 0;
     }
-    json response = {{"id", msgId}, {"result", json::object()}};
+    json response = closed
+                    ? json{{"id", msgId}, {"result", json::object()}}
+                    : json{{"id", msgId},
+                           {"error", {{"code", -32602}, {"message", "Invalid stream handle"}}}};
     return FinishResponse(response, sessionId);
 }
 
@@ -985,9 +1319,9 @@ void JsV8InspectorClient::sendToFrontEndCallback(const v8::FunctionCallbackInfo<
 }
 
 void JsV8InspectorClient::consoleLogCallback(Isolate* isolate, ConsoleAPIType method, const std::vector<v8::Local<v8::Value>>& args) {
-    // Worker isolates route to their own inspector (we're on the worker's
-    // thread here). Checked first so worker logging never lazily constructs
-    // the root client.
+    // Worker isolates route to their own inspector (from the worker thread,
+    // or the main thread under __runOnMainThread). Checked first so worker
+    // logging never lazily constructs the root client.
     WorkerWrapper* worker = WorkerWrapper::FromIsolate(isolate);
     if (worker != nullptr) {
         worker->ConsoleLog(method, args);
@@ -1098,7 +1432,7 @@ void JsV8InspectorClient::InspectorIsConnectedGetterCallback(v8::Local<v8::Strin
 std::atomic<JsV8InspectorClient*> JsV8InspectorClient::instance{nullptr};
 
 
-bool JsV8InspectorClient::CallDomainHandlerFunction(Local<Context> context, Local<Function> domainMethodFunc, const Local<Object>& arg, Local<Object>& domainDebugger, Local<Value>& result) {
+bool JsV8InspectorClient::CallDomainHandlerFunction(Local<Context> context, Local<Function> domainMethodFunc, const Local<Object>& arg, Local<Object>& domainDebugger, Local<Value>& result, std::optional<std::string>& thrownMessage) {
     if(domainMethodFunc.IsEmpty() || !domainMethodFunc->IsFunction()) {
         return false;
     }
@@ -1130,6 +1464,24 @@ bool JsV8InspectorClient::CallDomainHandlerFunction(Local<Context> context, Loca
 
         // log any other errors - they are caught, but still make them visible to the user.
        // tns::LogError(isolate, tc);
+
+        // The error's message, as Chromium reports a failed command; the whole
+        // text for anything else that was thrown.
+        if (!tc.HasTerminated()) {
+            Local<Value> exception = tc.Exception();
+            TryCatch messageTc(isolate);
+            Local<Value> message;
+            if (exception->IsNativeError() &&
+                exception.As<Object>()->Get(context, tns::ArgConverter::ConvertToV8String(isolate, "message")).ToLocal(&message) &&
+                message->IsString()) {
+                thrownMessage = tns::ArgConverter::ToString(isolate, message);
+            } else if (exception->ToString(context).ToLocal(&message)) {
+                thrownMessage = tns::ArgConverter::ToString(isolate, message);
+            }
+            if (!thrownMessage) {
+                thrownMessage = std::string();
+            }
+        }
 
         return false;
     }

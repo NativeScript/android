@@ -2,16 +2,18 @@
 	"main": "boot.js",
 	"android": {
 		"v8Flags": "--expose_gc",
+		"codeCache": true,
 		"profilerOutputDir": "",
 		"gcThrottleTime": 500,
 		"memoryCheckInterval": 10,
 		"freeMemoryRatio": 0.50,
-		"markingMode": "none",
 		"maxLogcatObjectSize": 1024,
 		"forceLog": false,
 		"suppressCallJSMethodExceptions": false,
 		"enableLineBreakpoints": false,
-		"enableMultithreadedJavascript": true
+		"enableMultithreadedJavascript": true,
+		"interfaceProxies": false,
+		"moduleFetchConcurrency": { "remote": 24 }
 	},
 	"discardUncaughtJsExceptions": false,
 	"security": {

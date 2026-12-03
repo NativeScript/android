@@ -17,14 +17,14 @@ using namespace tns;
 /*
  * Converts a single JavaScript (V8) object to its respective Java representation
  */
-JsArgToArrayConverter::JsArgToArrayConverter(Local<Context> context, const v8::Local<Value> &arg,
+JsArgToArrayConverter::JsArgToArrayConverter(Isolate *isolate, Local<Context> context,
+                                             const v8::Local<Value> &arg,
                                              bool isImplementationObject, int classReturnType)
-        : m_arr(nullptr), m_argsAsObject(nullptr), m_argsLen(0), m_isValid(false), m_error(Error()),
+        : m_isolate(isolate), m_arr(nullptr), m_args(nullptr), m_argsLen(0), m_isValid(false), m_error(Error()),
           m_return_type(classReturnType) {
     if (!isImplementationObject) {
         m_argsLen = 1;
-        m_argsAsObject = new jobject[m_argsLen];
-        memset(m_argsAsObject, 0, m_argsLen * sizeof(jobject));
+        m_args = &m_inlineArg;
 
         m_isValid = ConvertArg(context, arg, 0);
     }
@@ -35,17 +35,16 @@ JsArgToArrayConverter::JsArgToArrayConverter(Local<Context> context, const v8::L
  */
 JsArgToArrayConverter::JsArgToArrayConverter(const v8::FunctionCallbackInfo<Value> &args,
                                              bool hasImplementationObject)
-        : m_arr(nullptr), m_argsAsObject(nullptr), m_argsLen(0), m_isValid(false), m_error(Error()),
+        : m_isolate(args.GetIsolate()), m_arr(nullptr), m_args(nullptr), m_argsLen(0), m_isValid(false), m_error(Error()),
           m_return_type(static_cast<int>(Type::Null)) {
     m_argsLen = !hasImplementationObject ? args.Length() : args.Length() - 2;
 
     bool success = true;
 
     if (m_argsLen > 0) {
-        m_argsAsObject = new jobject[m_argsLen];
-        memset(m_argsAsObject, 0, m_argsLen * sizeof(jobject));
+        m_args = new ConvertedArg[m_argsLen]();
 
-        auto context = args.GetIsolate()->GetCurrentContext();
+        auto context = m_isolate->GetCurrentContext();
         for (int i = 0; i < m_argsLen; i++) {
             success = ConvertArg(context, args[i], i);
 
@@ -58,17 +57,23 @@ JsArgToArrayConverter::JsArgToArrayConverter(const v8::FunctionCallbackInfo<Valu
     m_isValid = success;
 }
 
-bool JsArgToArrayConverter::ConvertArg(Local<Context> context, const Local<Value> &arg, int index) {
+bool JsArgToArrayConverter::ConvertArg(Local<Context> context, const Local<Value> &jsArg, int index) {
     bool success = false;
-    stringstream s;
+    std::string error;
 
     JEnv env;
 
     Type returnType = JType::getClassType(m_return_type);
-    auto isolate = v8::Isolate::GetCurrent();
+    auto isolate = m_isolate;
+
+    // A Proxy's target is what holds the Java link.
+    auto arg = jsArg.IsEmpty() ? jsArg : ObjectManager::UnwrapProxy(jsArg);
 
     if (arg.IsEmpty()) {
-        s << "Cannot convert empty JavaScript object";
+        error = "Cannot convert empty JavaScript object";
+        success = false;
+    } else if (jsArg->IsProxy() && !arg->IsObject()) {
+        error = "Cannot marshal a revoked Proxy at index " + std::to_string(index) + " to Java type.";
         success = false;
     } else if (arg->IsInt32() && (returnType == Type::Int || returnType == Type::Null)) {
         jint value = arg->Int32Value(context).ToChecked();
@@ -130,14 +135,16 @@ bool JsArgToArrayConverter::ConvertArg(Local<Context> context, const Local<Value
 
         success = true;
     } else if (arg->IsString() || arg->IsStringObject()) {
-        auto stringObject = ArgConverter::ConvertToJavaString(arg);
+        auto stringObject = ArgConverter::ConvertToJavaString(isolate, arg);
         SetConvertedObject(env, index, stringObject);
 
         success = true;
     } else if (arg->IsObject()) {
         auto jsObj = arg->ToObject(context).ToLocalChecked();
 
-        auto castType = NumericCasts::GetCastType(isolate, jsObj);
+        // Cast markers and the null sentinel are never put on a Java wrapper.
+        bool isWrapper = ObjectManager::HasMetadataField(jsObj);
+        auto castType = isWrapper ? CastType::None : NumericCasts::GetCastType(isolate, jsObj);
 
         Local<Value> castValue;
         jchar charValue;
@@ -154,12 +161,10 @@ bool JsArgToArrayConverter::ConvertArg(Local<Context> context, const Local<Value
 
         switch (castType) {
             case CastType::Char:
-                castValue = NumericCasts::GetCastValue(jsObj);
+                castValue = NumericCasts::GetCastValue(isolate, jsObj);
                 charValue = '\0';
                 if (castValue->IsString()) {
-                    string str = ArgConverter::ConvertToString(
-                            castValue->ToString(context).ToLocalChecked());
-                    charValue = (jchar) str[0];
+                    charValue = ArgConverter::ToJavaChar(isolate, castValue.As<String>());
                 }
                 javaObject = JType::NewChar(env, charValue);
                 SetConvertedObject(env, index, javaObject);
@@ -167,7 +172,7 @@ bool JsArgToArrayConverter::ConvertArg(Local<Context> context, const Local<Value
                 break;
 
             case CastType::Byte:
-                castValue = NumericCasts::GetCastValue(jsObj);
+                castValue = NumericCasts::GetCastValue(isolate, jsObj);
                 byteValue = 0;
                 if (castValue->IsString()) {
                     string value = ArgConverter::ConvertToString(
@@ -185,7 +190,7 @@ bool JsArgToArrayConverter::ConvertArg(Local<Context> context, const Local<Value
                 break;
 
             case CastType::Short:
-                castValue = NumericCasts::GetCastValue(jsObj);
+                castValue = NumericCasts::GetCastValue(isolate, jsObj);
                 shortValue = 0;
                 if (castValue->IsString()) {
                     string value = ArgConverter::ConvertToString(
@@ -203,7 +208,7 @@ bool JsArgToArrayConverter::ConvertArg(Local<Context> context, const Local<Value
                 break;
 
             case CastType::Long:
-                castValue = NumericCasts::GetCastValue(jsObj);
+                castValue = NumericCasts::GetCastValue(isolate, jsObj);
                 longValue = 0;
                 if (castValue->IsString()) {
                     auto strValue = ArgConverter::ConvertToString(
@@ -219,7 +224,7 @@ bool JsArgToArrayConverter::ConvertArg(Local<Context> context, const Local<Value
                 break;
 
             case CastType::Float:
-                castValue = NumericCasts::GetCastValue(jsObj);
+                castValue = NumericCasts::GetCastValue(isolate, jsObj);
                 floatValue = 0;
                 if (castValue->IsNumber()) {
                     double floatArg = castValue->ToNumber(context).ToLocalChecked()->NumberValue(
@@ -232,7 +237,7 @@ bool JsArgToArrayConverter::ConvertArg(Local<Context> context, const Local<Value
                 break;
 
             case CastType::Double:
-                castValue = NumericCasts::GetCastValue(jsObj);
+                castValue = NumericCasts::GetCastValue(isolate, jsObj);
                 doubleValue = 0;
                 if (castValue->IsNumber()) {
                     double doubleArg = castValue->ToNumber(context).ToLocalChecked()->NumberValue(
@@ -245,113 +250,20 @@ bool JsArgToArrayConverter::ConvertArg(Local<Context> context, const Local<Value
                 break;
 
             case CastType::None:
-                obj = objectManager->GetJavaObjectByJsObject(jsObj);
+                obj = JsArgConverter::IsArrayBufferLike(jsObj)
+                      ? JsArgConverter::GetOrLinkJavaBuffer(objectManager, jsObj)
+                      : objectManager->GetJavaObjectByJsObject(jsObj);
 
-
-                if (obj.IsNull() && (jsObj->IsTypedArray() || jsObj->IsArrayBuffer() ||
-                                     jsObj->IsArrayBufferView() || jsObj->IsSharedArrayBuffer())) {
-
-                    BufferCastType bufferCastType = tns::BufferCastType::Byte;
-                    shared_ptr<BackingStore> store;
-                    size_t offset = 0;
-                    size_t length;
-                    uint8_t *data = nullptr;
-                    if (jsObj->IsArrayBuffer()) {
-                        auto array = jsObj.As<v8::ArrayBuffer>();
-                        store = array->GetBackingStore();
-                        length = array->ByteLength();
-                        data = static_cast<uint8_t *>(store->Data());
-                    } else if (jsObj->IsSharedArrayBuffer()) {
-                        auto array = jsObj.As<v8::SharedArrayBuffer>();
-                        store = array->GetBackingStore();
-                        length = array->ByteLength();
-                        data = static_cast<uint8_t *>(store->Data());
-                    } else if (jsObj->IsArrayBufferView()) {
-                        auto array = jsObj.As<v8::ArrayBufferView>();
-
-                        offset = array->ByteOffset();
-                        length = array->ByteLength();
-                        store = array->Buffer()->GetBackingStore();
-                        bufferCastType = JsArgConverter::GetCastType(array);
-                        data = static_cast<uint8_t *>(store->Data()) + offset;
-                    } else {
-                        auto array = jsObj.As<v8::TypedArray>();
-                        offset = array->ByteOffset();
-                        store = array->Buffer()->GetBackingStore();
-                        length = array->ByteLength();
-                        bufferCastType = JsArgConverter::GetCastType(array);
-                        data = static_cast<uint8_t *>(store->Data()) + offset;
-                    }
-
-                    auto directBuffer = env.NewDirectByteBuffer(
-                            data,
-                            length);
-
-                    auto directBufferClazz = env.GetObjectClass(directBuffer);
-
-                    auto byteOrderId = env.GetMethodID(directBufferClazz, "order",
-                                                       "(Ljava/nio/ByteOrder;)Ljava/nio/ByteBuffer;");
-
-                    auto byteOrderClazz = env.FindClass("java/nio/ByteOrder");
-
-                    auto byteOrderEnumId = env.GetStaticMethodID(byteOrderClazz, "nativeOrder",
-                                                                 "()Ljava/nio/ByteOrder;");
-
-                    auto nativeByteOrder = env.CallStaticObjectMethodA(byteOrderClazz,
-                                                                       byteOrderEnumId,
-                                                                       nullptr);
-
-                    directBuffer = env.CallObjectMethod(directBuffer, byteOrderId, nativeByteOrder);
-
-                    jobject buffer;
-
-                    if (bufferCastType == BufferCastType::Short) {
-
-                        auto id = env.GetMethodID(directBufferClazz, "asShortBuffer",
-                                                  "()Ljava/nio/ShortBuffer;");
-                        buffer = env.CallObjectMethodA(directBuffer, id, nullptr);
-                    } else if (bufferCastType == BufferCastType::Int) {
-
-                        auto id = env.GetMethodID(directBufferClazz, "asIntBuffer",
-                                                  "()Ljava/nio/IntBuffer;");
-                        buffer = env.CallObjectMethodA(directBuffer, id, nullptr);
-                    } else if (bufferCastType == BufferCastType::Long) {
-
-                        auto id = env.GetMethodID(directBufferClazz, "asLongBuffer",
-                                                  "()Ljava/nio/LongBuffer;");
-                        buffer = env.CallObjectMethodA(directBuffer, id, nullptr);
-                    } else if (bufferCastType == BufferCastType::Float) {
-
-                        auto id = env.GetMethodID(directBufferClazz, "asFloatBuffer",
-                                                  "()Ljava/nio/FloatBuffer;");
-                        buffer = env.CallObjectMethodA(directBuffer, id, nullptr);
-                    } else if (bufferCastType == BufferCastType::Double) {
-
-                        auto id = env.GetMethodID(directBufferClazz, "asDoubleBuffer",
-                                                  "()Ljava/nio/DoubleBuffer;");
-                        buffer = env.CallObjectMethodA(directBuffer, id, nullptr);
-                    } else {
-                        buffer = directBuffer;
-                    }
-
-                    buffer = env.NewGlobalRef(buffer);
-
-                    int id = objectManager->GetOrCreateObjectId(buffer);
-                    auto clazz = env.GetObjectClass(buffer);
-                    objectManager->Link(jsObj, id, clazz);
-
-                    obj = objectManager->GetJavaObjectByJsObject(jsObj);
+                if (!isWrapper) {
+                    V8GetPrivateValue(isolate, jsObj, V8StringConstants::GetNullNodePrivate(isolate),
+                                      castValue);
                 }
-
-
-                V8GetPrivateValue(isolate, jsObj, V8StringConstants::GetNullNodeName(isolate),
-                                  castValue);
 
                 if (!castValue.IsEmpty()) {
                     auto node = reinterpret_cast<MetadataNode *>(castValue.As<External>()->Value(v8::kExternalPointerTypeTagDefault));
 
                     if (node == nullptr) {
-                        s << "Cannot get type of the null argument at index " << index;
+                        error = "Cannot get type of the null argument at index " + std::to_string(index);
                         success = false;
                         break;
                     }
@@ -380,9 +292,9 @@ bool JsArgToArrayConverter::ConvertArg(Local<Context> context, const Local<Value
                     SetConvertedObject(env, index, obj.Move(), obj.IsGlobal());
                 } else {
                     String::Utf8Value jsObjStr(isolate, jsObj);
-                    s << "Cannot marshal JavaScript argument "
-                      << (*jsObjStr ? *jsObjStr : "<failed-to-string>") << " at index " << index
-                      << " to Java type.";
+                    error = std::string("Cannot marshal JavaScript argument ") +
+                            (*jsObjStr ? *jsObjStr : "<failed-to-string>") + " at index " +
+                            std::to_string(index) + " to Java type.";
                 }
                 break;
 
@@ -393,27 +305,42 @@ bool JsArgToArrayConverter::ConvertArg(Local<Context> context, const Local<Value
         SetConvertedObject(env, index, nullptr);
         success = true;
     } else {
-        s << "Cannot marshal JavaScript argument at index " << index << " to Java type.";
+        error = "Cannot marshal JavaScript argument at index " + std::to_string(index) + " to Java type.";
         success = false;
     }
 
     if (!success) {
         m_error.index = index;
-        m_error.msg = s.str();
+        m_error.msg = std::move(error);
     }
 
     return success;
 }
 
 jobject JsArgToArrayConverter::GetConvertedArg() {
-    return (m_argsLen > 0) ? m_argsAsObject[0] : nullptr;
+    return (m_argsLen > 0) ? m_args[0].obj : nullptr;
+}
+
+jobject JsArgToArrayConverter::ReleaseConvertedArg() {
+    if (m_argsLen <= 0 || m_args[0].obj == nullptr) {
+        return nullptr;
+    }
+
+    auto &arg = m_args[0];
+    if (arg.ownsLocalRef) {
+        arg.ownsLocalRef = false;
+        auto obj = arg.obj;
+        arg.obj = nullptr;
+        return obj;
+    }
+
+    JEnv env;
+    return env.NewLocalRef(arg.obj);
 }
 
 void JsArgToArrayConverter::SetConvertedObject(JEnv &env, int index, jobject obj, bool isGlobal) {
-    m_argsAsObject[index] = obj;
-    if ((obj != nullptr) && !isGlobal) {
-        m_storedIndexes.push_back(index);
-    }
+    m_args[index].obj = obj;
+    m_args[index].ownsLocalRef = (obj != nullptr) && !isGlobal;
 }
 
 int JsArgToArrayConverter::Length() const {
@@ -449,7 +376,7 @@ jobjectArray JsArgToArrayConverter::ToJavaArray() {
         m_arr = (jobjectArray) env.NewGlobalRef(tmpArr);
 
         for (int i = 0; i < m_argsLen; i++) {
-            env.SetObjectArrayElement(m_arr, i, m_argsAsObject[i]);
+            env.SetObjectArrayElement(m_arr, i, m_args[i].obj);
         }
     }
 
@@ -460,15 +387,19 @@ JsArgToArrayConverter::~JsArgToArrayConverter() {
     if (m_argsLen > 0) {
         JEnv env;
 
-        env.DeleteGlobalRef(m_arr);
-
-        int length = m_storedIndexes.size();
-        for (int i = 0; i < length; i++) {
-            int index = m_storedIndexes[i];
-            env.DeleteLocalRef(m_argsAsObject[index]);
+        if (m_arr != nullptr) {
+            env.DeleteGlobalRef(m_arr);
         }
 
-        delete[] m_argsAsObject;
+        for (int i = 0; i < m_argsLen; i++) {
+            if (m_args[i].ownsLocalRef) {
+                env.DeleteLocalRef(m_args[i].obj);
+            }
+        }
+
+        if (m_args != &m_inlineArg) {
+            delete[] m_args;
+        }
     }
 }
 

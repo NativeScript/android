@@ -22,6 +22,20 @@ namespace tns {
 
         static v8::Local<v8::FunctionTemplate> GetCtor(v8::Isolate *isolate);
 
+        /*
+         * Installs the `URL` constructor on `globalTemplate` and keeps its
+         * template for Constructor.
+         */
+        static void Init(v8::Isolate *isolate, v8::Local<v8::ObjectTemplate> globalTemplate);
+
+        /*
+         * The URL constructor of `context`: the function Init's template
+         * produces for it, which is the object the global of that name was
+         * created with, whatever `globalThis.URL` names by now. Empty, with an
+         * exception pending, when the runtime is tearing down.
+         */
+        static v8::MaybeLocal<v8::Function> Constructor(v8::Local<v8::Context> context);
+
         static void Ctor(const v8::FunctionCallbackInfo<v8::Value> &args);
 
 

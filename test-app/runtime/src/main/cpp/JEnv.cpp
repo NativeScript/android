@@ -19,8 +19,7 @@ using namespace tns;
 static std::shared_mutex classCacheMutex;
 using namespace std;
 
-JEnv::JEnv()
-        : m_env(nullptr) {
+JNIEnv* JEnv::GetEnvSlow() {
     JNIEnv *env = nullptr;
     jint ret = s_jvm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
 
@@ -30,26 +29,17 @@ JEnv::JEnv()
         NS_CHECK(env != nullptr);
     }
 
-    m_env = env;
+    return env;
 }
 
-JEnv::JEnv(JNIEnv *jniEnv) {
-    jint ret = s_jvm->GetEnv(reinterpret_cast<void **>(&jniEnv), JNI_VERSION_1_6);
-
-    if ((ret != JNI_OK) || (jniEnv == nullptr)) {
-        ret = s_jvm->AttachCurrentThread(&jniEnv, nullptr);
-        NS_CHECK(ret == JNI_OK);
-        NS_CHECK(jniEnv != nullptr);
-    }
-
-    m_env = jniEnv;
+void JEnv::PinThreadEnv(JNIEnv* env) {
+    s_thread.env = env;
+    s_thread.pinned = true;
 }
 
-JEnv::~JEnv() {
-}
-
-JEnv::operator JNIEnv* () const {
-    return m_env;
+void JEnv::UnpinThreadEnv() {
+    s_thread.env = nullptr;
+    s_thread.pinned = false;
 }
 
 jmethodID JEnv::GetMethodID(jclass clazz, const string &name, const string &sig) {
@@ -782,6 +772,11 @@ jclass JEnv::CheckForClassInCache(const string &className) {
 }
 
 jclass JEnv::InsertClassIntoCache(const string &className, jclass &tmp) {
+    // A class missing now can still be generated or injected later, so a miss is never cached.
+    if (tmp == nullptr) {
+        return nullptr;
+    }
+
     auto global_class = reinterpret_cast<jclass>(m_env->NewGlobalRef(tmp));
     m_env->DeleteLocalRef(tmp);
 
@@ -898,6 +893,7 @@ void JEnv::CheckForJavaException() {
 }
 
 JavaVM *JEnv::s_jvm = nullptr;
+thread_local JEnv::ThreadEnv JEnv::s_thread;
 robin_hood::unordered_map<string, jclass> JEnv::s_classCache;
 robin_hood::unordered_map<string, jthrowable> JEnv::s_missingClasses;
 jclass JEnv::RUNTIME_CLASS = nullptr;

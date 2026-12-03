@@ -119,15 +119,20 @@ var es5_visitors = (function() {
         }
 
         var decorateNodes = traverseForDecorate(path, config, 3);
+        var decorateScope = decorateNodes ? _getParent(path, 3, config).scope : null;
 
         var isDecoratedWithExtend = false,
             customExtendDecoratorName,
             customExtendDecoratorValue,
-            implementedInterfaces = [];
+            implementedInterfaces = [],
+            unresolvedInterfaces = [];
 
         if (!decorateNodes) {
             // 7 -> Takes 7 levels up to get to the scope where the class is declared
             decorateNodes = traverseForDecorateSpecial(path, config, 7);
+            if (decorateNodes) {
+                decorateScope = _getParent(path, 7, config).parentPath.scope;
+            }
         }
 
         if (decorateNodes) {
@@ -138,12 +143,9 @@ var es5_visitors = (function() {
                     if (currentDecorator.callee.name === config.interfacesDecoratorName) {
                         currentDecorator.callee.skipMeOnVisit = true;
 
-                        var interfaces = currentDecorator.arguments[0].elements;
-
-                        for (var i in interfaces) {
-                            var interfaceName = _getWholeInterfaceNameFromInterfacesNode(interfaces[i]);
-                            implementedInterfaces.push(interfaceName);
-                        }
+                        var interfaceList = _resolveInterfaceList(currentDecorator.arguments[0], decorateScope);
+                        implementedInterfaces = implementedInterfaces.concat(interfaceList.names);
+                        unresolvedInterfaces = unresolvedInterfaces.concat(interfaceList.unresolved);
                     }
 
                     // JavaProxy
@@ -157,6 +159,18 @@ var es5_visitors = (function() {
                     }
                 }
             }
+        }
+
+        if (unresolvedInterfaces.length) {
+            _warnUnresolvedInterfaces(unresolvedInterfaces, "class " + (isDecoratedWithExtend ? customExtendDecoratorValue : declaredClassName || extendClass), config);
+            return;
+        }
+
+        // The runtime looks an anonymous class up by its call site alone, so its prebuilt class
+        // has to list every member. A named class keeps the members the parser can name.
+        if (overriddenMethodNames.hasUnnamedMembers && !isDecoratedWithExtend) {
+            _skipIncompleteClass(config, "a computed prototype member");
+            return;
         }
 
         if (isDecoratedWithExtend) {
@@ -228,16 +242,37 @@ var es5_visitors = (function() {
                 if possibleExpressionStatements[0].expression.right.left.callee.object.name === superVariableIdentifier
                 if the above is valid, then variableRHS = possibleVariableDeclarations[0].expression.right.left
              */
-            function getThisAssignmentSuperCallLineNode(nodes, superIdentifier) {
-                var matchingNodes = nodes.filter(
-                    (node) => {
-                        return types.isAssignmentExpression(node.expression) &&
-                            types.isLogicalExpression(node.expression.right) &&
-                            types.isCallExpression(node.expression.right.left) &&
-                            node.expression.right.left.callee.object.name === superIdentifier;
-                    });
+            function isSuperCall(node, superIdentifier) {
+                return types.isCallExpression(node) &&
+                    types.isMemberExpression(node.callee) &&
+                    node.callee.object.name === superIdentifier;
+            }
 
-                return matchingNodes.length > 0 ? matchingNodes[0].expression.right.left : null;
+            // `_super.call(this) || this` or `_super !== null && _super.apply(this, arguments) || this`
+            function getSuperCallFromLogicalExpression(node, superIdentifier) {
+                if (!types.isLogicalExpression(node)) {
+                    return null;
+                }
+                var left = node.left;
+                if (isSuperCall(left, superIdentifier)) {
+                    return left;
+                }
+                if (types.isLogicalExpression(left) && isSuperCall(left.right, superIdentifier)) {
+                    return left.right;
+                }
+                return null;
+            }
+
+            function getThisAssignmentSuperCallLineNode(nodes, superIdentifier) {
+                for (var i = 0; i < nodes.length; i++) {
+                    var expression = nodes[i].expression;
+                    var superCall = types.isAssignmentExpression(expression) &&
+                        getSuperCallFromLogicalExpression(expression.right, superIdentifier);
+                    if (superCall) {
+                        return superCall;
+                    }
+                }
+                return null;
             }
 
             /** Getting the super.call node from declaration
@@ -248,32 +283,49 @@ var es5_visitors = (function() {
                 if the above is valid, then variableRHS = possibleVariableDeclarations[0].declarations[0].init.left
              */
             function getThisDeclarationSuperCallLineNode(nodes, superIdentifier) {
-                var matchingNodes = nodes.filter(
-                    (node) => {
-                        return types.isLogicalExpression(node.declarations[0].init) &&
-                            types.isCallExpression(node.declarations[0].init.left) &&
-                            node.declarations[0].init.left.callee.object.name === superIdentifier;
-                    });
+                for (var i = 0; i < nodes.length; i++) {
+                    var superCall = getSuperCallFromLogicalExpression(nodes[i].declarations[0].init, superIdentifier);
+                    if (superCall) {
+                        return superCall;
+                    }
+                }
+                return null;
+            }
 
-                return matchingNodes.length > 0 ? matchingNodes[0].declarations[0].init.left : null;
+            /** Getting the super.apply node from the return of a class without a constructor
+                return _super !== null && _super.apply(this, arguments) || this;
+                return _super.apply(this, arguments) || this;
+             */
+            function getReturnSuperCallLineNode(nodes, superIdentifier) {
+                for (var i = 0; i < nodes.length; i++) {
+                    var superCall = getSuperCallFromLogicalExpression(nodes[i].argument, superIdentifier);
+                    if (superCall) {
+                        return superCall;
+                    }
+                }
+                return null;
             }
             ////
 
             if (superVariableIdentifier) {
                 var possibleVariableDeclarations = [];
                 var possibleExpressionStatements = [];
+                var possibleReturnStatements = [];
 
                 constructorFunctionScope.body.body.forEach(node => {
                     if (types.isVariableDeclaration(node)) {
                         possibleVariableDeclarations.push(node);
                     } else if (types.isExpressionStatement(node)) {
                         possibleExpressionStatements.push(node);
+                    } else if (types.isReturnStatement(node)) {
+                        possibleReturnStatements.push(node);
                     }
                 });
 
-                if (possibleVariableDeclarations.length > 0 || possibleExpressionStatements.length > 0) {
+                if (possibleVariableDeclarations.length > 0 || possibleExpressionStatements.length > 0 || possibleReturnStatements.length > 0) {
                     var superCallRHS = getThisDeclarationSuperCallLineNode(possibleVariableDeclarations, superVariableIdentifier) ||
-                        getThisAssignmentSuperCallLineNode(possibleExpressionStatements, superVariableIdentifier);
+                        getThisAssignmentSuperCallLineNode(possibleExpressionStatements, superVariableIdentifier) ||
+                        getReturnSuperCallLineNode(possibleReturnStatements, superVariableIdentifier);
 
                     if (superCallRHS) {
                         var superCallee = superCallRHS.callee.property;
@@ -476,9 +528,10 @@ var es5_visitors = (function() {
             className = arg0.value ? arg0.value : "";
 
             // Get all methods from the implementation object
-            var methodsAndInterfaces = _getOverridenMethodsAndImplementedInterfaces(arg1, config);
+            var methodsAndInterfaces = _getOverridenMethodsAndImplementedInterfaces(arg1, config, path.scope);
             var overriddenMethodNames = methodsAndInterfaces[0];
             var implementedInterfaces = methodsAndInterfaces[1];
+            var unresolvedInterfaces = methodsAndInterfaces[2];
 
             var isCorrectExtendClassName = _testJavaProxyName(className);
             var isCorrectClassName = _testClassName(className);
@@ -487,6 +540,21 @@ var es5_visitors = (function() {
                     message: "JSParser Error: The 'extend' you are trying to make has an invalid name. Example: '...extend(\"a.b.C\", {...overrides...})'), for class: " + extendClass + " file: " + config.fullPathName,
                     errCode: 1
                 }
+            }
+
+            // The runtime looks an anonymous class up by its call site alone, so its prebuilt
+            // class has to list every member. Vendor code calls `.extend({ ...spread })` too,
+            // so this is not worth a warning.
+            if (methodsAndInterfaces[3] && !isCorrectExtendClassName) {
+                _skipIncompleteClass(config, "a spread or computed member");
+                return;
+            }
+
+            if (unresolvedInterfaces.length) {
+                var extendDescription = (className ? "class " + className + ", " : "") +
+                    "the extend of " + extendClass.slice().reverse().join(".") + " at line " + path.node.property.loc.start.line;
+                _warnUnresolvedInterfaces(unresolvedInterfaces, extendDescription, config);
+                return;
             }
 
             var lineToWrite = "";
@@ -527,18 +595,62 @@ var es5_visitors = (function() {
      *	HELPER METHODS
      */
 
-    // Returns the Identifier name of a property's key, or null when the property
-    // is a SpreadElement, has a computed key, or uses a non-Identifier key
-    // (e.g. StringLiteral, NumericLiteral). Such properties cannot be mapped to
-    // a Java method binding, so callers should skip them.
-    function _getIdentifierKeyName(property) {
-        if (!property || property.computed) {
+    // The member names the runtime can see as own properties of an
+    // implementation object, which is what it names and generates a class from.
+    var MEMBER_NAME_PATTERN = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+    // Prefixes a member an object literal defines as a getter or setter. The
+    // runtime finds method overrides behind getters but leaves accessors out of
+    // content keys, so the static binding generator decides per mode.
+    var ACCESSOR_PREFIX = "~";
+
+    function _isAccessor(property) {
+        return types.isObjectMethod(property) && (property.kind === "get" || property.kind === "set");
+    }
+
+    // Returns the name an object literal property defines as an own property,
+    // or null for spreads, computed keys, and keys that cannot name a Java method.
+    function _getMemberKeyName(property) {
+        if (!property || property.computed || !property.key) {
             return null;
         }
-        if (!property.key || !types.isIdentifier(property.key)) {
+
+        var name;
+        if (types.isIdentifier(property.key)) {
+            name = property.key.name;
+        } else if (types.isStringLiteral(property.key)) {
+            name = property.key.value;
+        } else {
             return null;
         }
-        return property.key.name;
+
+        // `__proto__: value` sets the prototype instead of defining a property.
+        if (name === "__proto__" && types.isObjectProperty(property) && !property.shorthand) {
+            return null;
+        }
+
+        return MEMBER_NAME_PATTERN.test(name) ? name : null;
+    }
+
+    function _pushUnique(array, value) {
+        if (array.indexOf(value) === -1) {
+            array.push(value);
+        }
+    }
+
+    // A redefined property keeps its first position and takes the kind of its
+    // last definition, as in the object the literal creates.
+    function _addLiteralMember(members, name, isAccessor) {
+        var index = members.indexOf(name);
+        if (index === -1) {
+            index = members.indexOf(ACCESSOR_PREFIX + name);
+        }
+        var entry = isAccessor ? ACCESSOR_PREFIX + name : name;
+        if (index === -1) {
+            members.push(entry);
+        } else {
+            members[index] = entry;
+        }
     }
 
     function _getOverriddenMethods(node, config) {
@@ -547,11 +659,11 @@ var es5_visitors = (function() {
             var objectProperties = node.properties;
 
             for (var index in objectProperties) {
-                var keyName = _getIdentifierKeyName(objectProperties[index]);
+                var keyName = _getMemberKeyName(objectProperties[index]);
                 if (keyName === null) {
                     continue;
                 }
-                overriddenMethodNames.push(keyName);
+                _addLiteralMember(overriddenMethodNames, keyName, _isAccessor(objectProperties[index]));
             }
         }
 
@@ -561,10 +673,12 @@ var es5_visitors = (function() {
     // NOTE: It's a near-identical method to _getOverridenMethods for optimisation reasons
     // we do not want to check for interfaces while creating an interface
     // and likewise, we do not want to iterate twice through the impl. object's properties to read the interfaces
-    function _getOverridenMethodsAndImplementedInterfaces(node, config) {
+    function _getOverridenMethodsAndImplementedInterfaces(node, config, scope) {
         var result = [];
         var overriddenMethodNames = [];
         var implementedInterfaces = [];
+        var unresolvedInterfaces = [];
+        var hasUnnamedMembers = false;
 
         var interfacesFound = false;
 
@@ -586,11 +700,14 @@ var es5_visitors = (function() {
             	will get 'method1' and 'method3'
             */
             for (var index in objectProperties) {
-                var keyName = _getIdentifierKeyName(objectProperties[index]);
-                // Skip spreads, computed keys, and non-Identifier keys — they
-                // cannot be statically mapped to a Java binding. Without this
-                // guard, valid (non-NS) `.extend({ ...other, foo })` calls in
-                // bundled vendor code (e.g. Zod schemas) would crash the parser.
+                var property = objectProperties[index];
+                if (types.isSpreadElement(property) || property.computed) {
+                    hasUnnamedMembers = true;
+                    continue;
+                }
+                var keyName = _getMemberKeyName(property);
+                // Without this guard, valid (non-NS) `.extend({ ...other, foo })`
+                // calls in bundled vendor code (e.g. Zod schemas) would crash the parser.
                 if (keyName === null) {
                     continue;
                 }
@@ -598,51 +715,164 @@ var es5_visitors = (function() {
                 // if the user has declared interfaces that he is implementing
                 if (!interfacesFound &&
                     keyName.toLowerCase() === "interfaces" &&
-                    types.isArrayExpression(objectProperties[index].value)) {
+                    types.isObjectProperty(property)) {
                     interfacesFound = true;
-                    var interfaces = objectProperties[index].value.elements;
-
-                    for (var i in interfaces) {
-                        var interfaceName = _getWholeInterfaceNameFromInterfacesNode(interfaces[i]);
-                        implementedInterfaces.push(interfaceName);
-                    }
+                    var interfaceList = _resolveInterfaceList(property.value, scope);
+                    implementedInterfaces = interfaceList.names;
+                    unresolvedInterfaces = interfaceList.unresolved;
                 } else {
-                    overriddenMethodNames.push(keyName)
+                    _addLiteralMember(overriddenMethodNames, keyName, _isAccessor(property));
                 }
             }
         }
 
         result.push(overriddenMethodNames);
         result.push(implementedInterfaces);
+        result.push(unresolvedInterfaces);
+        result.push(hasUnnamedMembers);
 
         return result;
     }
 
-    function _getWholeInterfaceNameFromInterfacesNode(node) {
-        var interfaceName = "";
+    var MAX_ALIAS_DEPTH = 32;
 
-        if (types.isMemberExpression(node)) {
-            interfaceName += _resolveInterfacePath(node.object);
-            interfaceName += node.property.name;
+    /*
+     *	What a variable that is never reassigned stands for, or null: the initializer of
+     *	`const name = init`, or for `const { member } = init` and `const { member: name } = init`
+     *	the member of it. Any other pattern binds something the parser cannot tell.
+     */
+    function _constantValue(binding, name) {
+        if (!binding || !binding.constant || !binding.path.isVariableDeclarator() || !binding.path.node.init) {
+            return null;
         }
-
-        return interfaceName;
+        var declarator = binding.path.node;
+        if (types.isIdentifier(declarator.id)) {
+            return { init: declarator.init, member: null };
+        }
+        if (types.isObjectPattern(declarator.id)) {
+            var properties = declarator.id.properties;
+            for (var i = 0; i < properties.length; i++) {
+                var property = properties[i];
+                if (types.isObjectProperty(property) && !property.computed &&
+                    types.isIdentifier(property.value, { name: name })) {
+                    if (types.isIdentifier(property.key)) {
+                        return { init: declarator.init, member: property.key.name };
+                    }
+                    if (types.isStringLiteral(property.key)) {
+                        return { init: declarator.init, member: property.key.value };
+                    }
+                }
+            }
+        }
+        return null;
     }
 
-    function _resolveInterfacePath(node) {
-        var subNode = "";
+    /*
+     *	The dotted Java name an expression stands for, following local aliases such as
+     *	`const IMarker = com.example.IMarker`, or null when only running the script could tell:
+     *	an import, a parameter, a reassigned variable, a call.
+     */
+    function _resolveJavaTypeName(node, scope, depth) {
+        depth = depth || 0;
+        if (!node || depth > MAX_ALIAS_DEPTH) {
+            return null;
+        }
 
         if (types.isMemberExpression(node)) {
-            if (types.isMemberExpression(node.object)) {
-                subNode += _resolveInterfacePath(node.object);
-                subNode += node.property.name + ".";
+            var propertyName;
+            if (!node.computed && types.isIdentifier(node.property)) {
+                propertyName = node.property.name;
+            } else if (node.computed && types.isStringLiteral(node.property)) {
+                propertyName = node.property.value;
             } else {
-                subNode += node.object.name + ".";
-                subNode += node.property.name + ".";
+                return null;
+            }
+
+            // `global.com.example.IMarker` names the same type as `com.example.IMarker`.
+            if (types.isIdentifier(node.object) &&
+                (node.object.name === "global" || node.object.name === "globalThis") &&
+                !(scope && scope.getBinding(node.object.name))) {
+                return propertyName;
+            }
+
+            var owner = _resolveJavaTypeName(node.object, scope, depth + 1);
+            return owner === null ? null : owner + "." + propertyName;
+        }
+
+        if (types.isIdentifier(node)) {
+            var binding = scope && scope.getBinding(node.name);
+            if (!binding) {
+                // A global, such as the `com` or `android` package roots.
+                return node.name;
+            }
+            var value = _constantValue(binding, node.name);
+            var owner = value ? _resolveJavaTypeName(value.init, binding.path.scope, depth + 1) : null;
+            if (owner === null) {
+                return null;
+            }
+            return value.member === null ? owner : owner + "." + value.member;
+        }
+
+        return null;
+    }
+
+    function _describeNode(node) {
+        if (types.isIdentifier(node)) {
+            return node.name;
+        }
+        if (types.isMemberExpression(node) && !node.computed && types.isIdentifier(node.property)) {
+            return _describeNode(node.object) + "." + node.property.name;
+        }
+        return node ? "<" + node.type + ">" : "<empty>";
+    }
+
+    /*
+     *	The Java names in an interfaces list (`@Interfaces([...])` or extend's `interfaces: [...]`).
+     *	`unresolved` lists the entries that could not be named statically: a class built from the
+     *	rest would not implement them.
+     */
+    function _resolveInterfaceList(node, scope, depth) {
+        depth = depth || 0;
+        var result = { names: [], unresolved: [] };
+
+        if (types.isArrayExpression(node)) {
+            node.elements.forEach(function (element) {
+                var name = types.isSpreadElement(element) ? null : _resolveJavaTypeName(element, scope);
+                // A Java interface always has a package; a bare name is an unknown global.
+                if (name && name.indexOf(".") > 0) {
+                    result.names.push(name);
+                } else {
+                    result.unresolved.push(_describeNode(element));
+                }
+            });
+            return result;
+        }
+
+        if (types.isIdentifier(node) && depth < MAX_ALIAS_DEPTH) {
+            var binding = scope && scope.getBinding(node.name);
+            var value = _constantValue(binding, node.name);
+            if (value && value.member === null) {
+                return _resolveInterfaceList(value.init, binding.path.scope, depth + 1);
             }
         }
 
-        return subNode;
+        result.unresolved.push(_describeNode(node));
+        return result;
+    }
+
+    // A class built from part of its members would never call the others from Java; the
+    // runtime generates the class from all of them instead.
+    function _skipIncompleteClass(config, reason) {
+        if (config.logger) {
+            config.logger.info("Not prebuilding a class in " + config.fullPathName + ": it has " + reason);
+        }
+    }
+
+    // No class is better than one missing interfaces: printed whatever the parser's log settings.
+    function _warnUnresolvedInterfaces(unresolved, classDescription, config) {
+        console.warn("WARNING: the static binding generator cannot determine the Java interface(s) " +
+            unresolved.join(", ") + " of " + classDescription + " in " + config.fullPathName +
+            ", so it does not prebuild that class. List the interfaces by their full Java name to prebuild it.");
     }
 
     function _getWholeName(node) {
@@ -716,8 +946,52 @@ var es5_visitors = (function() {
         return undefined;
     }
 
+    // The prototype members of the class declared by `__extends(X, _super)`:
+    // `X.prototype.name = ...` statements, including chained and comma-joined
+    // ones. Statics, and accessors (`Object.defineProperty(X.prototype, ...)`),
+    // are not data properties of the prototype the runtime reads.
     function _getOverriddenMethodsTypescript(path, count) {
         var overriddenMethods = [];
+
+        var extendsCall = path.parentPath && path.parentPath.node;
+        var classIdentifier = types.isCallExpression(extendsCall) && extendsCall.arguments[0];
+        if (!types.isIdentifier(classIdentifier)) {
+            return overriddenMethods;
+        }
+        var className = classIdentifier.name;
+
+        function prototypeMemberName(left) {
+            if (!types.isMemberExpression(left)) {
+                return null;
+            }
+            var target = left.object;
+            if (!types.isMemberExpression(target) || target.computed ||
+                !types.isIdentifier(target.object, { name: className }) ||
+                !types.isIdentifier(target.property, { name: "prototype" })) {
+                return null;
+            }
+            var name = null;
+            if (!left.computed && types.isIdentifier(left.property)) {
+                name = left.property.name;
+            } else if (left.computed && types.isStringLiteral(left.property)) {
+                name = left.property.value;
+            } else {
+                overriddenMethods.hasUnnamedMembers = true;
+            }
+            return name !== null && MEMBER_NAME_PATTERN.test(name) ? name : null;
+        }
+
+        function collect(expression) {
+            if (types.isSequenceExpression(expression)) {
+                expression.expressions.forEach(collect);
+            } else if (types.isAssignmentExpression(expression) && expression.operator === "=") {
+                var name = prototypeMemberName(expression.left);
+                if (name !== null) {
+                    _pushUnique(overriddenMethods, name);
+                }
+                collect(expression.right);
+            }
+        }
 
         var cn = _getParent(path, count)
 
@@ -725,11 +999,7 @@ var es5_visitors = (function() {
         for (var item in cn.node.body) {
             var ci = cn.node.body[item];
             if (types.isExpressionStatement(ci)) {
-                if (types.isAssignmentExpression(ci.expression)) {
-                    if (ci.expression.left.property) {
-                        overriddenMethods.push(ci.expression.left.property.name)
-                    }
-                }
+                collect(ci.expression);
             }
         }
 

@@ -20,6 +20,11 @@
 #include "NativeScriptAssert.h"
 #include "NativeScriptException.h"
 #include "Runtime.h"
+#include <memory>
+
+namespace tns {
+    struct IsolateGate;
+}
 
 namespace tns {
     class CallbackHandlers {
@@ -35,21 +40,54 @@ namespace tns {
                                      const ArgsWrapper &argWrapper,
                                      const v8::Local<v8::Object> &implementationObject,
                                      bool isInterface,
-                                     const std::string &baseClassName = std::string());
+                                     const std::string &baseClassName = std::string(),
+                                     uint64_t defaultOverrides = 0,
+                                     const std::vector<std::string> *contentMemberNames = nullptr,
+                                     jclass *resolvedClass = nullptr,
+                                     const v8::Persistent<v8::ObjectTemplate> *instanceTemplate = nullptr,
+                                     DispatchOverrides *dispatchOverrides = nullptr);
 
+        // Whether GetImplementedInterfaces would list any interface, without calling Java.
+        static bool HasImplementedInterfaces(v8::Isolate *isolate, const v8::Local<v8::Object> &implementationObject);
+
+        // com.tns.Runtime.getDefaultMethodNames of the interface.
+        static std::vector<std::string> GetDefaultMethodNames(const std::string &interfaceName);
+
+        /*
+         * contentMemberNames, when given, are the method overrides of a class generated
+         * at runtime, instead of the implementation object's function-valued members.
+         * hasExplicitName: fullClassName is the name the script passed to extend().
+         */
         static jclass ResolveClass(v8::Isolate *isolate, const std::string &baseClassName,
                                    const std::string &fullClassName,
                                    const v8::Local<v8::Object> &implementationObject,
-                                   bool isInterface);
+                                   bool isInterface,
+                                   const std::vector<std::string> *contentMemberNames = nullptr,
+                                   bool hasExplicitName = false);
+
+        /*
+         * The interface names the implementation object's `interfaces` array lists,
+         * dot-separated, as GetImplementedInterfaces passes them to Java.
+         */
+        static std::vector<std::string>
+        CollectImplementedInterfaceNames(v8::Isolate *isolate, const v8::Local<v8::Object> &implementationObject);
+
+        /*
+         * The member set a content-keyed class name is derived from: the names of the
+         * object's own enumerable data properties that can name a Java method, except
+         * the ones extend() and __extends add, sorted by bytes and without duplicates.
+         */
+        static std::vector<std::string>
+        CollectContentMemberNames(v8::Isolate *isolate, const v8::Local<v8::Object> &implementationObject);
 
         static std::string ResolveClassName(v8::Isolate *isolate, jclass &clazz);
 
         static v8::Local<v8::Value>
-        GetArrayElement(v8::Local<v8::Context> context, const v8::Local<v8::Object> &array, uint32_t index,
+        GetArrayElement(v8::Isolate *isolate, v8::Local<v8::Context> context, const v8::Local<v8::Object> &array, uint32_t index,
                         const std::string &arraySignature);
 
         static void
-        SetArrayElement(v8::Local<v8::Context> context, const v8::Local<v8::Object> &array, uint32_t index,
+        SetArrayElement(v8::Isolate *isolate, v8::Local<v8::Context> context, const v8::Local<v8::Object> &array, uint32_t index,
                         const std::string &arraySignature, v8::Local<v8::Value> &value);
 
         static int GetArrayLength(v8::Isolate *isolate, const v8::Local<v8::Object> &arr);
@@ -62,7 +100,8 @@ namespace tns {
 
         static v8::Local<v8::Value>
         CallJSMethod(v8::Isolate *isolate, JNIEnv *_env, const v8::Local<v8::Object> &jsObject,
-                     const std::string &methodName, jobjectArray args);
+                     const v8::Local<v8::String> &methodName, const JavaCallArgs &args,
+                     DispatchOverrides *dispatchOverrides = nullptr, int methodNameId = -1);
 
         static v8::Local<v8::Value>
         GetJavaField(v8::Isolate *isolate, const v8::Local<v8::Object> &caller,
@@ -93,8 +132,7 @@ namespace tns {
 
         static void ExitMethodCallback(const v8::FunctionCallbackInfo<v8::Value> &args);
 
-        static void CreateGlobalCastFunctions(v8::Isolate *isolate,
-                                              const v8::Local<v8::ObjectTemplate> &globalTemplate);
+        static bool AddCastFunctions(v8::Local<v8::Context> context, v8::Local<v8::Object> target);
 
         static std::vector<std::string> GetTypeMetadata(const std::string &name, int index);
 
@@ -125,6 +163,22 @@ namespace tns {
         static v8::Local<v8::Object> FindClass(v8::Isolate *isolate, const std::string &className);
 
         static void NewThreadCallback(const v8::FunctionCallbackInfo<v8::Value> &args);
+
+        /*
+         * Installs the `Worker` constructor on `globalTemplate` and keeps its
+         * template for WorkerConstructor.
+         */
+        static void InitWorkerConstructor(v8::Isolate *isolate,
+                                          v8::Local<v8::ObjectTemplate> globalTemplate);
+
+        /*
+         * The Worker constructor of `context`: the function the template
+         * InitWorkerConstructor installed produces for it, which is the object
+         * the global of that name was created with, whatever
+         * `globalThis.Worker` names by now. Empty, with an exception pending,
+         * when the runtime is tearing down.
+         */
+        static v8::MaybeLocal<v8::Function> WorkerConstructor(v8::Local<v8::Context> context);
 
         /*
          * parent -> worker messaging
@@ -168,12 +222,14 @@ namespace tns {
         CallbackHandlers() {
         }
 
-        static void AdjustAmountOfExternalAllocatedMemory(JEnv &env, v8::Isolate *isolate);
+        static void AdjustAmountOfExternalAllocatedMemory(v8::Isolate *isolate, int64_t usedJavaMemory);
 
         /*
          * Helper method that creates a java string array for sending strings over JNI
          */
         static jobjectArray GetJavaStringArray(JEnv &env, int length);
+
+        static jobjectArray ToJavaStringArray(JEnv &env, const std::vector<std::string> &values);
 
         static void validateProvidedArgumentsLength(const v8::FunctionCallbackInfo<v8::Value> &args, int expectedSize);
 
@@ -187,9 +243,17 @@ namespace tns {
 
         static jfieldID CURRENT_OBJECTID_FIELD_ID;
 
-        static jmethodID MAKE_INSTANCE_STRONG_ID;
+        static jfieldID CURRENT_OBJECTCLASS_FIELD_ID;
+
+        class ConstructionScope;
+
+        static jmethodID REGISTER_CONSTRUCTED_INSTANCE_ID;
+
+        static jmethodID NEW_INTERFACE_PROXY_ID;
 
         static jmethodID GET_TYPE_METADATA;
+
+        static jmethodID GET_DEFAULT_METHOD_NAMES;
 
         static jmethodID ENABLE_VERBOSE_LOGGING_METHOD_ID;
 
@@ -201,21 +265,6 @@ namespace tns {
 
         static FieldAccessor fieldAccessor;
 
-        struct JavaObjectIdScope {
-            JavaObjectIdScope(JEnv &env, jfieldID fieldId, jobject runtime, int javaObjectId)
-                    : _env(env), _fieldID(fieldId), _runtime(runtime) {
-                _env.SetIntField(_runtime, _fieldID, javaObjectId);
-            }
-
-            ~JavaObjectIdScope() {
-                _env.SetIntField(_runtime, _fieldID, -1);
-            }
-
-        private:
-            JEnv _env;
-            jfieldID _fieldID;
-            jobject _runtime;
-        };
 
         static std::atomic_int64_t count_;
 
@@ -230,9 +279,11 @@ namespace tns {
 
 
         struct CacheEntry {
-            CacheEntry(v8::Isolate* isolate, v8::Local<v8::Function> callback)
+            CacheEntry(v8::Isolate* isolate, v8::Local<v8::Function> callback,
+                       std::shared_ptr<IsolateGate> gate)
                     : isolate_(isolate),
-                      callback_(isolate, callback) {
+                      callback_(isolate, callback),
+                      gate_(std::move(gate)) {
             }
 
             ~CacheEntry() {
@@ -241,6 +292,8 @@ namespace tns {
 
             v8::Isolate* isolate_;
             v8::Global<v8::Function> callback_;
+            // null for the main isolate, which is never disposed
+            std::shared_ptr<IsolateGate> gate_;
         };
 
         static robin_hood::unordered_map<uint64_t, CacheEntry> cache_;

@@ -22,20 +22,29 @@ const intrinsics = {
   // Constructors.
   Date,
   Error,
+  EvalError,
   FinalizationRegistry,
   Map,
   Number,
+  Promise,
   RangeError,
+  ReferenceError,
   Set,
   String,
+  SyntaxError,
   TypeError,
   Uint8Array,
   Uint32Array,
+  URIError,
   URL,
+  WeakMap,
   WeakRef,
+  WeakSet,
 
   // Well-known symbols.
+  SymbolFor: Symbol.for,
   SymbolIterator: Symbol.iterator,
+  SymbolKeyFor: Symbol.keyFor,
   SymbolToStringTag: Symbol.toStringTag,
 
   // Namespaces / prototypes.
@@ -62,6 +71,8 @@ const intrinsics = {
   ObjectIs: Object.is,
   ObjectKeys: Object.keys,
   ObjectSetPrototypeOf: Object.setPrototypeOf,
+  // Promise.resolve reads its receiver to pick the species to construct.
+  PromiseResolve: Promise.resolve.bind(Promise),
 
   // Instance methods, uncurried.
   ArrayPrototypeForEach: uncurryThis(Array.prototype.forEach),
@@ -81,8 +92,11 @@ const intrinsics = {
   MapPrototypeEntries: uncurryThis(Map.prototype.entries),
   MapPrototypeGet: uncurryThis(Map.prototype.get),
   MapPrototypeSet: uncurryThis(Map.prototype.set),
+  ObjectPrototypeHasOwnProperty: uncurryThis(Object.prototype.hasOwnProperty),
+  ObjectPrototypeIsPrototypeOf: uncurryThis(Object.prototype.isPrototypeOf),
   ObjectPrototypePropertyIsEnumerable: uncurryThis(Object.prototype.propertyIsEnumerable),
   ObjectPrototypeToString: uncurryThis(Object.prototype.toString),
+  PromisePrototypeThen: uncurryThis(Promise.prototype.then),
   RegExpPrototypeTest: uncurryThis(RegExp.prototype.test),
   RegExpPrototypeToString: uncurryThis(RegExp.prototype.toString),
   SetPrototypeAdd: uncurryThis(Set.prototype.add),
@@ -96,7 +110,19 @@ const intrinsics = {
   StringPrototypeSlice: uncurryThis(String.prototype.slice),
   StringPrototypeStartsWith: uncurryThis(String.prototype.startsWith),
   SymbolPrototypeToString: uncurryThis(Symbol.prototype.toString),
+  WeakMapPrototypeDelete: uncurryThis(WeakMap.prototype.delete),
+  WeakMapPrototypeGet: uncurryThis(WeakMap.prototype.get),
+  // The upsert proposal: undefined where V8 does not ship it.
+  WeakMapPrototypeGetOrInsert: typeof WeakMap.prototype.getOrInsert === "function"
+      ? uncurryThis(WeakMap.prototype.getOrInsert) : undefined,
+  WeakMapPrototypeGetOrInsertComputed: typeof WeakMap.prototype.getOrInsertComputed === "function"
+      ? uncurryThis(WeakMap.prototype.getOrInsertComputed) : undefined,
+  WeakMapPrototypeHas: uncurryThis(WeakMap.prototype.has),
+  WeakMapPrototypeSet: uncurryThis(WeakMap.prototype.set),
   WeakRefPrototypeDeref: uncurryThis(WeakRef.prototype.deref),
+  WeakSetPrototypeAdd: uncurryThis(WeakSet.prototype.add),
+  WeakSetPrototypeDelete: uncurryThis(WeakSet.prototype.delete),
+  WeakSetPrototypeHas: uncurryThis(WeakSet.prototype.has),
 
   // Iterator-protocol escape hatches: the captured `next` of the live map/set
   // iterator prototypes, so entries can be walked with early exit even after

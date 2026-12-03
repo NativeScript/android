@@ -30,6 +30,21 @@ class WorkerInspectorClient;
 #endif
 
 /*
+ * Lets a thread other than the worker's own take the worker's Locker without
+ * racing its disposal. A caller holds `mutex`, gives up if `open` is false,
+ * and releases `mutex` only once it owns the Locker. The worker's shutdown
+ * closes the gate before it takes its teardown Locker, so a closed gate means
+ * the isolate may already be gone.
+ *
+ * Never take `mutex` while holding the worker's Locker: a gated caller waits
+ * for that Locker with `mutex` held.
+ */
+struct IsolateGate {
+    std::mutex mutex;
+    bool open = true;
+};
+
+/*
  * Owns a worker's native thread and its lifecycle, mirroring the iOS
  * runtime's WorkerWrapper. The thread is a std::thread that attaches to the
  * JVM, prepares a Java Looper (so worker/plugin code can keep using Android
@@ -53,6 +68,7 @@ public:
     bool IsTerminating() const { return isTerminating_; }
     bool IsClosing() const { return isClosing_; }
     bool IsDisposed() const { return isDisposed_; }
+    const std::shared_ptr<IsolateGate>& Gate() const { return gate_; }
 
     /*
      * Spawns the (detached) worker thread. The thread holds a shared_ptr to
@@ -89,12 +105,15 @@ public:
 
     /*
      * Posts the worker object's `onerror` invocation to the parent's thread.
-     * Strings only - must not hold any v8 handles from the worker isolate.
+     * `thrown` is the value the worker threw, when there is one: its name and
+     * message are read here, on the worker's isolate, for the parent to
+     * rebuild the error from. Without it the parent's error is an Error
+     * carrying `message`. Strings only cross to the parent's thread.
      */
-    void PassUncaughtExceptionFromWorkerToParent(const std::string& message,
-                                                 const std::string& filename,
-                                                 const std::string& stackTrace,
-                                                 int lineno);
+    void PassUncaughtExceptionFromWorkerToParent(
+            const std::string& message, const std::string& filename,
+            const std::string& stackTrace, int lineno,
+            v8::Local<v8::Value> thrown = v8::Local<v8::Value>());
 
     /*
      * WHATWG parity: the worker's implicit port message queue starts disabled;
@@ -130,6 +149,16 @@ public:
     static void ClearWorkerOnParent(int workerId);
 
     /*
+     * Parent thread only, from the worker thread's last act: dispatches
+     * `nsworkerended` on the Worker object and only then releases it. The
+     * Worker object stays rooted from construction until this runs, so a
+     * terminate() that is still draining can never lose its wrapper. A parent
+     * that is itself tearing down clears its children directly and never gets
+     * here, so the notification is best effort.
+     */
+    static void NotifyThreadEndedOnParent(int workerId);
+
+    /*
      * Terminates and clears all workers whose parent is the given isolate.
      * Must run on the parent's thread, before the parent isolate is disposed
      * (the children's Worker object persistents live in that isolate).
@@ -153,8 +182,10 @@ public:
 
 #ifdef APPLICATION_IN_DEBUG
     /*
-     * Worker thread (console.* fires on the isolate's own thread). Forwards
-     * to the worker's inspector so the log reaches DevTools' worker target.
+     * Any thread holding the worker isolate's Locker: the worker thread, or
+     * the main thread while it runs a worker callback through
+     * __runOnMainThread. Forwards to the worker's inspector so the log
+     * reaches DevTools' worker target.
      */
     void ConsoleLog(v8_inspector::ConsoleAPIType method,
                     const std::vector<v8::Local<v8::Value>>& args);
@@ -172,13 +203,19 @@ private:
     static void FireErrorOnParentWorkerObject(int workerId, const std::string& message,
                                             const std::string& stackTrace,
                                             const std::string& filename, int lineno,
-                                            const std::string& threadName);
+                                            const std::string& threadName,
+                                            v8::Local<v8::String> errorName,
+                                            v8::Local<v8::String> errorMessage);
 
     v8::Isolate* parentIsolate_;
     // The parent runtime's task queue; weak so a child outliving its parent
     // just drops its posts instead of touching a dead runtime.
     std::weak_ptr<EventLoop> parentTasks_;
+    // Written by the worker thread only: published once the runtime is up,
+    // withdrawn before the isolate is disposed. Any other thread reads and uses
+    // it under workerIsolateMutex_.
     std::atomic<v8::Isolate*> workerIsolate_;
+    std::mutex workerIsolateMutex_;
     Runtime* runtime_;
 
     const int workerId_;
@@ -203,6 +240,7 @@ private:
     std::atomic_bool isClosing_;
     std::atomic_bool isTerminating_;
     std::atomic_bool isDisposed_;
+    const std::shared_ptr<IsolateGate> gate_ = std::make_shared<IsolateGate>();
     // False until the entry script has finished evaluating
     // (EnableMessageQueue); DrainPendingTasks leaves the queue untouched while
     // disabled. Written and read on the worker thread only - the atomic is
@@ -238,7 +276,13 @@ private:
     void DestroyInspector();
 
     WorkerInspectorClient* inspector_ = nullptr;
-    std::mutex inspectorMutex_;
+    // Held across consoleLog, which allocates and runs user JS while it
+    // stringifies the arguments; releasing it there would let the worker
+    // thread delete the client under a __runOnMainThread caller. Recursive
+    // because that call re-enters on the same thread: a nested console call
+    // from a getter, or a near-heap-limit callback raised by an allocation,
+    // which calls Terminate().
+    std::recursive_mutex inspectorMutex_;
 #endif
 
     static std::mutex registryMutex_;

@@ -95,19 +95,33 @@ Node's single-quoted style.
 
 ### `ns:runtime`
 
-Runtime-level configuration. Keys, value domains, and scope are defined and
-validated natively; the module surface is a thin frozen wrapper.
+Runtime-level configuration and runtime plumbing. Keys, value domains, and
+scope are defined and validated natively; the module surface is a thin frozen
+wrapper.
 
 | export | description |
 |---|---|
 | `setConfig(key, value)` | Sets a runtime config key. Throws `TypeError` on an unknown key, an invalid value, or (for process-wide keys) when called from a worker isolate. |
 | `getConfig(key)` | Returns the current value of a config key. Throws `TypeError` on an unknown key. Readable from any isolate. |
+| `getWrapperLifetimeStats()` | Wrapper lifetime counters for the calling isolate (see [Wrapper lifetime](#wrapper-lifetime)). A fresh object on every call. |
+| `getWrapperClassCounts()` | Per Java class name (`<unknown>` for a link whose class was never recorded), the calling isolate's live `wrappers`, the `canaries` among them and the canary `states` (see [Wrapper lifetime](#wrapper-lifetime)). |
+| `findLeakCycles()` | Experimental and slow, debug builds only (release builds throw): joins a V8 heap snapshot and a Java heap dump to find the JS ↔ Java cycles canary mode keeps alive (see [Wrapper lifetime](#wrapper-lifetime)). |
+| `escapeException(x)` | Returns an `Error` branded so that, when it is thrown back across a native callback boundary, the native caller receives the original native exception `x` carries rather than the runtime's wrapper exception. Idempotent: a branded error is returned unchanged. Throws `TypeError` when called with no argument. The global `interop.escapeException` is this same function (see [Legacy globals](#legacy-globals)). |
+
+*Platform note (Android):* the original exception is the Java throwable `x`
+wraps, or its `nativeException`; a Java `catch` of the concrete type then
+matches instead of receiving a `com.tns.NativeScriptException`. A branded error
+with no underlying throwable escapes as a `com.tns.NativeScriptException`
+carrying the JS message and stack, as an unbranded one does, but bypasses
+`discardUncaughtJsExceptions`.
 
 Config keys:
 
 | key | values | scope | default |
 |---|---|---|---|
 | `debug` | comma-separated category list, e.g. `"esm,fetch"` | process-wide (main-isolate writes only; read live by every isolate) | the `NS_DEBUG` environment variable, or `""` |
+| `wrapperLifetimeMode` | `"resurrecting"` \| `"canary"` | process-wide, read-only | the app config `"wrapperLifetime": { "mode": … }`, or `"resurrecting"` |
+| `wrapperLifetimeScope` | `"extended"` \| `"all"` | process-wide, read-only | the app config `"wrapperLifetime": { "scope": … }`, or `"extended"` |
 
 iOS additionally registers `releasedObjectPolicy`, which governs access to a
 wrapper whose native counterpart has already been released. Android does not
@@ -136,9 +150,195 @@ The `TypeError` messages are part of the contract:
 | bad `getConfig` arity or non-string key | `getConfig expects (key: string)` |
 | process-wide key written from a worker | `'<key>' is process-wide and can only be set from the main isolate` |
 | non-string `debug` value | `'debug' must be a comma-separated category string (<categories>), or '' to disable tracing` |
+| `setConfig` of `wrapperLifetimeMode` or `wrapperLifetimeScope` | `'<key>' is read-only; set "wrapperLifetime" in the app config` |
 
 `<categories>` is the runtime's own list of valid category names, which on
 Android expands to `esm,fetch,registry`.
+
+#### Wrapper lifetime
+
+How the JS wrappers of Java objects live is chosen once per process by the
+top-level `"wrapperLifetime"` object of the app's `package.json`, the same key
+iOS reads:
+
+```json
+{ "wrapperLifetime": { "mode": "canary", "scope": "all" } }
+```
+
+A value that is not an object, or an unknown `mode` or `scope`, logs a warning
+and keeps the default. `"rooted"` is iOS-only: it reads native retain counts,
+which Java does not have. `scope` chooses whose JS properties a mode other
+than `"resurrecting"` keeps while Java holds the object: `"extended"` those of
+instances of JS-extended classes, `"all"` those of every wrapper.
+`"resurrecting"` treats every wrapper alike whatever the scope.
+
+`"resurrecting"` (the default) keeps a collected wrapper while Java may still
+hold its object. The first collection resurrects it and makes the Java side
+weak; a later collection releases the wrapper only once Java has collected the
+object. The JS properties of a wrapper whose object Java holds therefore
+survive, but the Java objects those properties reference were made weak in
+the same collection, and Java may collect them under the wrapper: touching one
+then throws `Attempt to use cleared object reference`.
+
+`getWrapperLifetimeStats()` returns counters for the calling isolate, kept in
+every build on cold paths only:
+
+| counter | counts |
+|---|---|
+| `resurrections` | finalizer passes that kept a collected wrapper until the Java side says whether its object is still alive. Every pass counts, so a wrapper JS dropped counts at least twice (once to weaken the Java side, once more to check whether Java collected the object) and one whose object Java holds counts again on every major GC. Unlike iOS's counter of the same name, it is not a number of wrappers native code kept alive |
+| `weakened` | Java objects held weakly because their wrapper was collected |
+| `collected` | wrappers released because Java had collected their object |
+| `releasedExplicitly` | links released through `__releaseNativeCounterpart` |
+| `releasedAccesses` | lookups of the Java object of a wrapper whose link was released or whose Java object Java had already collected: calling its methods, using its fields or passing it to Java. Resolving an overloaded method looks its arguments up too, so one call can count more than once |
+| `canaryStates` | `"canary"` only: state objects created to hold JS properties |
+| `canaryNativeDeaths` | `"canary"` only: state objects let go of because Java collected their object |
+| `canaryInterceptedWrites` | `"canary"` only: writes to canaries the write handler saw. Canaries without state have no handler |
+| `canaryCachedWrites` | `"canary"` only: of those writes, rewrites of a name the handler knew to be a plain data property of the state, mirrored with one store |
+| `canaryCachedFieldWrites` | `"canary"` only: of those writes, Java field writes the handler placed from an earlier write of the same name through an object with the same prototype, without looking the name up along the prototype chain |
+| `canaryRebuilds` | `"canary"` only: canaries built anew for a JS-extended instance whose previous canary died while Java kept the object |
+| `weakCollectionNativeCalls` | `"canary"` only: calls the weak collections make into the runtime: to make the key of a canary's Java object, to find the canary for a key, and to learn about canaries built for keyed objects since the last such call. A lookup of a value that was never a key makes none of its own, but the first lookup that misses after the runtime built such canaries, whatever value it looks up, makes that last call |
+
+In `"canary"` mode only array buffers backed by Java buffers resurrect;
+`weakened` counts objects held weakly because their canary died while they
+had a record (JS state, a weak-collection key, or a JS-extended instance),
+and `collected` counts canaries whose object had none, which Java no longer
+holds for JS.
+
+`"canary"` is the resurrection-free model the iOS runtime and the Node-API
+runtimes share. Every wrapper of a Java object is a canary: a phantom-weak JS
+object that dies with its JS references. `scope` chooses which canaries keep
+their JS properties:
+
+| mode / scope | JS-extended instances | other wrappers |
+|---|---|---|
+| `"resurrecting"` (either scope) | resurrected | resurrected |
+| `"canary"` / `"extended"` (default) | canaries with state | canaries without state |
+| `"canary"` / `"all"` | canaries with state | canaries with state |
+
+- **State.** On a canary with state, a masking named interceptor (a setter, a
+  deleter and a definer, nothing that runs on reads) mirrors every JS property
+  written to the canary into a separate state object and lets V8 apply the
+  write to the canary too, so reads cost what they cost on a plain object. A
+  write that resolves to a Java field, another inherited accessor or a
+  read-only property is not state. The state lives until Java collects the
+  object; a canary built later for the same object gets its properties back,
+  attributes, accessors and symbol keys included.
+- **Java's side.** While a canary is alive, Java holds its object strongly.
+  When it dies, Java holds an object with state weakly and releases any other.
+  A thread watching those weak references tells the runtime when Java collects
+  an object, and its state is let go of under the isolate's lock: on the
+  runtime's thread, or on a thread calling in under
+  `enableMultithreadedJavascript`.
+- **JS-extended instances** (`extend()`, interface implementations, Java
+  objects of those classes) keep a record from the moment they are registered,
+  whether or not JS wrote to them, so that Java can still call into JS after
+  their canary died: the runtime builds a new canary with the instance's
+  prototype, implementation object and state.
+- **Canaries without state.** Under `"extended"`, the wrapper of a Java
+  object that is not a JS-extended instance (Java arrays included) has no write
+  handler and no state. Once JS drops it, it dies and Java no longer holds the
+  object for JS; when Java hands the object back later, its wrapper is a new
+  object without the old one's JS properties. JS properties on plain native
+  objects are therefore not preserved under `"extended"`: keep such state on a
+  JS object of your own, such as a `WeakMap` keyed by the native object (in
+  canary mode its entries live exactly as long as the Java object, see below),
+  or use `"all"`, which gives every wrapper state.
+  Array buffers backed by Java buffers keep the `"resurrecting"` lifetime under
+  either scope.
+
+What this trades: nothing JS references is released under it, and the state of
+an object Java holds keeps everything it references. So state that references
+its own object (a closure over `this`, `this.onTap = this.onTap.bind(this)`,
+a `WeakMap` value naming it) keeps the object alive, through Java, for as long
+as the cycle lasts; break such back references with a `WeakRef`.
+`getWrapperClassCounts()` shows which classes grow across a repeated journey.
+Java clears a watched object's `WeakReference` before it finalizes the object,
+so a call a `finalize()` makes into a JS-implemented method has no object to
+run on: it is dropped with a warning in the log (a primitive return gets its
+type's default value), as is a Java call into an object whose link was
+released. Other limits, as on
+iOS: `Object.freeze`, `seal` and `preventExtensions` throw
+on any wrapper built from a template that carries the write handler
+(JS-extended instances, and every wrapper under `"all"`, released ones included); index-keyed properties are not mirrored and die with the canary;
+a write through an object whose prototype is a canary lands on that object;
+a prototype set later with `Object.setPrototypeOf` or `__proto__` is not
+state, and a rebuilt canary has the prototype it was built with (V8 reports
+no prototype change to the handler). Native `#private` fields are branded on
+the canary and do not carry over. A class that extends a Java class with
+`class X extends java.lang.Object` and no `extend()` (Java cannot call its
+overrides either) is linked as a plain wrapper: under `"extended"`, a canary
+built later for one of its objects has the Java class's prototype, not
+`X.prototype`, and none of the old canary's JS properties.
+A canary built after another died is a new JS object, which `===` cannot tell
+because nothing kept the old one. `__releaseNativeCounterpart` drops the
+object's state with its link, and the released canary is a plain JS object
+from then on: what the weak collections keyed on its Java object stays keyed
+on it, and lives as long as it does.
+
+**Finding leaked cycles (experimental).** Each heap has its own collector,
+so neither sees a cycle that crosses into the other. `findLeakCycles()` joins
+them into one graph and asks what a single collector would keep: the JS heap
+from a V8 heap snapshot (its roots minus the runtime's handles to canary
+records), the Java heap from an HPROF dump (`android.os.Debug.dumpHprofData`;
+its GC roots minus the runtime's object table, `Reference` referents skipped),
+and the runtime's own edges between them (a live wrapper holds its Java object;
+a Java object holds its canary record: state, weak-collection key, prototype
+and implementation object; a Java object held weakly for a resurrected wrapper holds that wrapper). A `WeakMap` value is followed from its key only. A Java object the
+runtime holds for a live wrapper, and that nothing else reaches, is leaked. For each, the report gives the path from the Java
+object to its own wrapper through fields, properties and the runtime's edges,
+a `signature` (the path's node labels from their smallest rotation, free of
+ids), and the Java classes of the leaked objects on it (`members`).
+`leakedOutsideCycles` counts leaked objects on no reported cycle: held by one,
+or past the search limits (`truncated`: after 256 searches, or a search that
+visited 2,000,000 nodes). V8 collects and the runtime settles the wrappers that
+died before the snapshot, and Java is collected twice before the dump, so
+objects only weak entries hold are gone and not counted. The report also gives
+`mode`, `probed` (the Java objects modeled), `jsNodes`, `javaObjects`,
+`dumpBytes` and `durationMs`. In `"resurrecting"` mode the report is empty and no dump is taken:
+resurrection breaks these cycles. Under `"canary"` every wrapper is a canary
+in either scope, so under `"extended"` too a cycle through a plain wrapper,
+which resurrection used to break, is reported as a leak.
+
+The probe is built into debug runtimes only; in a release build the function
+exists but throws `findLeakCycles is available in debug builds only`. It suspends the whole process for the dump, writes the Java heap to
+the app's cache directory (deleted once parsed, and swept by the next probe if
+the process died first) and builds graphs of both heaps in native memory, so
+it takes seconds; on the main thread that can trip an ANR. The snapshot and
+the dump are taken one after the other, not atomically. Only the calling
+runtime's wrappers are modeled: an object held only through another runtime's
+(a worker's) wrappers can read as leaked, and probes in several runtimes run
+one at a time. Cycles through JNI global references native code holds are
+missed, since those are roots. The V8 object ids the snapshot assigns are
+cleared afterwards, unless DevTools is connected and relies on them.
+
+**Weak collections.** What could notice a new canary is whatever keys on the
+old one without keeping it, so in canary mode a builtin
+(`js/weak-collections.js`) replaces `WeakMap`, `WeakSet`, `WeakRef` and
+`FinalizationRegistry` with subclasses that key a Java object whose wrapper is
+a canary by an opaque, frozen key the object's record holds. Entries and
+targets therefore live exactly as long as the Java object; `WeakRef.prototype.deref`
+(and the `get` alias) returns the live canary, a new one with the object's
+state, or `undefined` once Java collected the object. `set`, `add`,
+`getOrInsert`, `new WeakRef` and `register` create the key; lookups never do.
+Neither gives the object a state. A Proxy around a Java object stays a
+key of its own, and every other value passes through to the standard
+collection. The cost is the other side of the same rooting: a `WeakMap` value
+that references its Java key keeps the key, its record and so the Java object
+alive for as long as the map lives. And `deref` builds a canary, which holds
+the Java object strongly until it dies again, so a `WeakRef` to a Java object
+that is dereferenced on every frame or event may keep the object from ever
+being collected. In canary mode, an operation that can create the key costs a
+native call for a Java object the collection does not hold yet; a plain JS
+object costs only a V8 fast call that rules it out. Lookups (`get`, `has`,
+`delete`, `unregister`, `deref`) make no native call, except a `deref` that
+has to build a canary, and the first lookup that misses after the runtime
+built canaries for keyed objects, which makes one call for all of them. An
+operation that can create the
+key also checks its receiver first so that a call that fails leaves no key
+behind; that check names `has` (or
+`unregister`) in its `TypeError`. The collections are subclasses of the
+standard ones, which shows: `Object.getPrototypeOf(WeakMap.prototype)` is the
+standard prototype, and `WeakMap.toString()` is not native code.
 
 Remote-module security (`security.allowRemoteModules`,
 `security.remoteModuleAllowlist`) is **not** part of this surface. Those
@@ -170,6 +370,53 @@ a release build that cannot be diagnosed.
 `TNS.esm`, `TNS.fetch`, `TNS.registry` — so `adb logcat -s TNS.esm` can filter
 them without matching message text.
 
+### `ns:interop`
+
+The cross-platform interop surface: working with native values, as opposed to
+finding native symbols. It exists on every platform with whatever members that
+platform supports, so a feature check (`"Pointer" in interop`) is how portable
+code asks; a member a platform lacks is absent, never present-but-throwing.
+
+On Android the namespace is **empty**: Android has none of the native-memory
+members iOS exports here (`Pointer`, `Reference`, `sizeof`, …). It is still a
+frozen module, so `import * as interop from "ns:interop"` resolves everywhere.
+
+### `ns:interop/android`
+
+Java-specific interop helpers. Android only: on other platforms the specifier
+is not registered and fails like any unknown builtin.
+
+| export | description |
+|---|---|
+| `long(x)`, `byte(x)`, `short(x)`, `char(x)`, `float(x)`, `double(x)` | Mark a JS value as the named Java primitive, for overload resolution and argument conversion: `method(long("123456789012"))` picks the `long` overload and passes the full 64-bit value. Each takes exactly one argument. |
+| `newArray(type, length)` | Creates a Java array of `length` elements. `type` is a primitive type name (`"int"`, `"char"`, `"boolean"`, …), a fully qualified Java class name (`"java.lang.String"`), or a Java class constructor (`java.lang.String`). Throws on any other arity, a non-integer or negative length, or a class name that does not resolve. |
+
+```js
+import { long, newArray } from "ns:interop/android";
+
+const bytes = newArray("byte", 1024); // byte[1024]
+const names = newArray(java.lang.String, 3); // String[3]
+someJavaObject.setTimestamp(long(Date.now()));
+```
+
+### Legacy globals
+
+Before these modules existed the same functions were reachable only as
+globals, and app code and `@nativescript/core` read them at module top level.
+They remain, installed before any app code runs, as **aliases of the module
+exports** — the very same function objects, per realm:
+
+| global | module export |
+|---|---|
+| `interop.escapeException` | `ns:runtime`'s `escapeException` |
+| `long`, `byte`, `short`, `char`, `float`, `double` (Android) | `ns:interop/android`'s members of those names |
+| `Array.create` (Android) | `ns:interop/android`'s `newArray` |
+
+The global `interop` object, the cast globals and `Array.create` are ordinary
+writable, enumerable, configurable data properties. On Android the global
+`interop` has exactly one member, `escapeException`; it is a plain object, not
+the `ns:interop` namespace. New code should import from the modules.
+
 ### `ns:module`
 
 The module-loader control surface: import-map vocabulary, registry
@@ -179,9 +426,11 @@ apply, worker teardown) belongs to whatever tooling drives it.
 
 | export | description |
 |---|---|
-| `configureLoader(config)` | Installs loader policy for the calling isolate. Sections: `importMap` (`imports` + `scopes`), `volatilePatterns` (URL substrings always re-fetched), `canonicalization` (registry-keying vocabulary). Each **present** section replaces its state wholesale, an empty array included. Throws `TypeError` on any malformed input, having validated the whole config first, so a rejected call installs nothing. |
-| `invalidateModules(urls)` | Evicts the given URLs (canonicalized) from the module registry and marks them bust-next-fetch, so the next network fetch bypasses every HTTP cache layer. Takes an array of strings; throws `TypeError` otherwise. |
+| `configureLoader(config)` | Installs loader policy for the calling isolate. Sections: `importMap` (`imports` + `scopes`), `volatilePatterns` (URL substrings re-requested on every import instead of reused from the registry; see [HTTP caching](#http-caching)), `canonicalization` (registry-keying vocabulary). Each **present** section replaces its state wholesale, an empty array included. Throws `TypeError` on any malformed input, having validated the whole config first, so a rejected call installs nothing. |
+| `invalidateModules(urls)` | Evicts the given URLs (canonicalized) from the module registry, so the next import of each requests it again. That request is an ordinary one: the server's caching headers decide whether a cache may answer it; see [HTTP caching](#http-caching). Takes an array of strings; throws `TypeError` otherwise. |
 | `getLoadedModuleUrls()` | The URL-like keys currently in the module registry, as an array of strings (used to compute full-reload eviction sets). |
+| `setHttpCacheEnabled(enabled)` | Turns the HTTP module cache on or off for the whole process: every isolate, workers included, from each one's next fetch on. Throws `TypeError` unless `enabled` is a boolean. See [Turning the cache off and clearing it](#turning-the-cache-off-and-clearing-it). |
+| `clearHttpCache()` | Wipes the HTTP module cache before returning. See [Turning the cache off and clearing it](#turning-the-cache-off-and-clearing-it). |
 | `createRequire(filenameOrURL)` | A `require` resolving against `filenameOrURL`'s directory (a trailing slash names the directory itself). Accepts an absolute path string, a `file:` URL string, or a URL object; anything else throws `TypeError`, and an `http(s)` base is refused outright because `require()` of a dev-served module is not supported — import those. ES module graphs load under Node's `require(esm)` rule: a graph containing top-level await is refused before it evaluates. |
 | `createPumpingRequire(filenameOrURL, options?)` | Same argument contract and same resolution, but an ES module graph with top-level await is evaluated by driving the loop until it settles, instead of being refused. **Callable only from a task context.** See [Pumping requires](#pumping-requires). |
 
@@ -206,6 +455,7 @@ becoming a config that quietly does nothing.
 | a non-string in a `canonicalization` sub-key | `configureLoader: canonicalization.<key>[<index>] must be a string` |
 | `invalidateModules` argument not an array | `invalidateModules expects an array of URL strings` |
 | a non-string in that array | `invalidateModules: urls[<index>] must be a string` |
+| `setHttpCacheEnabled` argument not a boolean | `setHttpCacheEnabled expects a boolean` |
 
 `configureLoader` validates the **entire** config — every section plus the key
 names — before installing any of it. A call that throws therefore leaves all
@@ -237,10 +487,11 @@ const stale = getLoadedModuleUrls().filter((url) => url.includes("/src/"));
 invalidateModules(stale);
 ```
 
-`getLoadedModuleUrls()` reports the **URL-like** keys only: registry entries
-that are `blob:`-prefixed or contain `://`. A module keyed by a plain
-filesystem path is not in the result, so the eviction set a dev client computes
-from it covers served modules rather than the app's own bundled files.
+`getLoadedModuleUrls()` reports the **URL-like** keys only: `blob:` URLs and
+http(s) URLs. A file module, keyed by its filesystem path and any query it was
+imported with, is never in the result, even when that query holds `://`, so the
+eviction set a dev client computes from it covers served modules rather than
+the app's own bundled files.
 
 `createRequire` gives a module-relative `require` from anywhere, including an
 ES module that has no `__filename`:
@@ -259,12 +510,35 @@ works; adding them is a change to this specification first.
 
 Debug builds additionally carry `canonicalizeHttpUrlKey(url)`, a pure test
 diagnostic that takes a string and throws
-`canonicalizeHttpUrlKey expects a URL string` otherwise; release builds omit
-it. Missing members are simply absent — never
+`canonicalizeHttpUrlKey expects a URL string` otherwise, and
+`remoteUrlMatchesAllowlist(url, entries)`, which returns whether a release
+build with `allowRemoteModules` on would fetch `url` under a
+`security.remoteModuleAllowlist` of `entries` (`true` for `[]`) and throws
+`remoteUrlMatchesAllowlist expects a URL string and an array of strings`
+otherwise, and `streamedCompileStats()`, which returns process-wide counts of
+how HTTP module bodies large enough for a background compile were compiled
+(`finalized`, `discarded` after another walk registered the same key first,
+`fellBack` to the JS thread), the background compiles `running` now, and the
+isolate teardowns that waited one out (`teardownWaits`), and
+`httpFetchDiagnostics(url)`, which returns how the loader would fetch `url`:
+the active `transport` (`"okhttp"` or `"platform"`, see
+[HTTP caching](#http-caching)), its `hostClass` (`"loopback"` or `"remote"`,
+see [Fetch concurrency](#fetch-concurrency)) and that class's `concurrency`, and
+throws `httpFetchDiagnostics expects a URL string` otherwise, and
+`forcePlatformHttpTransport(force)`, which makes every isolate's later module
+fetches use the platform transport even when the app ships OkHttp (`false`
+undoes it) and throws `forcePlatformHttpTransport expects a boolean`
+otherwise; release builds omit all five. Missing members are simply absent — never
 present-but-throwing — so feature checks work. The module is registered in
 every build: the security boundary for remote module loading sits at the
 network layer (`security.allowRemoteModules` in nativescript.config, enforced
 by the HTTP loader), not at the module registry and not at `ns:runtime`.
+
+A `security.remoteModuleAllowlist` array with at least one item is in force:
+a URL is fetched only when an entry matches it as a prefix ending at `/`, `?`,
+`#` or the end of the URL. When the key is absent, not an array, or an empty
+array, every URL is allowed. An item that is not a string, is empty, or is not
+valid Unicode matches nothing but still keeps the list in force.
 
 #### Import maps and scopes
 
@@ -292,14 +566,19 @@ ending in `/` must have a target ending in `/`.
 
 A **scope key is matched as a plain prefix of the importing module's canonical
 registry key** — an absolute `http(s)` URL for a served module, or a canonical
-absolute path for a file on disk. That key is this runtime's analogue of the
+absolute path for a file on disk, without the query a file module may have been
+imported with. That key is this runtime's analogue of the
 web's resolved referrer URL, which is what scope prefixes match in a browser.
-End a scope key with `/` to keep it on a directory boundary. Resolution
+An `http(s)` scope key is spelled the way registry keys are (see
+[Registry canonicalization](#registry-canonicalization)) when the map is
+installed, ending in `/` exactly when it is written so. End a scope key with
+`/` to keep it on a directory boundary. Resolution
 consults the most specific matching scope first (longest prefix wins), then
 progressively less specific ones, then `imports` — so a scope can override a
 global mapping for one subtree and fall through to it everywhere else. The
 synchronous resolver, the graph walk, and `import()` all resolve through the
-same cascade.
+same cascade. The map rewrites only the specifiers a module imports, never the
+importing module's own URL.
 
 The whole map is parsed and validated before any of it is installed: a
 rejected map throws a `TypeError` out of `configureLoader` and the previously
@@ -315,7 +594,7 @@ session's vocabulary. Every message is prefixed `configureLoader: `.
 | any import-map section other than `imports`/`scopes` | `unsupported import-map section '<name>'; only "imports" and "scopes" are supported` |
 | `imports` is not an object | `the "imports" section must be an object` |
 | `scopes` is not an object | `the "scopes" section must be an object` |
-| non-string scope key | `scopes: every scope key must be a string` |
+| non-string scope key, or one with a lone surrogate | `scopes: every scope key must be a string` |
 | empty scope key | `scopes: a scope key must not be empty` |
 | a scope's value is not an object | `scopes: the map for scope '<scope>' must be an object` |
 
@@ -323,15 +602,20 @@ Inside either section — labelled `imports` or `scope '<scope>'`:
 
 | condition | message |
 |---|---|
-| non-string specifier key | `<section>: every key must be a string` |
+| non-string specifier key, or one with a lone surrogate | `<section>: every key must be a string` |
 | empty specifier key | `<section>: a specifier key must not be empty` |
-| non-string target | `<section>: the target for '<specifier>' must be a string` |
+| non-string target, or one with a lone surrogate | `<section>: the target for '<specifier>' must be a string` |
 | empty target | `<section>: the target for '<specifier>' must not be empty` |
+| target containing U+0000 | `<section>: the target for '<specifier>' must not contain U+0000` |
 | trailing-slash key, non-trailing-slash target | `<section>: the target for '<specifier>' must end with '/' because the specifier key does` |
 
 #### Registry canonicalization
 
-The registry keys modules by a canonical URL. The mechanism — fragment strip,
+The registry keys modules by a canonical URL. Before the vocabulary applies,
+an absolute http(s) URL is spelled by the WHATWG URL parser with its authority
+as written, whichever way it arrives — a specifier from any importer, an
+import-map target, or `invalidateModules` — so `HTTP://host/a/../x.js` and
+`http:/host/x.js` key as `http://host/x.js`. The mechanism — fragment strip,
 cache-buster param drop, param sort — is the runtime's; the *vocabulary* is
 server policy, supplied here:
 
@@ -373,6 +657,85 @@ workers for the change to reach them.** A worker started after the
 `configureLoader` call resolves through the new vocabulary; a live worker
 never observes a later reconfiguration.
 
+### `ns:url`
+
+The runtime's own `URL` and `URLSearchParams`, reachable by specifier, plus
+the two path/URL converters. Its export set is exactly `node:url`'s, so that
+shim re-exports every member unchanged. **Experimental.**
+
+| export | description |
+|---|---|
+| `URL` | The runtime's `URL` constructor: the very function the global of that name was created with, so `require("ns:url").URL === globalThis.URL` unless the app has reassigned the global. `toJSON()` returns `href`, as WHATWG specifies, so `JSON.stringify(url)` is the href string. |
+| `URLSearchParams` | Likewise the runtime's `URLSearchParams` constructor. |
+| `fileURLToPath(url)` | Converts a `file:` URL (a string, or any object with a string `href`, so a `URL` from another realm works) to an absolute path, percent-decoding it. |
+| `pathToFileURL(path)` | Converts an absolute path to a `file:` URL, returning this module's `URL`. |
+
+`URLPattern` stays a global only: Node's `node:url` has no counterpart, and
+nothing in the module needs it.
+
+The module exists so that typed code can name the URL classes without
+depending on what `globalThis.URL` resolves to in the program's type
+environment. The iOS runtime's `types/ns-url.d.ts` declares it, along with
+the global `URL` and `URLSearchParams`; Android adds nothing to that surface,
+so this package ships no declaration of its own for it.
+
+The converters parse through the module's own `URL`, so `file://localhost/x` is
+accepted (the URL spec folds a `localhost` authority to none) while any other
+host throws, and the query and fragment are never part of the path.
+`fileURLToPath` rejects a non-`file:` scheme and rejects `%2F` in the path
+rather than decoding a separator into it. `pathToFileURL` returns a real `URL`
+and requires an **absolute** path: Node resolves a relative one against the
+process working directory, and there is no such thing here.
+
+```js
+const { fileURLToPath, pathToFileURL } = require("ns:url");
+
+fileURLToPath("file:///app/src/main.js"); // "/app/src/main.js"
+fileURLToPath("file://localhost/app/a.js"); // "/app/a.js"
+fileURLToPath("file:///app/a.js?v=2#frag"); // "/app/a.js"
+
+pathToFileURL("/app/my file.js").href; // "file:///app/my%20file.js"
+```
+
+Its `TypeError` messages are Node's:
+
+| condition | message |
+|---|---|
+| argument is neither a string nor a URL-like object, or is unparseable | `The "path" argument must be of type string or an instance of URL.` |
+| non-`file:` scheme | `The URL must be of scheme file` |
+| a host other than `localhost` or empty | `File URL host must be "localhost" or empty` |
+| `%2F` in the path | `File URL path must not include encoded / characters` |
+| `pathToFileURL` given a non-string | `The "path" argument must be of type string.` |
+| `pathToFileURL` given a relative path | `The "path" argument must be an absolute path.` |
+
+### `ns:worker_threads`
+
+The runtime's own `Worker`, reachable by specifier; the `node:worker_threads`
+shim adapts it. **Experimental.**
+
+| export | description |
+|---|---|
+| `Worker` | The runtime's `Worker` constructor: the very function the global of that name was created with, so `require("ns:worker_threads").Worker === globalThis.Worker` unless the app has reassigned the global. Its constructor options — `android.priority` and Node's `resourceLimits` — are described in [worker-threads.md](worker-threads.md#worker-options). |
+
+```js
+import { Worker } from "ns:worker_threads";
+
+const worker = new Worker("./heavy.js", {
+  android: { priority: "lessFavorable" },
+  resourceLimits: { maxOldGenerationSizeMb: 64 },
+});
+```
+
+The module exists so that typed code can name the runtime's constructor and
+its options without depending on what `globalThis.Worker` resolves to in the
+program's type environment. The iOS runtime's `types/ns-worker-threads.d.ts`
+declares the module, its cross-platform options and the global `Worker`; this
+package's `types/ns-worker-threads-android.d.ts` adds `android` (and the
+deprecated `androidPriority`) to both the module's and the global
+`WorkerOptions`, merging with those declarations rather than restating them.
+Cross-platform code can pass `ios` and `android` together: each runtime reads
+its own object and ignores the other's.
+
 ### `node:` compatibility shims
 
 The same registry serves the `node:` scheme with **compatibility shims** so
@@ -380,14 +743,17 @@ npm packages that require Node builtins by their prefixed names can run
 unmodified where a shim exists:
 
 - A shim implements a documented **subset** of the corresponding Node module's
-  API, backed by `ns:` modules. Unimplemented members are simply absent
+  API, backed by the runtime's own modules. Unimplemented members are simply absent
   (so `typeof util.promisify === "function"` feature-checks behave
-  correctly); they are never present-but-throwing.
+  correctly); they are never present-but-throwing. The one exception is a
+  member whose silent absence would read as a delivery bug rather than as a
+  missing feature — it may be present and throw, and the table below names
+  every such member.
 - **One source file per specifier.** A shim is its own module that consumes
-  the `ns:` module it adapts through the internal require, and it owns *all*
-  the adaptation — argument shapes, option names, aliases, anything that has
-  to track Node. A standard `ns:` module never contains compatibility code
-  and never knows a shim exists.
+  the module it adapts through the internal require, and it owns *all* the
+  adaptation — argument shapes, option names, aliases, anything that has to
+  track Node. A standard `ns:` module never contains compatibility code and
+  never knows a shim exists.
 - Shims are **lazy**: a shim's source is only evaluated when its specifier is
   first resolved, so an app that never touches the `node:` scheme never pays
   for one.
@@ -409,39 +775,95 @@ unmodified where a shim exists:
 | module | exports | notes |
 |---|---|---|
 | `node:util` | `inspect`, `format`, `TextEncoder`, `TextDecoder` | Re-exports `ns:util`'s members unchanged (`nodeUtil.inspect === nsUtil.inspect`) from a **distinct, separately frozen module object**. `TextEncoder`/`TextDecoder` are the globals of those names, as they are in Node. Documented as partial. |
-| `node:url` | `fileURLToPath`, `pathToFileURL` | Node-strict converters between `file:` URLs and paths. Documented as partial — no `URL`/`URLSearchParams` re-exports (both are globals), no legacy `url.parse`/`format`/`resolve`. |
+| `node:url` | `URL`, `URLSearchParams`, `fileURLToPath`, `pathToFileURL` | Re-exports `ns:url`'s members unchanged (`nodeUrl.fileURLToPath === nsUrl.fileURLToPath`) from a **distinct, separately frozen module object**; the converters are Node-strict and throw Node's messages. Documented as partial — no legacy `url.parse`/`format`/`resolve`, and no `URLPattern` (Node's `node:url` has none). |
 | `node:module` | `createRequire` | Re-exports `ns:module`'s `createRequire` unchanged from a **distinct, separately frozen module object**. `createPumpingRequire` is deliberately absent: it has no Node counterpart, so code written against this shim keeps running on Node. `require.resolve`/`.cache`/`.main` are not implemented, and neither is any other `node:module` member (`Module`, `builtinModules`, `isBuiltin`, `register`, `syncBuiltinESMExports`). Documented as partial. |
-
-`node:url`'s parsing goes through the URL intrinsic, so `file://localhost/x` is
-accepted (the URL spec folds a `localhost` authority to none) while any other
-host throws, and the query and fragment are never part of the path.
-`fileURLToPath` rejects a non-`file:` scheme and rejects `%2F` in the path
-rather than decoding a separator into it. `pathToFileURL` returns a real `URL`
-and requires an **absolute** path: Node resolves a relative one against the
-process working directory, and there is no such thing here.
-
-```js
-const { fileURLToPath, pathToFileURL } = require("node:url");
-
-fileURLToPath("file:///app/src/main.js"); // "/app/src/main.js"
-fileURLToPath("file://localhost/app/a.js"); // "/app/a.js"
-fileURLToPath("file:///app/a.js?v=2#frag"); // "/app/a.js"
-
-pathToFileURL("/app/my file.js").href; // "file:///app/my%20file.js"
-```
-
-Its `TypeError` messages are Node's:
-
-| condition | message |
-|---|---|
-| argument is neither a string nor a URL-like object, or is unparseable | `The "path" argument must be of type string or an instance of URL.` |
-| non-`file:` scheme | `The URL must be of scheme file` |
-| a host other than `localhost` or empty | `File URL host must be "localhost" or empty` |
-| `%2F` in the path | `File URL path must not include encoded / characters` |
-| `pathToFileURL` given a non-string | `The "path" argument must be of type string.` |
-| `pathToFileURL` given a relative path | `The "path" argument must be an absolute path.` |
+| `node:worker_threads` | the messaging and thread surface — see [worker-threads.md](worker-threads.md) | The channel half (`MessagePort`, `MessageChannel`, `BroadcastChannel`, `receiveMessageOnPort`) is the real implementation, the same objects the globals of those names hold; the thread half is a bridge over the `Worker` that `ns:worker_threads` exports. The channel half has no `ns:` counterpart — its surface tracks Node's, so there is nothing for a standard module to own. The one place it breaks the absent-not-throwing rule below is deliberate: `postMessageToThread` and `moveMessagePortToContext` are present and throw an `Error` naming themselves, because silently missing thread-addressed messaging reads as a delivery bug rather than as an unsupported call. Documented as partial. |
 
 ## Loading ES modules
+
+### Specifier resolution
+
+A module loaded over http(s) resolves the specifiers it imports, with `import`
+and `import()` alike, as below. `ns:`/`node:` builtins resolve first, and the
+[import map](#import-maps-and-scopes) is consulted next; the table covers a
+specifier the map does not match.
+
+| specifier | from an http(s) importer |
+|---|---|
+| `./x`, `../x` | the importer's URL, query kept |
+| `/x` | the importer's origin, query kept |
+| `//host/x` | the importer's scheme, query kept |
+| `http(s)://…` | that URL |
+| `file:///app/x` | the app root, on disk |
+| `~/x` | refused |
+| bare (`pkg`, `pkg/x`) | refused: it needs an import-map entry |
+
+Only `/`, `./` and `../` prefixes are relative: `.x`, `.` and `..` are bare
+specifiers and are refused without an import-map entry. Specifiers follow the
+HTML module-specifier rules: the WHATWG URL parser, the one behind
+`new URL()`, decides whether a specifier is relative, an absolute URL or bare,
+and produces the path, query and fragment, so dot segments and `\` resolve and
+the scheme is lowercased as in a browser. The authority (userinfo, host and
+port) keeps its spelling from the importer's URL, or from the specifier when it
+names one (`//host/x`, `http(s)://…`). A specifier that resolves to an http(s)
+URL therefore names the same module as `new URL(specifier, importerUrl).href`
+whenever that authority is already spelled the way `new URL()` spells it (a
+lowercase host, no default port).
+
+An import-map entry is never refused — it is explicit configuration, so it may
+point an HTTP module at a `~/` path — though a relative or root-relative target
+still resolves against the importer's URL. A specifier with any other URL
+scheme (`data:`, `file:/x`) is never looked up on disk. A refused specifier fails
+before anything is fetched or read from disk, with an `Error` whose message
+names the specifier, the importer and what to use instead;
+`createRequire(<file path>)` is the explicit way for an HTTP module to reach
+CommonJS or ES modules on disk.
+
+From a file module, `import 'pkg?x'` and `import('pkg?x')` both look `pkg?x`
+up in the import map, exactly as written: an entry for `pkg` does not match it,
+while a `pkg/` prefix entry matches `pkg/x.js?v=1`. A query or fragment is
+dropped only when a file path is derived, so `./x.js?v=1` and `./x.js#f` load
+`x.js`.
+
+#### File module identity
+
+As in browsers and Node, the query is part of a file module's identity:
+`./x.js?v=1`, `./x.js?v=2` and `./x.js` are three instances of one file, each
+evaluated once, whether imported statically or with `import()`; an import-map
+target's query counts the same way. `./x.js?` is a fourth: the URL standard
+keeps an empty query distinct from none. The fragment is not part of the
+identity — `./x.js#a` and `./x.js#b` are the `./x.js` instance — matching how
+this loader keys http(s) modules. The query is kept as the URL parser
+serializes it.
+
+Inside such a module, `import.meta.url` carries the query
+(`file://<app root>/x.js?v=1`) while `import.meta.dirname` does not, and
+relative imports, `createRequire(import.meta.url)`, `new Worker('./w.js')` and
+import-map scopes resolve exactly as for the module without a query. Anything
+that names a file without a specifier — the entry module, a worker's script,
+`require()` of an ES module — loads the instance without a query. The code
+cache is per file, shared by every instance. File modules are not listed by
+`getLoadedModuleUrls()`, with or without a query, and `invalidateModules()`
+given a `file://` URL with a query drops only that instance.
+
+A module's `file://` URL spells its path verbatim after `file://`, so a `#` in
+a directory or file name is part of the path there, not a fragment: a relative
+`import()`, `createRequire(import.meta.url)` and `new Worker('./w.js')` from a
+script under `a#b/` resolve inside `a#b/`. A `?` in a file name is not
+supported: wherever a module's key or URL is read as a path, a `?` starts its
+query.
+
+`import()` resolves its specifier once, by the same rules and against the same
+importer as a static import from the module that calls it, so the import map is
+applied once: an entry's target is never looked up in the map again, and a
+`./x` or `../x` that names no file is reported as written
+(`Cannot find module './x' (tried <path>)`), as a static import reports it.
+
+`import()` of a `blob:` URL loads from the blob store, from any importer. The
+store is looked up the way the File API resolves a blob URL: without the
+fragment and with the query, so `blobUrl + '#f'` loads the blob and
+`blobUrl + '?x'` rejects with `Blob not found`. A blob URL with and without a
+fragment is one module. A static import of a `blob:` URL does not resolve.
 
 ### The `require()` specifier
 
@@ -612,6 +1034,181 @@ treats it as a network error for a module script rather than as an empty
 module. The `<essence>` in the foreign-MIME message is the normalized essence,
 not the raw header.
 
+### HTTP caching
+
+The loader fetches modules the way a browser fetches module scripts: while
+the cache is on, the request carries no cache directives of its own (no
+`Cache-Control`, no `Pragma`), the URL is requested exactly as resolved, and
+connections are persistent. Whether a stored response may answer a request is
+decided by the **response** headers, so a dev server must send:
+
+- `Cache-Control: no-cache` (ideally with an `ETag` or `Last-Modified`
+  validator, so an unchanged module costs a `304`) or `Cache-Control: no-store`
+  for source modules. Either guarantees that a module re-requested after
+  `invalidateModules` reflects what the server serves now.
+- A long `max-age` with `immutable` only for content-addressed URLs (a hash in
+  the path or query).
+
+A response with neither `Cache-Control` nor `Expires` but with a
+`Last-Modified` header is heuristically cacheable under HTTP and **can** be
+served stale wherever a cache is in play: send explicit cache headers instead.
+
+`invalidateModules` and `volatilePatterns` act on the module registry only.
+The request they cause is an ordinary one.
+
+On Android, which of the two transports fetches modules depends on whether the
+app ships OkHttp (`com.squareup.okhttp3:okhttp`, 3.x to 5.x):
+
+| | OkHttp in the app | no OkHttp |
+|---|---|---|
+| client | a dedicated `OkHttpClient`, never one the app configured | `HttpURLConnection` |
+| HTTP cache | its own, on disk: `ns-module-http-cache` in the app's cache directory, 256 MB | none: a `ResponseCache` the app installs is neither read nor written, and every request reaches the origin |
+
+Both send the same request headers, follow redirects within the same
+protocol, apply the same timeouts and fetch deadline, pass the same security
+gate and classify responses the same way. Besides caching, these differences
+remain:
+
+- Process-wide `java.net` defaults reach only `HttpURLConnection`: a default
+  `CookieHandler`, `Authenticator`, and
+  `HttpsURLConnection.setDefaultSSLSocketFactory` /
+  `setDefaultHostnameVerifier`. The loader's OkHttp client uses none of them,
+  so an https dev server trusted only through those defaults loads modules
+  over `HttpURLConnection` but not over OkHttp.
+- The platform connection pool keeps only a few idle connections, so after a
+  burst of fetches fewer of them are reused than with OkHttp.
+- OkHttp negotiates HTTP/2 with https servers that offer it, and then runs
+  concurrent fetches as streams on one connection.
+
+The OkHttp cache can answer a fresh response without a request, even after an
+app restart, and revalidates a stored response with its validator. The
+synchronous fallback fetch uses the same transport as the graph walk.
+
+#### Turning the cache off and clearing it
+
+These controls act on the cache the module loader keeps for `http(s)` modules
+and nothing else: never on an HTTP cache the app uses for its own requests,
+and never on V8's code cache.
+
+The cache is **on** unless something turns it off:
+
+| control | effect |
+|---|---|
+| app config `"moduleHttpCache": false` (top level, next to `security`) | the process starts with the cache off |
+| launch option `--nativescript-no-module-cache` | this launch starts with the cache off |
+| launch option `--nativescript-clear-module-cache` | wipes the cache before the launch's first fetch |
+| `setHttpCacheEnabled(enabled)` from `ns:module` | turns it on or off from then on |
+| `clearHttpCache()` from `ns:module` | wipes it |
+| inspector `Network.setCacheDisabled {cacheDisabled: true}` | turns it off while that client stays connected |
+| inspector `Network.clearBrowserCache` | wipes it |
+| response header `Clear-Site-Data: "cache"` (or `"*"`) on a module response | clears what the cache holds for that response's origin |
+
+The app config and the launch options are read once per process, at startup.
+A numeric `moduleHttpCache` counts as `false` when it is `0` and as `true`
+otherwise; any other value that is not a boolean logs a warning and leaves the
+cache on. The process starts with the cache off when either the app config or
+the launch option says so; `setHttpCacheEnabled` overrides both from then on.
+`setHttpCacheEnabled` and `clearHttpCache` exist in debug and release builds.
+
+While the cache is off, a module fetch neither reads from nor writes to it,
+and its request carries `Cache-Control: no-cache` and `Pragma: no-cache` (what
+Fetch's `no-store` mode sends) on either transport, so a cache between the app
+and the server revalidates too. The switch is process-wide: the main isolate
+and every worker share it, the graph walk and the synchronous fallback fetch
+alike. Each fetch reads it when it is issued; fetches already in flight keep
+the value they started with.
+
+`clearHttpCache()` empties the cache before it returns, durably: the next
+fetch reaches the origin, and so does the first fetch after the process is
+killed right after the call. Without OkHttp, or before the loader's OkHttp
+client exists, it deletes the cache directory's contents, so it also clears
+what an earlier run stored. It does not touch the module registry: a module
+already loaded stays loaded until `invalidateModules` evicts it.
+
+A module response whose `Clear-Site-Data` header names the `"cache"` or `"*"`
+type clears the cache's entries for the response's origin (its final URL's,
+after redirects) before the loader receives the response. The types are
+quoted strings, and an unquoted one is ignored, as in browsers. Plain `http`
+origins count, since dev servers use them. The response's own entry goes too,
+so a cacheable carrier does not clear the cache again on every cache hit. On
+Android the cache can clear one origin only while the loader's OkHttp client
+is open; otherwise (no OkHttp, or the platform transport fetched first) the
+header clears the whole cache directory. Only the final response's header is
+read, never one on a redirect, and an entry still being written when the
+header arrives, such as a same-origin module fetched concurrently, survives.
+
+The cache is in effect when the setting above is on **and** no connected
+inspector client has it disabled, so DevTools' "Disable cache" turns it off
+without changing the setting, and its effect ends when that client
+disconnects; with several clients it stays off while any of them has it
+disabled. The runtime applies both inspector commands first, from any
+session and even while paused, then passes a main-session command on to the
+JS `Network` domain handler registered with `__registerDomainDispatcher`
+(@nativescript/core registers one), which answers it. A command no JS handler
+answers, a worker session's command, and any command arriving while paused
+get `{}` from the runtime: every command gets exactly one response. A JS
+handler that throws makes that response an error (`-32000`) with the thrown
+message, and a command for a worker session that does not exist gets the
+`Session not found` error (`-32001`) and changes nothing. A
+`Network.setCacheDisabled` without a boolean `cacheDisabled` changes nothing,
+and where the runtime answers it, the answer is an invalid-parameters error
+(`-32602`). On Android the inspector serves one client at a time and exists
+only in debuggable apps.
+
+On Android a launch option is a file in `/data/local/tmp`, named after the
+application id, that the CLI creates **empty** before it starts the app, the
+way it requests `--debug-brk` with `<appId>-debugbreak`:
+
+```sh
+adb shell "cat /dev/null > /data/local/tmp/<appId>-nativescript-no-module-cache"
+adb shell "cat /dev/null > /data/local/tmp/<appId>-nativescript-clear-module-cache"
+adb shell am start -n <appId>/<activity>
+```
+
+Only an empty file is in effect. The runtime consumes it at startup by
+writing to it (an app cannot delete a file there), so it applies to one launch
+and the CLI recreates it for the next. When the write fails the option still
+applies, and keeps applying until the file is removed. The files the CLI
+creates there are writable by every app on the device, so another app can
+empty one to re-arm its option for the next launch. Only the app's default
+process reads the options, in debug builds and in release builds that set
+`security.allowRemoteModules`; other release builds load no HTTP module and
+never look.
+
+### Fetch concurrency
+
+The module-graph walk fetches modules concurrently, up to a cap shared by
+every isolate in the process. The cap depends on the module URL's host:
+
+| host class | hosts | default |
+|---|---|---|
+| `loopback` | `127.0.0.1`, `[::1]`, `localhost`, and the emulator host aliases `10.0.2.2` (Android Emulator) and `10.0.3.2` (Genymotion) | 6 |
+| `remote` | any other | 32 |
+
+A loopback host on a device or emulator is almost always an `adb reverse`
+tunnel (the Vite plugin sets one up for both), and adbd's listener overflows
+when too many connections open at once; each overflow costs the client about
+a second of SYN retry. The emulator host aliases go through the emulator's
+NAT, which loads large graphs faster with few connections. A remote host is bound by its round trip instead, so
+more fetches in flight load a graph faster. Fetches over the cap wait in a
+queue for their class, and that wait counts against the graph walk's fetch
+deadline.
+
+An app can override either value in its app config:
+
+```json
+{
+  "android": {
+    "moduleFetchConcurrency": { "loopback": 6, "remote": 32 }
+  }
+}
+```
+
+Both keys are optional. Each must be a positive integer; a larger value than
+64 is clamped to 64. Anything else (a non-object `moduleFetchConcurrency`, a
+non-integer, zero or a negative number) logs a warning and keeps the default.
+The values are read once, at the first module fetch.
+
 ### App entries and bootstraps
 
 An app's entry can be either CommonJS or an ES module, and the choice decides
@@ -719,21 +1316,32 @@ shims are built on, so it is normative: both runtimes provide it.
   Android-only) note in between.
 - Internal runtime machinery must never be reachable through the scheme.
 
-That last rule holds because public modules and internal builtins are **two
-separate loading paths**, not one registry with a per-entry flag:
+That last rule holds because every registry row carries its tier, and the two
+resolvers read the same table differently:
 
-- The **public registry** is a table mapping specifier → builtin, and it is the
-  only thing the `ns:`/`node:` resolver consults. A specifier absent from it
-  does not resolve, full stop. Today it holds six entries: `ns:module`,
-  `ns:runtime`, `ns:util`, `node:module`, `node:url`, `node:util`.
-- **Internal builtins** (the intrinsics snapshot, the require factory, the
-  console formatter, and so on) are invoked directly from their own native call
-  sites. They are never named in the public registry, so there is no specifier
-  that could reach them and nothing to mark private.
+- The **`ns:`/`node:` resolver** — the app-facing one, behind `require()`,
+  `import` and `import()` — serves only rows *not* marked internal-only. An
+  internal-only specifier fails exactly as a name absent from the table does.
+  Eleven rows are public today: `ns:interop`, `ns:interop/android`,
+  `ns:module`, `ns:runtime`, `ns:url`, `ns:util`, `ns:worker_threads`,
+  `node:module`, `node:url`, `node:util`, `node:worker_threads`.
+- The **internal require** builtins receive (previous section) is the only
+  thing that can name an internal-only row. Seven rows are marked that way:
+  `internal/broadcast-channel`, `internal/dom-exception`, `internal/events`,
+  `internal/interop-globals`, `internal/message-channel`,
+  `internal/message-event`, `internal/worker-events`. Their exports carry
+  capabilities app code must not hold — listener-accounting hook keys, the
+  error-reporter setter, the key a worker's rebuilt error travels under, base
+  classes that must be the runtime's own rather than whatever a global
+  currently names — or, for `internal/interop-globals`, install the legacy
+  globals.
+- Builtins with **no row at all** (the intrinsics snapshot, the require
+  factory, the console formatter) are invoked straight from their native call
+  sites. There is no specifier that could reach them and nothing to mark.
 
-Adding an internal builtin therefore cannot accidentally expose it; exposing
-one is an explicit registry entry, which is also the change this document has
-to describe.
+So a builtin is unreachable from app code unless a registry row says
+otherwise, and exposing one means editing that row's tier — which is also the
+change this document has to describe.
 
 ## Source-text modules: deliberately not supported
 
@@ -765,8 +1373,14 @@ internal require is a fixed parameter of the builtin function wrapper
 The files under `js/` that are *not* in the public registry — `primordials.js`,
 `require-factory.js`, `inspect.js`, `json-helper.js`, `events.js`,
 `error-events.js`, `structured-clone.js`, `blob-url.js`, `performance.js`,
-`weak-ref.js` — are the internal builtins: each is run from its own native call
-site and none is named in the registry table.
+`weak-ref.js`, `interop-globals.js` — are the internal builtins: each is run
+from its own native call site and none is named in the public registry.
+
+`interop-globals.js` is the [legacy globals](#legacy-globals) layer. It runs
+eagerly from `Runtime::PrepareV8Runtime` in every isolate, requires
+`ns:runtime` and `ns:interop/android` through the internal require and assigns
+their functions to the globals, so the compat knowledge lives only in that
+consumer and neither module refers to it.
 
 Per-realm builtin state — the exports objects, the synthetic modules, the
 in-progress set that produces the circular-require error, the cached `format`,
@@ -793,13 +1407,23 @@ deadline is a single constant, `kModuleEvaluateDeadlineSeconds` = 60 seconds
 (`ModuleInternal.h`), shared by the HTTP entry's settle window, the pumped
 graph walk, and — doubled, at 120 seconds — the boot backstop. The waits are
 *designed* to nest — transport timeouts within the module deadline within the
-boot backstop — but the transport numbers are per-attempt bounds (connect) and
-per-read inactivity bounds (read), not totals: a retried fetch or a slowly
-dripping response can legally spend longer than one connect+read sum, and the
-deadline above it is what actually cuts the wait off. The local entry's short
-yield is deliberately *not* derived from that constant: it is an independent
-one-second literal in `BootEntryEvaluationOptions`, with `return-pending`
-behavior. An HTTP entry instead gets the full deadline and throws on expiry,
+boot backstop. Each fetch attempt gets a connect timeout and a read timeout
+of 30 seconds in debug builds and 5 seconds in release builds
+(`ModuleFetchTimeoutMs` in `HttpLoader.cpp`, the same values as iOS), and a
+transport error is retried once after 120 ms. A
+pumped graph walk passes its own deadline down to every fetch it issues: an
+attempt clamps both timeouts to the time remaining, the retry is skipped when
+the remaining budget cannot fit its delay, and an attempt that would start
+after the deadline — including one still queued behind the concurrency cap —
+fails as `HTTP import failed: <url> (module graph fetch deadline exceeded)`
+without issuing a request. A dynamic `import()` of an HTTP root nothing pumps
+for passes no deadline, and the synchronous fallback fetch keeps the plain
+per-attempt timeouts. The timeouts are still per-connect and per-read
+inactivity bounds, not totals, so a response that keeps dripping in can run
+past the deadline; the pumped wait gives up on it at the deadline regardless.
+The local entry's short yield is deliberately *not* derived from that
+constant: it is an independent one-second literal in
+`BootEntryEvaluationOptions`, with `return-pending` behavior. An HTTP entry instead gets the full deadline and throws on expiry,
 because the tooling driving it needs the rejection reason synchronously. The
 backstop itself is `HoldBootBackstop` in `Runtime.cpp`, called from both
 `Runtime::RunModule` overloads; it pumps the isolate's event loop in place
@@ -835,6 +1459,11 @@ implicit port's message queue disabled until the worker entry finishes
 evaluating — including after a pending top-level await settles. Messages sent
 before that stay buffered.
 
-Unlike iOS, Android ships no `.d.ts` declarations for the `ns:` modules; the
-`.d.ts` files in this repo describe the Android platform classes, not this
-surface.
+Android's `.d.ts` declarations for the `ns:` modules live in `types/` and
+cover only what this runtime adds to them (today, `ns:worker_threads`'s
+`android` option). The iOS runtime's `types/` is the source of truth for the
+shared surface: two `declare module` blocks that both declare the same value
+conflict, so these files declare only new names and merge into the iOS ones.
+A program that includes only the Android types therefore sees the additions
+but not the shared exports. The other `.d.ts` files in this repo describe the
+Android platform classes, not this surface.

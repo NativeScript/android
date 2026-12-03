@@ -165,35 +165,43 @@ void EventLoop::Shutdown() {
     // must run on the home thread: removing an fd concurrently with an
     // in-flight ALooper callback dispatch is racy
     JEnv env;
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (stopped_) {
-        return;
-    }
-    stopped_ = true;
-    internal_.immediate.clear();
-    internal_.delayed.clear();
-    ordered_.immediate.clear();
-    ordered_.delayed.clear();
-    deferredJavaThrows_.clear();
-    pumpDrainHook_ = nullptr;
-    if (eventFd_ != -1) {
-        ALooper_removeFd(looper_, eventFd_);
-        close(eventFd_);
-        eventFd_ = -1;
-    }
-    if (timerFd_ != -1) {
-        ALooper_removeFd(looper_, timerFd_);
-        close(timerFd_);
-        timerFd_ = -1;
-    }
-    if (looper_ != nullptr) {
-        ALooper_release(looper_);
-        looper_ = nullptr;
-    }
-    if (handler_ != nullptr) {
-        // the global ref stays alive until the destructor, but the released
-        // handler ignores any token already in (or racing into) its queue
-        env.CallVoidMethod(handler_, EVENT_LOOP_HANDLER_RELEASE);
+    // The dropped entries are moved out here and destroyed only after the lock
+    // is released: an entry's destructor may post back into this very loop (a
+    // dropped message carrying a transferred port sentinels the port's
+    // sibling, and that sibling may live here), and mutex_ is not recursive.
+    Lane droppedInternal;
+    Lane droppedOrdered;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopped_) {
+            return;
+        }
+        stopped_ = true;
+        droppedInternal.immediate.swap(internal_.immediate);
+        droppedInternal.delayed.swap(internal_.delayed);
+        droppedOrdered.immediate.swap(ordered_.immediate);
+        droppedOrdered.delayed.swap(ordered_.delayed);
+        deferredJavaThrows_.clear();
+        pumpDrainHook_ = nullptr;
+        if (eventFd_ != -1) {
+            ALooper_removeFd(looper_, eventFd_);
+            close(eventFd_);
+            eventFd_ = -1;
+        }
+        if (timerFd_ != -1) {
+            ALooper_removeFd(looper_, timerFd_);
+            close(timerFd_);
+            timerFd_ = -1;
+        }
+        if (looper_ != nullptr) {
+            ALooper_release(looper_);
+            looper_ = nullptr;
+        }
+        if (handler_ != nullptr) {
+            // the global ref stays alive until the destructor, but the released
+            // handler ignores any token already in (or racing into) its queue
+            env.CallVoidMethod(handler_, EVENT_LOOP_HANDLER_RELEASE);
+        }
     }
 }
 
@@ -784,17 +792,12 @@ EventLoop::PumpResult EventLoop::PumpUntil(double deadlineSeconds,
 }
 
 namespace {
-// Depth, not a flag: an fd callback can dispatch JS that lands back in
-// another callback through a nested drain.
-thread_local int t_looperCallbackDepth = 0;
-
 struct LooperCallbackScope {
-    LooperCallbackScope() { ++t_looperCallbackDepth; }
-    ~LooperCallbackScope() { --t_looperCallbackDepth; }
+    explicit LooperCallbackScope(int& depth) : depth_(depth) { ++depth_; }
+    ~LooperCallbackScope() { --depth_; }
+    int& depth_;
 };
 }  // namespace
-
-bool EventLoop::IsInLooperCallback() { return t_looperCallbackDepth > 0; }
 
 void EventLoop::WaitForInternalWork(int timeoutMs, bool pumpDeliverable) {
     const DrainFilter filter =
@@ -845,7 +848,7 @@ void EventLoop::WaitForInternalWork(int timeoutMs, bool pumpDeliverable) {
 }
 
 int EventLoop::EventFdCallback(int fd, int events, void* data) {
-    LooperCallbackScope callbackScope;
+    LooperCallbackScope callbackScope(static_cast<EventLoop*>(data)->looperCallbackDepth_);
     uint64_t value;
     // EFD_SEMAPHORE: consumes exactly one unit; while more remain the fd stays
     // readable and ALooper calls back next poll, interleaving with Java
@@ -859,7 +862,7 @@ int EventLoop::EventFdCallback(int fd, int events, void* data) {
 }
 
 int EventLoop::TimerFdCallback(int fd, int events, void* data) {
-    LooperCallbackScope callbackScope;
+    LooperCallbackScope callbackScope(static_cast<EventLoop*>(data)->looperCallbackDepth_);
     uint64_t expirations;
     if (read(fd, &expirations, sizeof(expirations)) != sizeof(expirations)) {
         return 1;

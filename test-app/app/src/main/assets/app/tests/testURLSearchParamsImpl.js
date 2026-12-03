@@ -657,14 +657,38 @@ describe("Test URLSearchParams ", function () {
         expect(keys.indexOf("_searchParams")).toBe(-1);
         expect(keys.indexOf("_searchParamsSource")).toBe(-1);
 
-        const serialized = JSON.stringify(url);
-        expect(serialized.indexOf("_searchParams")).toBe(-1);
-        expect(serialized.indexOf("_searchParamsSource")).toBe(-1);
-
         for (const key in url) {
             expect(key).not.toBe("_searchParams");
             expect(key).not.toBe("_searchParamsSource");
         }
+    });
+
+    it("Test URL.searchParams deletes only the matching pair when given a value", function(){
+        const url = new URL("https://x.test/?a=1&a=2");
+        url.searchParams.delete("a", "1");
+        expect(url.search).toBe("?a=2");
+        expect(url.searchParams.getAll("a")).toEqual(["2"]);
+    });
+
+    it("Test URL.searchParams deletes every pair of the name when given no value", function(){
+        const url = new URL("https://x.test/?a=1&a=2");
+        url.searchParams.delete("a");
+        expect(url.search).toBe("");
+        expect(url.searchParams.getAll("a")).toEqual([]);
+    });
+
+    it("Test URL.searchParams applies a query change made while coercing arguments", function(){
+        const delUrl = new URL("https://x.test/?a=1&b=2");
+        delUrl.searchParams.delete("a", { toString() { delUrl.search = "?a=1&b=3"; return "1"; } });
+        expect(delUrl.search).toBe("?b=3");
+
+        const appendUrl = new URL("https://x.test/?a=1");
+        appendUrl.searchParams.append("b", { toString() { appendUrl.search = "?c=3"; return "2"; } });
+        expect(appendUrl.search).toBe("?c=3&b=2");
+
+        const setUrl = new URL("https://x.test/?a=1");
+        setUrl.searchParams.set({ toString() { setUrl.search = "?c=3"; return "a"; } }, "2");
+        expect(setUrl.search).toBe("?c=3&a=2");
     });
 
 });

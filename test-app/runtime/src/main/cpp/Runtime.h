@@ -2,6 +2,7 @@
 #define RUNTIME_H_
 
 #include "v8.h"
+#include <thread>
 #include "JniLocalRef.h"
 #include "ObjectManager.h"
 #include "SimpleAllocator.h"
@@ -12,6 +13,7 @@
 #include "File.h"
 #include "Timers.h"
 #include "EventLoop.h"
+#include "AdmissionGate.h"
 #include <atomic>
 #include <condition_variable>
 #include <optional>
@@ -25,6 +27,7 @@
 typedef struct napi_env__* napi_env;
 
 namespace tns {
+struct JavaCallArgs;
 class PromiseRejectionTracker;
 class RuntimeState;
 
@@ -58,7 +61,9 @@ class Runtime {
         enum IsolateData {
             RUNTIME = 0,
             CONSTANTS = 1,
-            WORKER_WRAPPER = 2
+            WORKER_WRAPPER = 2,
+            // The isolate's ObjectManager, for the canary write handlers.
+            OBJECT_MANAGER = 3
         };
 
         /*
@@ -82,11 +87,28 @@ class Runtime {
          */
         static void SetPendingIsolateSetup(PendingIsolateSetup setup);
 
-        static Runtime* GetRuntime(int runtimeId);
+        static Runtime* GetRuntime(int runtimeId) {
+            // A runtime is only destroyed on its own thread, which is busy in
+            // this call, so the calling thread's own runtime needs neither the
+            // lock nor the map.
+            auto& current = s_current;
+            if (runtimeId == current.id) [[likely]] {
+                return current.runtime;
+            }
+            return GetRuntimeSlow(runtimeId);
+        }
 
-        static Runtime* GetRuntime(v8::Isolate* isolate);
-
-        static Runtime* GetRuntimeFromIsolateData(v8::Isolate* isolate);
+        /*
+         * Hot path, called from V8 callbacks on the isolate's own thread. The
+         * slot is written once in PrepareV8Runtime before the isolate runs any
+         * JS, so reading it requires no lock.
+         */
+        static Runtime* GetRuntime(v8::Isolate* isolate) {
+            if (auto* runtime = TryGetRuntime(isolate)) [[likely]] {
+                return runtime;
+            }
+            return GetRuntimeSlow(isolate);
+        }
 
         /*
          * The runtime for this isolate, or null. Unlike the accessors above it
@@ -102,12 +124,11 @@ class Runtime {
 
         /*
          * The runtime whose home thread is the calling thread, or null. Set at
-         * the end of PrepareV8Runtime; may be stale after a Runtime destroyed
-         * on another thread, so consumers must validate through
-         * GetNapiEnvIfAlive rather than dereference it.
+         * the end of PrepareV8Runtime and cleared when it is torn down; a
+         * thread hosts at most one runtime and only that thread may destroy it.
          */
         static Runtime* GetCurrentRuntime() {
-            return s_currentRuntime;
+            return s_current.runtime;
         }
 
         /*
@@ -132,12 +153,24 @@ class Runtime {
 
         static void Init(JavaVM* vm, void* reserved);
 
-        static void Init(JNIEnv* _env, jobject obj, int runtimeId, jstring filesPath, jstring nativeLibsDir, jboolean verboseLoggingEnabled, jboolean isDebuggable, jstring packageName, jobjectArray args, jstring callingDir, int maxLogcatObjectSize,
+        // The com.tns.AppConfig values initNativeScript passes by name.
+        struct StartupOptions {
+            std::string v8Flags;
+            bool codeCache;
+            std::string profilerOutputDir;
+            bool discardUncaughtJsExceptions;
+            std::string uncaughtErrorPolicy;
+            std::string wrapperLifetimeMode;
+            std::string wrapperLifetimeScope;
+            bool multithreadedJavascript;
+        };
+
+        static void Init(JNIEnv* _env, jobject obj, int runtimeId, jstring filesPath, jstring nativeLibsDir, jboolean verboseLoggingEnabled, jboolean isDebuggable, jstring packageName, const StartupOptions& options, jstring callingDir, int maxLogcatObjectSize,
                          bool forceLog);
 
         static void SetManualInstrumentationMode(jstring mode);
 
-        void Init(JNIEnv* env, jstring filesPath, jstring nativeLibsDir, bool verboseLoggingEnabled, bool isDebuggable, jstring packageName, jobjectArray args, jstring callingDir, int maxLogcatObjectSize, bool forceLog);
+        void Init(JNIEnv* env, jstring filesPath, jstring nativeLibsDir, bool verboseLoggingEnabled, bool isDebuggable, jstring packageName, const StartupOptions& options, jstring callingDir, int maxLogcatObjectSize, bool forceLog);
 
         v8::Isolate* GetIsolate() const;
 
@@ -158,14 +191,49 @@ class Runtime {
 
         ObjectManager* GetObjectManager() const;
 
+        /*
+         * Scratch for MethodCache's signature keys, so a cache hit allocates
+         * nothing. Only for the thread holding the isolate, and not across a
+         * call that can re-enter JS.
+         */
+        std::string& GetSignatureKeyScratch() {
+            return m_signatureKeyScratch;
+        }
+
+        // Each default-overriding class's defaultOverrides__ns field, or null
+        // when the class has none. Only for the thread holding the isolate.
+        robin_hood::unordered_map<jclass, jfieldID>& GetDefaultOverridesFields() {
+            return m_defaultOverridesFields;
+        }
+
+        AdmissionGate& GetAdmissionGate() {
+            return m_admissionGate;
+        }
+
+        // The instance JS is constructing, as last published to the Java runtime's
+        // currentObjectId and currentObjectClass.
+        struct Construction {
+            int id = -1;
+            jclass clazz = nullptr;
+        };
+
+        Construction& CurrentConstruction() {
+            return m_construction;
+        }
+
+        // What the Java runtime's currentObjectClass holds; only native code writes it.
+        jclass& PublishedConstructionClass() {
+            return m_publishedConstructionClass;
+        }
+
         void RunModule(JNIEnv* _env, jobject obj, jstring scriptFile);
         void RunModule(const char *moduleName);
         void RunWorker(const std::string& filePath);
         jobject RunScript(JNIEnv* _env, jobject obj, jstring scriptFile);
-        jobject CallJSMethodNative(JNIEnv* _env, jobject obj, jint javaObjectID, jstring methodName, jint retType, jboolean isConstructor, jobjectArray packagedArgs);
+        jobject CallJSMethodNative(JNIEnv* _env, jobject obj, jobject javaObject, jint javaObjectID, jstring methodName, jint methodNameId, jint retType, jboolean isConstructor, const JavaCallArgs& args, jlongArray primitiveResult);
         void CreateJSInstanceNative(JNIEnv* _env, jobject obj, jobject javaObject, jint javaObjectID, jstring className);
         jint GenerateNewObjectId(JNIEnv* env, jobject obj);
-        void AdjustAmountOfExternalAllocatedMemory();
+        void AdjustAmountOfExternalAllocatedMemory(int64_t usedJavaMemory);
         bool NotifyGC(JNIEnv* env, jobject obj);
         bool TryCallGC();
         /*
@@ -177,6 +245,10 @@ class Runtime {
          */
         jboolean PassExceptionToJsNative(JNIEnv* env, jobject obj, jthrowable exception, jstring message, jstring fullStackTrace, jstring jsStackTrace, jboolean isDiscarded);
         void DestroyRuntime();
+
+        // Read under the isolate's Locker, which DestroyRuntime holds when it
+        // sets it.
+        bool IsDestroyed() const { return m_destroyed; }
 
         void Lock();
         void Unlock();
@@ -313,13 +385,29 @@ class Runtime {
         }
 
     private:
+        // Another thread's runtime, looked up under the lock; throws when the
+        // id names no live runtime.
+        static Runtime* GetRuntimeSlow(int runtimeId);
+
+        // Covers the window during isolate setup before the data slot is set;
+        // throws when the isolate has no runtime.
+        static Runtime* GetRuntimeSlow(v8::Isolate* isolate);
+
         Runtime(JNIEnv* env, jobject runtime, int id);
 
         int m_id;
+
+        std::thread::id m_ownerThread;
         jobject m_runtime;
         v8::Isolate* m_isolate;
 
         ObjectManager* m_objectManager;
+
+        AdmissionGate m_admissionGate;
+
+        Construction m_construction;
+
+        jclass m_publishedConstructionClass = nullptr;
 
         ModuleInternal m_module;
 
@@ -355,6 +443,11 @@ class Runtime {
 
         // Decided by ElectMainRuntime, before anything can read it.
         bool m_isMainThread = false;
+        bool m_destroyed = false;
+
+        std::string m_signatureKeyScratch;
+
+        robin_hood::unordered_map<jclass, jfieldID> m_defaultOverridesFields;
 
         // This isolate's performance time origin, captured at isolate
         // creation: the monotonic clock reading now() is relative to, and the
@@ -405,7 +498,6 @@ class Runtime {
 
         static JavaVM* s_jvm;
 
-        static jmethodID GET_USED_MEMORY_METHOD_ID;
 
         /*
          * The main runtime has finished initializing. Distinct from the
@@ -423,13 +515,40 @@ class Runtime {
 
         static std::shared_ptr<EventLoop> s_mainEventLoop;
 
-        static thread_local Runtime* s_currentRuntime;
+        // One struct because without ELF TLS (minSdk < 29) every thread_local costs a lookup.
+        struct CurrentRuntime {
+            Runtime* runtime = nullptr;
+            int id = -1;
+        };
+        // constinit lets other translation units read it without first
+        // calling its thread-local initialization hook.
+        static constinit thread_local CurrentRuntime s_current;
         static thread_local PendingIsolateSetup s_pendingIsolateSetup;
 
 #ifdef APPLICATION_IN_DEBUG
         std::mutex m_fileWriteMutex;
 #endif
 };
+
+inline v8::Isolate* Runtime::GetIsolate() const {
+    return m_isolate;
+}
+
+inline jobject Runtime::GetJavaRuntime() const {
+    return m_runtime;
+}
+
+inline ObjectManager* Runtime::GetObjectManager() const {
+    return m_objectManager;
+}
+
+inline int Runtime::GetId() {
+    return m_id;
+}
+
+inline v8::Local<v8::Context> Runtime::GetContext() {
+    return m_context->Get(m_isolate);
+}
 }
 
 #endif /*#ifndef RUNTIME_H_*/

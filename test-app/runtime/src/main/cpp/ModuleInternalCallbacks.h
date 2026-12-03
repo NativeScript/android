@@ -46,9 +46,10 @@ struct LoaderVocabulary {
     // code is served as-is.
     ParsedImportMap importMap;
 
-    // URLs matching any of these substrings are always re-fetched (the cache is
-    // evicted before loading). The vocabulary is server/framework policy, so
-    // the runtime carries no framework-specific URL strings of its own.
+    // URLs matching any of these substrings are re-requested on every import
+    // instead of being reused from the registry. The vocabulary is
+    // server/framework policy, so the runtime carries no framework-specific URL
+    // strings of its own.
     std::vector<std::string> volatilePatterns;
 
     CanonicalizationConfig canonicalization;
@@ -91,6 +92,10 @@ ModuleHandleMap* ModuleRegistryFor(v8::Isolate* isolate);
 // is destroyed with the isolate's RuntimeState.
 void QuiesceModuleLoadsForIsolate(v8::Isolate* isolate);
 
+// The v8Flags string V8 was initialized with. Called once, before any isolate
+// exists.
+void NoteAppliedV8Flags(const std::string& flags);
+
 // Utility to drop modules from the registry when compilation/instantiation
 // fails. Call on `isolate`'s own JS thread.
 void RemoveModuleFromRegistry(v8::Isolate* isolate,
@@ -124,6 +129,8 @@ v8::MaybeLocal<v8::Module> GetOrCreateRequireFacade(
 
 // Authoritative HTTP URL loader for dev-served ESM. This compiles and
 // registers the module under its canonical URL key without evaluating it.
+// `requestedUrl` must be spelled by NormalizeHttpModuleUrl: it is fetched as is
+// and its key derives from it without spelling it again.
 // Returns empty with a V8 exception scheduled on `isolate` — the fetch
 // classifier's reason, or the compile error — so a caller that is not a V8
 // resolve callback must consume it through its own TryCatch and route the text
@@ -156,6 +163,10 @@ v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(
 // Compilation runs no user code, so pre-compiling the closure cannot change
 // evaluation order: V8 still evaluates in spec order from the root.
 //
+// `fetchDeadline` bounds every HTTP fetch the walk issues, retries included
+// (see FetchModuleBodyAsync). Callers that pump for the load pass their own
+// wait deadline; callers that only queue work pass nullopt.
+//
 // `onComplete(ok, errorMessage, context)` runs exactly once on the isolate's
 // JS thread with the isolate entered and `context` (the context captured at
 // start) already scoped. `ok` is false only when an HTTP ROOT fetch/compile
@@ -164,24 +175,24 @@ v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(
 // path) to report with its own message, so the walk introduces no new failure
 // modes and steals no error text.
 //
-// `onComplete` must capture only trivially destructible state. A background
-// fetch completion can drop the last reference to a load whose isolate is
-// already quiesced — QuiesceModuleLoadsForIsolate Resets the load's context
-// Global but nothing else — so the closure is destroyed on whichever thread
-// gets there last, and a captured v8 handle would be destroyed off-thread.
+// `onComplete` must capture only trivially destructible state. The last
+// reference to a load can drop on a background thread, possibly after the
+// isolate is gone; the load's own context Global is Reset on the JS thread
+// when the walk completes or teardown quiesces it, but nothing else is, so a
+// captured v8 handle would be destroyed off-thread.
 void StartModuleGraphLoad(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
-    const std::string& root,
+    const std::string& root, ModuleFetchDeadline fetchDeadline,
     std::function<void(bool ok, const std::string& errorMessage,
                        v8::Local<v8::Context> context)>
         onComplete);
 
 // Synchronous wrapper for callers that need the graph ready before
 // continuing: starts the walk, then pumps the isolate's event loop in place
-// (EventLoop::PumpUntil) until it settles or `timeoutSeconds` elapses. A
-// graph with no http(s) edges completes entirely inside StartModuleGraphLoad,
-// so this returns without entering the pump at all — a disk-only load pays
-// no pump slice.
+// (EventLoop::PumpUntil) until it settles or `timeoutSeconds` elapses; the
+// same deadline bounds the walk's fetches. A graph with no http(s) edges
+// completes entirely inside StartModuleGraphLoad, so this returns without
+// entering the pump at all — a disk-only load pays no pump slice.
 // Returns true when the walk completed (regardless of root success — the
 // caller's own load path reports root failures).
 bool RunModuleGraphLoadPumped(v8::Isolate* isolate,
@@ -233,7 +244,7 @@ void InitializeImportMetaObject(v8::Local<v8::Context> context,
 // through the copy taken at spawn.
 bool SetImportMap(const std::string& json, std::string* error);
 
-// Set URL patterns that should bypass module cache (e.g. "?v=", "/hot/")
+// Set URL patterns that should bypass the module registry (e.g. "?v=", "/hot/")
 // on the calling isolate.
 void SetVolatilePatterns(const std::vector<std::string>& patterns);
 
@@ -268,7 +279,20 @@ void SetCanonicalizationConfig(CanonicalizationConfig config);
 //   - invalidateModules(urls)         (registry + cache eviction)
 //   - getLoadedModuleUrls()           (registry introspection)
 //   - createRequire(path)             (a CommonJS require for `path`)
+//   - setHttpCacheEnabled(enabled)    (the process-wide HTTP module cache
+//                                      switch; see HttpLoader.h)
+//   - clearHttpCache()                (wipes the HTTP module cache)
 //   - canonicalizeHttpUrlKey(url)     (debug builds only; test diagnostic)
+//   - remoteUrlMatchesAllowlist(url, entries)
+//                                     (debug builds only; test diagnostic)
+//   - streamedCompileStats()          (debug builds only; test diagnostic:
+//                                      process-wide counts of the paths large
+//                                      HTTP module bodies took)
+//   - httpFetchDiagnostics(url)       (debug builds only; test diagnostic:
+//                                      the active transport, the fetch's
+//                                      host class and cap)
+//   - forcePlatformHttpTransport(force)
+//                                     (debug builds only; test switch)
 //
 // Worker teardown across HMR cycles is userland: the dev client intercepts
 // the global `Worker` constructor and terminates tracked instances

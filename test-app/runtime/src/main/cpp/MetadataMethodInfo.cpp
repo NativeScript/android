@@ -5,24 +5,38 @@
 using namespace tns;
 
 std::string MethodInfo::GetName() {
-    string methodName = MetadataNode::getMetadataReader()->ReadName(nameOffset);
+    auto m_reader = MetadataNode::getMetadataReader();
+    string methodName = m_reader->ReadName(m_reader->ReadNameOffset(m_record));
     return methodName;
 }
 
 uint8_t MethodInfo::CheckIsResolved() {
-    return resolvedData;
+    return m_record[MetadataNode::getMetadataReader()->NameBytes()] & 1;
+}
+
+const uint8_t *MethodInfo::Signature() {
+    // The reference is the signature's offset in the signature region, shifted
+    // left by one to leave the low bit for the resolved flag.
+    auto m_reader = MetadataNode::getMetadataReader();
+    uint32_t reference = m_reader->ReadSignatureReference(m_record + m_reader->NameBytes());
+
+    return m_reader->GetSignatureData() + (reference >> 1);
 }
 
 uint16_t MethodInfo::GetSignatureLength() {
-    return m_signatureLength;
+    return Signature()[0] + 1;
 }
 
 std::string MethodInfo::GetSignature() { //use nodeId's to read the whole signature
     auto m_reader = MetadataNode::getMetadataReader();
+    const uint8_t *signatureRecord = Signature();
+    int signatureLength = signatureRecord[0] + 1;
+    const uint8_t *nodeIds = signatureRecord + 1;
+
     string signature = "(";
     string ret;
-    for (int i = 0; i < m_signatureLength; i++) {
-        uint16_t nodeId = nodeIds[i];
+    for (int i = 0; i < signatureLength; i++) {
+        uint32_t nodeId = m_reader->ReadId(nodeIds + i * m_reader->IdBytes());
         string curArgTypeName = m_reader->ReadTypeName(nodeId);
         MetadataTreeNode* node = m_reader->GetNodeById(nodeId);
 
@@ -57,43 +71,12 @@ std::string MethodInfo::GetSignature() { //use nodeId's to read the whole signat
 std::string MethodInfo::GetDeclaringType() {
     auto m_reader = MetadataNode::getMetadataReader();
 
-    return m_reader->ReadTypeName(declaringNodeId);
+    return m_reader->ReadTypeName(
+            m_reader->ReadId(m_record + m_reader->NameBytes() + m_reader->SignatureBytes()));
 }
 
 int MethodInfo::GetSizeOfReadMethodInfo() {
+    auto m_reader = MetadataNode::getMetadataReader();
 
-    if (!sizeMeasured) {
-        sizeMeasured = true;
-        // name
-        nameOffset = *reinterpret_cast<uint32_t*>(m_pData);
-        m_pData += sizeof(uint32_t);
-        // resolved data
-        resolvedData = *reinterpret_cast<uint8_t*>(m_pData);
-        m_pData += sizeof(uint8_t);
-        // sig length
-        m_signatureLength = *reinterpret_cast<uint16_t*>(m_pData);
-        m_pData += sizeof(uint16_t);
-
-        // signature
-        if (m_signatureLength > 0) {
-            uint16_t* nodeIdPtr = reinterpret_cast<uint16_t*>(m_pData);
-            nodeIds.resize(m_signatureLength);
-            for (int i = 0; i < m_signatureLength; i++) {
-                nodeIds[i] = *nodeIdPtr++;
-            }
-            m_pData +=  m_signatureLength * sizeof(uint16_t);
-        }
-
-        // declaring type
-        if (isStatic) {
-            auto declaringTypePtr = reinterpret_cast<uint16_t*>(m_pData);
-            declaringNodeId = *declaringTypePtr;
-            m_pData += sizeof(uint16_t);
-        }
-
-
-
-    }
-
-    return m_pData - m_pStartData;
+    return m_reader->NameBytes() + m_reader->SignatureBytes() + (isStatic ? m_reader->IdBytes() : 0);
 }

@@ -7,20 +7,16 @@ using namespace tns;
 
 MetadataEntry::MetadataEntry(MetadataTreeNode *m_treeNode, NodeType nodeType) :
         treeNode(m_treeNode), type(nodeType), isExtensionFunction(false), isStatic(false),
-        isTypeMember(false), memberId(nullptr), clazz(nullptr), mi(nullptr),fi(nullptr), sfi(nullptr),
+        isTypeMember(false), memberId(nullptr), clazz(nullptr), mi(nullptr), field(nullptr),
         retType(MethodReturnType::Unknown),
         paramCount(-1), isFinal(false), isResolved(false), retTypeParsed(false),
         isFinalSet(false), isResolvedSet(false) {}
 
-std::string &MetadataEntry::getName() {
-    if (!name.empty()) return name;
-
+std::string &MetadataEntry::readName() {
     auto reader = MetadataNode::getMetadataReader();
 
-    if (type == NodeType::Field) {
-        name = reader->ReadName(fi->nameOffset);
-    } else if (type == NodeType::StaticField) {
-        name = reader->ReadName(sfi->nameOffset);
+    if (type == NodeType::Field || type == NodeType::StaticField) {
+        name = reader->ReadName(reader->FieldNameOffset(field));
     } else if (type == NodeType::Method) {
         name = mi.GetName();
     }
@@ -28,17 +24,13 @@ std::string &MetadataEntry::getName() {
     return name;
 }
 
-std::string &MetadataEntry::getSig() {
-    if (!sig.empty()) return sig;
-
+std::string &MetadataEntry::readSig() {
     auto reader = MetadataNode::getMetadataReader();
 
-    if (type == NodeType::Field) {
-        sig = reader->ReadTypeName(fi->nodeId);
-    } else if (type == NodeType::StaticField) {
-        sig = reader->ReadTypeName(sfi->nodeId);
+    if (type == NodeType::Field || type == NodeType::StaticField) {
+        sig = reader->ReadTypeName(reader->FieldTypeId(field));
     } else if (type == NodeType::Method) {
-        uint8_t sigLength = mi.GetSignatureLength();
+        auto sigLength = mi.GetSignatureLength();
         if (sigLength > 0)
             sig = mi.GetSignature();
 
@@ -47,9 +39,7 @@ std::string &MetadataEntry::getSig() {
     return sig;
 }
 
-std::string &MetadataEntry::getReturnType() {
-    if (!returnType.empty()) return returnType;
-
+std::string &MetadataEntry::readReturnType() {
     auto reader = MetadataNode::getMetadataReader();
 
     if (type == NodeType::Method) {
@@ -63,8 +53,7 @@ std::string &MetadataEntry::getReturnType() {
     return returnType;
 }
 
-MethodReturnType MetadataEntry::getRetType() {
-    if (retTypeParsed) return retType;
+MethodReturnType MetadataEntry::readRetType() {
     auto reader = MetadataNode::getMetadataReader();
 
     if (type == NodeType::Method && !this->getReturnType().empty()) {
@@ -76,13 +65,13 @@ MethodReturnType MetadataEntry::getRetType() {
     return retType;
 }
 
-std::string &MetadataEntry::getDeclaringType() {
-    if (!declaringType.empty()) return declaringType;
-
+std::string &MetadataEntry::readDeclaringType() {
     auto reader = MetadataNode::getMetadataReader();
 
     if (type == NodeType::StaticField) {
-        declaringType = reader->ReadTypeName(sfi->declaringType);
+        declaringType = (reader->FieldFlags(field) & FieldInfo::HAS_DECLARING_TYPE)
+                        ? reader->ReadTypeName(reader->FieldDeclaringTypeId(field))
+                        : reader->ReadTypeName(treeNode);
     } else if (type == NodeType::Method && isStatic) {
         declaringType = mi.GetDeclaringType();
     }
@@ -90,9 +79,7 @@ std::string &MetadataEntry::getDeclaringType() {
     return declaringType;
 }
 
-int MetadataEntry::getParamCount() {
-    if (paramCount != -1) return paramCount;
-
+int MetadataEntry::readParamCount() {
     auto reader = MetadataNode::getMetadataReader();
 
     if (type == NodeType::Method) {
@@ -107,13 +94,10 @@ int MetadataEntry::getParamCount() {
     return paramCount;
 }
 
-bool MetadataEntry::getIsFinal() {
-    if (isFinalSet) return isFinal;
-
-    if (type == NodeType::Field) {
-        isFinal = fi->finalModifier == MetadataTreeNode::FINAL;
-    } else if (type == NodeType::StaticField) {
-        isFinal = sfi->finalModifier == MetadataTreeNode::FINAL;
+bool MetadataEntry::readIsFinal() {
+    if (type == NodeType::Field || type == NodeType::StaticField) {
+        auto reader = MetadataNode::getMetadataReader();
+        isFinal = (reader->FieldFlags(field) & FieldInfo::FINAL) != 0;
     }
 
     isFinalSet = true;
@@ -121,9 +105,7 @@ bool MetadataEntry::getIsFinal() {
     return isFinal;
 }
 
-bool MetadataEntry::getIsResolved() {
-    if (isResolvedSet) return isResolved;
-
+bool MetadataEntry::readIsResolved() {
     auto reader = MetadataNode::getMetadataReader();
     if (type == NodeType::Method) {
         isResolved = mi.CheckIsResolved() == 1;

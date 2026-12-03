@@ -39,10 +39,10 @@ Local<Value> FieldAccessor::GetJavaField(Isolate* isolate, const Local<Object>& 
 
         if (isStatic) {
             fieldData->clazz = env.FindClass(fieldMetadata.getDeclaringType());
-            fieldData->fid = env.GetStaticFieldID(fieldData->clazz, fieldMetadata.name, fieldJniSig);
+            fieldData->fid = env.GetStaticFieldID(fieldData->clazz, fieldMetadata.getName(), fieldJniSig);
         } else {
             fieldData->clazz = env.FindClass(fieldMetadata.getDeclaringType());
-            fieldData->fid = env.GetFieldID(fieldData->clazz, fieldMetadata.name, fieldJniSig);
+            fieldData->fid = env.GetFieldID(fieldData->clazz, fieldMetadata.getName(), fieldJniSig);
         }
     }
 
@@ -51,7 +51,7 @@ Local<Value> FieldAccessor::GetJavaField(Isolate* isolate, const Local<Object>& 
 
         if (targetJavaObject.IsNull()) {
             stringstream ss;
-            ss << "Cannot access property '" << fieldMetadata.name.c_str() << "' because there is no corresponding Java object";
+            ss << "Cannot access property '" << fieldMetadata.getName().c_str() << "' because there is no corresponding Java object";
             throw NativeScriptException(ss.str());
         }
     }
@@ -68,7 +68,7 @@ Local<Value> FieldAccessor::GetJavaField(Isolate* isolate, const Local<Object>& 
             } else {
                 result = env.GetBooleanField(targetJavaObject, fieldId);
             }
-            fieldResult = Boolean::New(isolate, (result == JNI_TRUE));
+            fieldResult = handleScope.Escape(Boolean::New(isolate, (result == JNI_TRUE)));
             break;
         }
         case 'B': { //byte
@@ -89,11 +89,7 @@ Local<Value> FieldAccessor::GetJavaField(Isolate* isolate, const Local<Object>& 
                 result = env.GetCharField(targetJavaObject, fieldId);
             }
 
-            JniLocalRef str(env.NewString(&result, 1));
-            jboolean bol = true;
-            const char* resP = env.GetStringUTFChars(str, &bol);
-            fieldResult = handleScope.Escape(ArgConverter::ConvertToV8String(isolate, resP, 1));
-            env.ReleaseStringUTFChars(str, resP);
+            fieldResult = handleScope.Escape(ArgConverter::jcharToV8String(isolate, result));
             break;
         }
         case 'S': { //short
@@ -169,12 +165,7 @@ Local<Value> FieldAccessor::GetJavaField(Isolate* isolate, const Local<Object>& 
                 auto resultV8Value = ArgConverter::jstringToV8String(isolate, (jstring) result);
                 fieldResult = handleScope.Escape(resultV8Value);
             } else {
-                int javaObjectID = objectManager->GetOrCreateObjectId(result);
-                auto objectResult = objectManager->GetJsObjectByJavaObject(javaObjectID);
-
-                if (objectResult.IsEmpty()) {
-                    objectResult = objectManager->CreateJSWrapper(javaObjectID, fieldTypeName, result);
-                }
+                auto objectResult = objectManager->GetOrCreateJSWrapper(result);
 
                 fieldResult = handleScope.Escape(objectResult);
             }
@@ -216,12 +207,12 @@ void FieldAccessor::SetJavaField(Isolate* isolate, const Local<Object>& target, 
         if (isStatic) {
             fieldData->clazz = env.FindClass(fieldMetadata.getDeclaringType());
             NS_DCHECK(fieldData->clazz != nullptr);
-            fieldData->fid = env.GetStaticFieldID(fieldData->clazz, fieldMetadata.name, fieldJniSig);
+            fieldData->fid = env.GetStaticFieldID(fieldData->clazz, fieldMetadata.getName(), fieldJniSig);
             NS_DCHECK(fieldData->fid != nullptr);
         } else {
             fieldData->clazz = env.FindClass(fieldMetadata.getDeclaringType());
             NS_DCHECK(fieldData->clazz != nullptr);
-            fieldData->fid = env.GetFieldID(fieldData->clazz, fieldMetadata.name, fieldJniSig);
+            fieldData->fid = env.GetFieldID(fieldData->clazz, fieldMetadata.getName(), fieldJniSig);
             NS_DCHECK(fieldData->fid != nullptr);
         }
     }
@@ -231,7 +222,7 @@ void FieldAccessor::SetJavaField(Isolate* isolate, const Local<Object>& target, 
 
         if (targetJavaObject.IsNull()) {
             stringstream ss;
-            ss << "Cannot access property '" << fieldMetadata.name.c_str() << "' because there is no corresponding Java object";
+            ss << "Cannot access property '" << fieldMetadata.getName().c_str() << "' because there is no corresponding Java object";
             throw NativeScriptException(ss.str());
         }
     }
@@ -261,17 +252,12 @@ void FieldAccessor::SetJavaField(Isolate* isolate, const Local<Object>& target, 
             break;
         }
         case 'C': { //char
-            //TODO: validate value is a single char
-            String::Utf8Value stringValue(isolate, value->ToString(context).ToLocalChecked());
-            JniLocalRef strValue(env.NewStringUTF(*stringValue));
-            const char* chars = env.GetStringUTFChars(strValue, 0);
-
+            jchar charValue = ArgConverter::ToJavaChar(isolate, value->ToString(context).ToLocalChecked());
             if (isStatic) {
-                env.SetStaticCharField(clazz, fieldId, chars[0]);
+                env.SetStaticCharField(clazz, fieldId, charValue);
             } else {
-                env.SetCharField(targetJavaObject, fieldId, chars[0]);
+                env.SetCharField(targetJavaObject, fieldId, charValue);
             }
-            env.ReleaseStringUTFChars(strValue, chars);
             break;
         }
         case 'S': { //short
@@ -331,8 +317,11 @@ void FieldAccessor::SetJavaField(Isolate* isolate, const Local<Object>& target, 
         if (!value->IsNull() && !value->IsUndefined()) {
             if (isString) {
                 //TODO: validate valie is a string;
-                result = ArgConverter::ConvertToJavaString(value);
+                result = ArgConverter::ConvertToJavaString(isolate, value);
             } else {
+                if (value->IsProxy() && !ObjectManager::UnwrapProxy(value)->IsObject()) {
+                    throw NativeScriptException("Cannot assign a revoked Proxy to field '" + fieldMetadata.getName() + "'");
+                }
                 auto context = isolate->GetCurrentContext();
                 auto objectWithHiddenID = value->ToObject(context).ToLocalChecked();
                 result = objectManager->GetJavaObjectByJsObject(objectWithHiddenID);

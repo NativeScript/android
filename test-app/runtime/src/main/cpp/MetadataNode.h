@@ -28,20 +28,37 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace tns {
 class MetadataNode {
     public:
+        /*
+         * Canary mode: the Java instance field whose accessor the class
+         * prototype `owner` carries for `property`, or null when owner carries
+         * no runtime-installed field accessor for property. Field accessors are
+         * non-configurable, so one found on owner is still the runtime's.
+         */
+        static FieldCallbackData* InstanceFieldOf(v8::Local<v8::Context> context,
+                                                  v8::Local<v8::Private> fieldTableKey,
+                                                  v8::Local<v8::Object> owner,
+                                                  v8::Local<v8::Name> property);
+        // Canary mode: runs field's setter as a write through receiver would,
+        // a failure thrown to JS.
+        static void SetInstanceFieldFromJs(v8::Isolate* isolate, v8::Local<v8::Object> receiver,
+                                           v8::Local<v8::Value> value, FieldCallbackData* field);
+
         static void Init(v8::Isolate* isolate);
 
         static void BuildMetadata(const std::string& filesPath);
 
         static void EnableProfiler(bool enableProfiler);
 
-        std::string GetName();
+        const std::string& GetName();
 
         bool IsNodeTypeInterface();
 
@@ -51,15 +68,24 @@ class MetadataNode {
 
         v8::Local<v8::Object> CreateArrayWrapper(v8::Isolate* isolate);
 
-        static MetadataNode* GetNodeFromHandle(const v8::Local<v8::Object>& value);
+        static MetadataNode* GetNodeFromHandle(v8::Isolate* isolate, const v8::Local<v8::Object>& value);
 
-        static v8::Local<v8::Object> CreateExtendedJSWrapper(v8::Isolate* isolate, ObjectManager* objectManager, const std::string& proxyClassName);
+        // instanceTemplate and dispatchOverrides receive the template the wrapper was
+        // made from and its class's DispatchOverrides (null in release builds), which
+        // live as long as this runtime's metadata cache.
+        static v8::Local<v8::Object> CreateExtendedJSWrapper(v8::Isolate* isolate, ObjectManager* objectManager, const std::string& proxyClassName,
+                                                             const v8::Persistent<v8::ObjectTemplate>** instanceTemplate,
+                                                             DispatchOverrides** dispatchOverrides);
 
         static v8::Local<v8::Object> GetImplementationObject(v8::Isolate* isolate, const v8::Local<v8::Object>& object);
 
         static void CreateTopLevelNamespaces(v8::Isolate* isolate, const v8::Local<v8::Object>& global);
 
         static MetadataNode* GetOrCreate(const std::string& className);
+
+        // GetOrCreate(proxyClassName) answers with the interface's node: a proxy class has a
+        // generated name the metadata cannot describe.
+        static void RegisterInterfaceProxyClass(const std::string& proxyClassName, const std::string& interfaceName);
 
         static std::string GetTypeMetadataName(v8::Isolate* isolate, v8::Local<v8::Value>& value);
 
@@ -75,8 +101,43 @@ class MetadataNode {
         static bool TryGetPackageName(v8::Isolate* isolate, const v8::Local<v8::Object>& value, std::string& out);
 
 
-        static MetadataReader* getMetadataReader();
+        static MetadataReader* getMetadataReader() {
+            return &s_metadataReader;
+        }
+
+        /*
+         * The mask of an instance of this interface's DEFAULT_OVERRIDING_SUFFIX class: bit i
+         * is set when the implementation object has an own property named the i-th of the
+         * interface's default method names (com.tns.Runtime.getDefaultMethodNames) that a call
+         * would invoke, i.e. a data property holding a function, or an accessor, which is not
+         * run here. 0, after one atomic load, for an interface without default methods.
+         */
+        uint64_t GetDefaultOverrides(v8::Isolate* isolate, const v8::Local<v8::Object>& implementationObject);
+
+        // com.tns.bindings.Dump.DEFAULT_OVERRIDING_SUFFIX
+        static const char* const DEFAULT_OVERRIDING_SUFFIX;
+
+        /*
+         * Names the classes of JS subclasses of Java classes after their content, in
+         * every runtime of the process. Called once, before any runtime runs JS, with
+         * the content-keyed class names (dot-separated) the static binding generator
+         * saw more than one named extend() produce.
+         */
+        static void InitContentKeyedBindings(const std::vector<std::string>& collisions);
+
+        /*
+         * `h` and 16 hex digits of FNV-1a 64 over the canonical payload. Must agree
+         * with the static binding generator's ContentKey.
+         */
+        static std::string CreateContentKey(const std::string& baseClassName, std::vector<std::string> interfaceNames, std::vector<std::string> memberNames);
     private:
+        // Index i is bit i of an instance's mask.
+        struct DefaultMethodNames {
+            std::vector<std::string> names;
+        };
+
+        const DefaultMethodNames* LoadDefaultMethodNames();
+
         struct MethodCallbackData;
 
         struct ExtendedClassCallbackData;
@@ -99,13 +160,13 @@ class MetadataNode {
         v8::Persistent<v8::Function>* GetPersistentConstructorFunction(v8::Isolate* isolate);
         static v8::Local<v8::ObjectTemplate> GetOrCreateArrayObjectTemplate(v8::Isolate* isolate);
 
-        std::vector<MethodCallbackData*> SetInstanceMembers(
+        void SetInstanceMembers(
                 v8::Isolate* isolate, v8::Local<v8::FunctionTemplate>& ctorFuncTemplate,
                 PrototypeTemplateFiller& protoFiller,
                 std::vector<MethodCallbackData*>& instanceMethodsCallbackData,
                 const std::vector<MethodCallbackData*>& baseInstanceMethodsCallbackData,
                 MetadataTreeNode* treeNode, uint8_t* &curPtr);
-        std::vector<MethodCallbackData*> SetInstanceMethodsFromStaticMetadata(
+        void SetInstanceMethodsFromStaticMetadata(
                 v8::Isolate* isolate, v8::Local<v8::FunctionTemplate>& ctorFuncTemplate,
                 PrototypeTemplateFiller& protoFiller,
                 std::vector<MethodCallbackData*>& instanceMethodsCallbackData,
@@ -117,10 +178,14 @@ class MetadataNode {
         void SetInstanceFieldsFromStaticMetadata(
                 v8::Isolate* isolate, PrototypeTemplateFiller& protoFiller,
                 MetadataTreeNode* treeNode);
-        std::vector<MethodCallbackData*> SetInstanceMembersFromRuntimeMetadata(
+        void SetInstanceMembersFromRuntimeMetadata(
                 v8::Isolate* isolate, PrototypeTemplateFiller& protoFiller,
                 std::vector<MethodCallbackData*>& instanceMethodsCallbackData,
                 const std::vector<MethodCallbackData*>& baseInstanceMethodsCallbackData,
+                MetadataTreeNode* treeNode);
+        void SetInterfaceMethodsFromRuntimeMetadata(
+                v8::Isolate* isolate, PrototypeTemplateFiller& protoFiller,
+                const v8::Local<v8::FunctionTemplate>& baseFuncTemplate,
                 MetadataTreeNode* treeNode);
 
         void SetStaticMembers(v8::Isolate* isolate, v8::Local<v8::Function>& ctorFunction, MetadataTreeNode* treeNode, uint8_t* &curPtr);
@@ -138,6 +203,15 @@ class MetadataNode {
         static MetadataEntry GetChildMetadataForPackage(MetadataNode *node, const std::string &propName);
 
         static MetadataNode* GetInstanceMetadata(v8::Isolate* isolate, const v8::Local<v8::Object>& value);
+
+        struct InstanceData;
+        // This runtime's per-instance data for this node, created on first use.
+        InstanceData& GetInstanceData(v8::Isolate* isolate);
+
+        // The instance template of a class's or interface's constructor, alive as
+        // long as this runtime's metadata cache; throws for a class missing at
+        // runtime. data is GetInstanceData(isolate).
+        v8::Persistent<v8::ObjectTemplate>* GetInstanceTemplate(v8::Isolate* isolate, InstanceData& data);
 
         static void SetInstanceMetadata(v8::Isolate* isolate, v8::Local<v8::Object> value, MetadataNode* node);
 
@@ -158,6 +232,13 @@ class MetadataNode {
 
         static void FieldAccessorGetterCallback(const v8::FunctionCallbackInfo<v8::Value>& info);
         static void FieldAccessorSetterCallback(const v8::FunctionCallbackInfo<v8::Value>& info);
+        // Throws NativeScriptException.
+        static void SetInstanceField(v8::Isolate* isolate, const v8::Local<v8::Object>& thiz,
+                                     const v8::Local<v8::Value>& value, FieldCallbackData* fieldData);
+
+        static void StaticFieldGetterCallback(v8::Local<v8::Name> property, const v8::PropertyCallbackInfo<v8::Value>& info);
+
+        static void StaticFieldSetterCallback(v8::Local<v8::Name> property, v8::Local<v8::Value> value, const v8::PropertyCallbackInfo<v8::Boolean>& info);
         static void PropertyAccessorGetterCallback(const v8::FunctionCallbackInfo<v8::Value>& info);
         static void PropertyAccessorSetterCallback(const v8::FunctionCallbackInfo<v8::Value>& info);
 
@@ -181,19 +262,25 @@ class MetadataNode {
 
         static v8::Local<v8::Function> Wrap(v8::Isolate* isolate, const v8::Local<v8::Function>& function, const std::string& name, const std::string& origin, bool isCtorFunc);
 
-        static bool CheckClassHierarchy(JEnv& env, jclass currentClass, MetadataTreeNode* curentTreeNode, MetadataTreeNode* baseTreeNode, std::vector<MetadataTreeNode*>& skippedBaseTypes);
-        void SetMissingBaseMethods(v8::Isolate* isolate,
-                                   const std::vector<MetadataTreeNode*>& skippedBaseTypes,
-                                   const std::vector<MethodCallbackData*>& instanceMethodData,
-                                   PrototypeTemplateFiller& protoFiller);
+        static bool CheckClassHierarchy(JEnv& env, jclass currentClass, MetadataTreeNode* curentTreeNode, MetadataTreeNode* baseTreeNode);
 
         MetadataTreeNode* m_treeNode;
         std::string m_name;
         std::string m_implType;
         bool m_isArray;
+        // Read on every Java method call; GetNodeType takes the reader's state lock.
+        bool m_isInterface;
+        // Published once, never freed: nodes are shared by every isolate in the process.
+        std::atomic<const DefaultMethodNames*> m_defaultMethodNames{nullptr};
+
+        struct ContentKeyedBindings {
+            std::unordered_set<std::string> collisions;
+        };
 
         static std::string TNS_PREFIX;
         static MetadataReader s_metadataReader;
+        // Written once, before the first extend() of any runtime; never freed.
+        static std::atomic<const ContentKeyedBindings*> s_contentKeyedBindings;
         static robin_hood::unordered_map<std::string, MetadataNode*> s_name2NodeCache;
         static robin_hood::unordered_map<std::string, MetadataTreeNode*> s_name2TreeNodeCache;
         static robin_hood::unordered_map<MetadataTreeNode*, MetadataNode*> s_treeNode2NodeCache;
@@ -219,14 +306,20 @@ class MetadataNode {
         };
 
         struct PropertyCallbackData {
-            PropertyCallbackData(std::string _propertyName, std::string _getterMethodName, std::string _setterMethodName)
+            PropertyCallbackData(v8::Isolate* isolate, const std::string& _propertyName, const std::string& getterMethodName, const std::string& setterMethodName)
                 :
-                    propertyName(_propertyName), getterMethodName(_getterMethodName), setterMethodName(_setterMethodName) {
-
+                    propertyName(_propertyName) {
+                if (!getterMethodName.empty()) {
+                    getterName.Reset(isolate, v8::String::NewFromUtf8(isolate, getterMethodName.c_str(), v8::NewStringType::kInternalized).ToLocalChecked());
+                }
+                if (!setterMethodName.empty()) {
+                    setterName.Reset(isolate, v8::String::NewFromUtf8(isolate, setterMethodName.c_str(), v8::NewStringType::kInternalized).ToLocalChecked());
+                }
             }
             std::string propertyName;
-            std::string getterMethodName;
-            std::string setterMethodName;
+            // Empty when the property has no such accessor.
+            v8::Global<v8::String> getterName;
+            v8::Global<v8::String> setterName;
         };
 
         struct ExtendedClassCallbackData {
@@ -245,13 +338,22 @@ class MetadataNode {
             ~ExtendedClassCallbackData() {
                 implementationObject->Reset();
                 delete implementationObject;
+                instanceTemplate.Reset();
             }
 
             MetadataNode* node;
             std::string extendedName;
             v8::Persistent<v8::Object>* implementationObject;
+            v8::Persistent<v8::ObjectTemplate> instanceTemplate;
 
             std::string fullClassName;
+            uint64_t defaultOverrides = 0;
+            std::optional<std::vector<std::string>> contentMemberNames;
+            // The class cache's global ref for fullClassName once resolved; that cache never
+            // drops or replaces an entry.
+            jclass resolvedClass = nullptr;
+            // Owned by the MetadataNodeCache; null in release builds.
+            DispatchOverrides* dispatchOverrides = nullptr;
         };
 
         struct TypeMetadata {
@@ -261,6 +363,13 @@ class MetadataNode {
             }
 
             std::string name;
+        };
+
+        // A node's metadata External is shared by all its instances, so marking an
+        // instance allocates nothing. instanceTemplate is set once a wrapper was made.
+        struct InstanceData {
+            v8::Persistent<v8::External>* metadata = nullptr;
+            v8::Persistent<v8::ObjectTemplate>* instanceTemplate = nullptr;
         };
 
         struct CtorCacheData {
@@ -276,16 +385,19 @@ class MetadataNode {
         struct ExtendedClassCacheData {
             ExtendedClassCacheData()
                 :
-                extendedCtorFunction(nullptr), node(nullptr) {
+                extendedCtorFunction(nullptr), instanceTemplate(nullptr), node(nullptr) {
             }
-            ExtendedClassCacheData(const v8::Local<v8::Function>& extCtorFunc, const std::string& _extendedName, MetadataNode* _node)
+            ExtendedClassCacheData(const v8::Local<v8::Function>& extCtorFunc, const v8::Local<v8::ObjectTemplate>& _instanceTemplate, const std::string& _extendedName, MetadataNode* _node)
                 :
                 extendedName(_extendedName), node(_node) {
                 extendedCtorFunction = new v8::Persistent<v8::Function>(v8::Isolate::GetCurrent(), extCtorFunc);
+                instanceTemplate = new v8::Persistent<v8::ObjectTemplate>(v8::Isolate::GetCurrent(), _instanceTemplate);
             }
             v8::Persistent<v8::Function>* extendedCtorFunction;
+            v8::Persistent<v8::ObjectTemplate>* instanceTemplate;
             std::string extendedName;
             MetadataNode* node;
+            DispatchOverrides* dispatchOverrides = nullptr;
         };
 
         /*
@@ -305,6 +417,15 @@ class MetadataNode {
 
             robin_hood::unordered_map<std::string, MetadataNode::ExtendedClassCacheData> ExtendedCtorFuncCache;
 
+            // A named extend's content-keyed class name -> the call-site class name of
+            // the extend() call that uses it in this runtime. Java finds a named
+            // extend's implementation by class name, so no other call site may share it.
+            robin_hood::unordered_map<std::string, std::string> ContentNameOwners;
+
+            // Content-keyed classes more than one extend() call registered -> whether
+            // Java creating one by class name was already reported.
+            robin_hood::unordered_map<std::string, bool> SharedExtendedClasses;
+
             // The array wrapper template for this runtime.
             v8::Persistent<v8::ObjectTemplate>* ArrayObjectTemplate = nullptr;
 
@@ -315,6 +436,11 @@ class MetadataNode {
              * runtime's teardown walked every node to erase its entry.
              */
             robin_hood::unordered_map<MetadataNode*, v8::Persistent<v8::Function>*> CtorFunctions;
+
+            robin_hood::unordered_node_map<MetadataNode*, InstanceData> Instances;
+
+            // This runtime's strings for each interface's DefaultMethodNames, in bit order.
+            robin_hood::unordered_map<const MetadataNode*, std::vector<v8::Global<v8::String>>> DefaultMethodNameKeys;
 
             /*
              * Owns every callback payload this runtime hands to V8 as External
@@ -350,6 +476,10 @@ class MetadataNode {
                 for (auto& entry : CtorFunctions) {
                     delete entry.second;
                 }
+                for (auto& entry : Instances) {
+                    delete entry.second.metadata;
+                    delete entry.second.instanceTemplate;
+                }
                 /*
                  * Freed from the maps rather than from CtorCacheData and
                  * ExtendedClassCacheData themselves: both are held by value and
@@ -362,6 +492,7 @@ class MetadataNode {
                 }
                 for (auto& entry : ExtendedCtorFuncCache) {
                     delete entry.second.extendedCtorFunction;
+                    delete entry.second.instanceTemplate;
                 }
             }
         };

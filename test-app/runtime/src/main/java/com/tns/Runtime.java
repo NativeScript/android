@@ -3,6 +3,7 @@ package com.tns;
 import android.os.Handler;
 import android.os.Looper;
 
+import com.tns.bindings.DefaultMethods;
 import com.tns.bindings.ProxyGenerator;
 import com.tns.system.classes.caching.impl.ClassCacheImpl;
 import com.tns.system.classes.loading.ClassStorageService;
@@ -11,18 +12,19 @@ import com.tns.system.classloaders.impl.ClassLoadersCollectionImpl;
 
 import java.io.File;
 import java.io.IOException;
-import java.lang.ref.WeakReference;
 import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
@@ -36,13 +38,15 @@ import dalvik.annotation.optimization.FastNative;
 
 public class Runtime {
     private native void initNativeScript(int runtimeId, String filesPath, String nativeLibDir, boolean verboseLoggingEnabled, boolean isDebuggable, String packageName,
-                                         Object[] v8Options, String callingDir, int maxLogcatObjectSize, boolean forceLog);
+                                         String v8Flags, boolean codeCache, String profilerOutputDir, boolean discardUncaughtJsExceptions, String uncaughtErrorPolicy,
+                                         String wrapperLifetimeMode, String wrapperLifetimeScope, boolean multithreadedJavascript,
+                                         String callingDir, int maxLogcatObjectSize, boolean forceLog);
 
     private native void runModule(int runtimeId, String filePath) throws NativeScriptException;
 
     private native Object runScript(int runtimeId, String filePath) throws NativeScriptException;
 
-    private native Object callJSMethodNative(int runtimeId, int javaObjectID, String methodName, int retType, boolean isConstructor, Object... packagedArgs) throws NativeScriptException;
+    private native Object callJSMethodNative(int runtimeId, Object javaObject, int javaObjectID, String methodName, int methodNameId, int retType, boolean isConstructor, int argCount, long[] argValues, Object[] argRefs, long[] primitiveResult) throws NativeScriptException;
 
     private native void createJSInstanceNative(int runtimeId, Object javaObject, int javaObjectID, String canonicalName);
 
@@ -56,6 +60,12 @@ public class Runtime {
     @CriticalNative
     private static native int generateNewObjectIdCritical(int runtimeId);
     private static native int generateNewObjectIdLegacy(int runtimeId);
+
+    /**
+     * How long a Java thread calling into JS spins for the isolate before sleeping, in
+     * microseconds; negative lets callers go straight to V8's lock.
+     */
+    public static native void setAdmissionSpinMicros(int micros);
 
     private static int generateNewObjectId(int runtimeId) {
         return SUPPORTS_OPTIMIZED_NATIVE
@@ -107,6 +117,33 @@ public class Runtime {
 
     private static native void ResetDateTimeConfigurationCache(int runtimeId);
 
+    private static native void initContentKeyedBindings(String[] collisions);
+
+    /**
+     * The static binding generator adds com.tns.gen.ContentKeyedBindings to an app
+     * whose bindings it names after their content, so the runtime names the classes
+     * it looks up the same way exactly when the generator did. Read once per process,
+     * before the first runtime runs JS.
+     */
+    private static final class ContentKeyedBindings {
+        static final boolean ENABLED = init();
+
+        private static boolean init() {
+            String[] collisions;
+            try {
+                Class<?> marker = Class.forName("com.tns.gen.ContentKeyedBindings", true, Runtime.class.getClassLoader());
+                collisions = (String[]) marker.getField("COLLISIONS").get(null);
+            } catch (ClassNotFoundException e) {
+                return false;
+            } catch (ReflectiveOperationException | ClassCastException e) {
+                android.util.Log.e("JS", "Could not read com.tns.gen.ContentKeyedBindings.COLLISIONS", e);
+                collisions = new String[0];
+            }
+            initContentKeyedBindings(collisions);
+            return true;
+        }
+    }
+
     /**
      * Reports an uncaught exception to JS (WHATWG `error` event, then the
      * `__onUncaughtError` hook). Returns true when an `error` event listener
@@ -124,12 +161,49 @@ public class Runtime {
         passExceptionToJsNative(getRuntimeId(), ex, ex.getMessage(), Runtime.getStackTraceErrorMessage(ex), Runtime.getJSStackTrace(ex), true);
     }
 
+    /**
+     * For callers with no binding instance at hand; the calling thread's runtime
+     * is only a guess at where the exception belongs.
+     */
     public static void passSuppressedExceptionToJs(Throwable ex, String methodName) {
-        com.tns.Runtime runtime = com.tns.Runtime.getCurrentRuntime();
+        passSuppressedExceptionToJs(null, ex, methodName);
+    }
+
+    public static void passSuppressedExceptionToJs(Object instance, Throwable ex, String methodName) {
+        int owningRuntimeId = getOwningRuntimeId(instance);
+
+        // A known owner that has terminated gets nothing: any other runtime
+        // receiving the report would surface an error that is not its own.
+        com.tns.Runtime runtime = (owningRuntimeId != NO_OWNING_RUNTIME)
+                ? runtimeCache.get(owningRuntimeId)
+                : com.tns.Runtime.getCurrentRuntime();
+
         if (runtime != null) {
-            String errorMessage = "Error on \"" + Thread.currentThread().getName() + "\" thread for " + methodName + "\n";
-            runtime.passDiscardedExceptionToJs(ex, "");
+            runtime.postDiscardedExceptionToJs(ex);
+        } else {
+            android.util.Log.w("Warning", "NativeScript discarding suppressed exception from \"" + methodName
+                    + "\": no runtime is left to report it to", ex);
         }
+    }
+
+    /*
+     * Reports on the owning runtime's thread without waiting: the caller has
+     * already swallowed the exception and has no result to collect. A runtime
+     * whose looper is gone simply drops the report - throwing out of an
+     * error-reporting path would replace a suppressed exception with a live one.
+     */
+    private void postDiscardedExceptionToJs(final Throwable ex) {
+        if (config.appConfig.getEnableMultithreadedJavascript() || threadScheduler.getThread().equals(Thread.currentThread())) {
+            passDiscardedExceptionToJs(ex, "");
+            return;
+        }
+
+        threadScheduler.post(new Runnable() {
+            @Override
+            public void run() {
+                passDiscardedExceptionToJs(ex, "");
+            }
+        });
     }
 
     private boolean initialized;
@@ -138,20 +212,33 @@ public class Runtime {
             "Primitive types need to be manually wrapped in their respective Object wrappers.\n" +
             "If you are creating an instance of an inner class, make sure to always provide reference to the outer `this` as the first argument.";
 
-    private Map<Integer, Object> strongInstances = new HashMap<>();
+    // Any thread may read it and register new objects through findOrRegister (see
+    // ObjectTable); every other mutation comes from the thread holding this runtime's
+    // isolate lock.
+    private final ObjectTable objectTable;
 
-    private Map<Integer, WeakReference<Object>> weakInstances = new HashMap<>();
+    private final ObjectTable.IdSource objectIds = new ObjectTable.IdSource() {
+        @Override
+        public int newId() {
+            return generateNewObjectId(getRuntimeId());
+        }
+    };
 
-    private Map<Object, Integer> strongJavaObjectToID = new NativeScriptHashMap<Object, Integer>();
-
-    private Map<Object, Integer> weakJavaObjectToID = new NativeScriptWeakHashMap<Object, Integer>();
+    // Set in a packed argument when packageArgs registered the object itself, before the
+    // isolate lock; native then wraps it without asking Java again.
+    private static final long FRESH_ARG = 1L << 63;
 
     private Map<Class<?>, JavaScriptImplementation> loadedJavaScriptExtends = new HashMap<Class<?>, JavaScriptImplementation>();
 
     private final java.lang.Runtime dalvikRuntime = java.lang.Runtime.getRuntime();
 
     private final Object keyNotFoundObject = new Object();
+    // The id and class of the instance JS is constructing, set by the native side around
+    // the Java constructor call. Only an instance of exactly that class may take the id: any
+    // other binding instance created while that constructor runs was created by Java. The
+    // class is only meaningful while the id is set, and only native code writes it.
     private int currentObjectId = -1;
+    private Class<?> currentObjectClass;
 
     private ExtractPolicy extractPolicy;
 
@@ -188,6 +275,8 @@ public class Runtime {
     };
 
     private final StaticConfiguration config;
+    private final boolean discardUncaughtJsExceptions;
+    private final boolean multithreadedJavascript;
     private static StaticConfiguration staticConfiguration;
 
     private final DynamicConfiguration dynamicConfig;
@@ -209,24 +298,74 @@ public class Runtime {
      */
     private static volatile Runtime mainRuntime;
     private final static Map<Integer, Runtime> runtimeCache = new ConcurrentHashMap<>();
+    // runtimeCache by id for the Java->JS call path, which would otherwise box the id and
+    // probe the map on every call; ids past its length fall back to the map.
+    private static volatile Runtime[] runtimesById = new Runtime[8];
+    private static final int MAX_INDEXED_RUNTIME_ID = 1024;
+
+    private static synchronized void indexRuntime(int runtimeId, Runtime runtime) {
+        if (runtimeId < 0 || runtimeId >= MAX_INDEXED_RUNTIME_ID) {
+            return;
+        }
+        Runtime[] index = runtimesById;
+        index = Arrays.copyOf(index, Math.max(index.length, Integer.highestOneBit(runtimeId) * 2));
+        index[runtimeId] = runtime;
+        runtimesById = index;
+    }
+
+    static Runtime runtimeForId(int runtimeId) {
+        Runtime[] index = runtimesById;
+        if (runtimeId >= 0 && runtimeId < index.length) {
+            return index[runtimeId];
+        }
+        return runtimeCache.get(runtimeId);
+    }
     public static boolean nativeLibraryLoaded;
 
     private static final ClassStorageService classStorageService = new ClassStorageServiceImpl(ClassCacheImpl.INSTANCE, ClassLoadersCollectionImpl.INSTANCE);
 
-    public Runtime(ClassResolver classResolver, GcListener gcListener, StaticConfiguration config, DynamicConfiguration dynamicConfig, int runtimeId, int workerId, HashMap<Integer, Object> strongInstances, HashMap<Integer, WeakReference<Object>> weakInstances, NativeScriptHashMap<Object, Integer> strongJavaObjectToId, NativeScriptWeakHashMap<Object, Integer> weakJavaObjectToId) {
+    // A dense index per runtime class, shared by every runtime, so native code can cache a
+    // class's name and global ref by index instead of asking Java for them per object. 0 is
+    // never assigned; native reads it as "no index".
+    private static final ConcurrentHashMap<Class<?>, Integer> classIndices = new ConcurrentHashMap<>();
+    private static int nextClassIndex = 1;
+
+    static int classIndexOf(Class<?> clazz) {
+        Integer index = classIndices.get(clazz);
+        return index != null ? index : registerClass(clazz);
+    }
+
+    private static int registerClass(Class<?> clazz) {
+        synchronized (classIndices) {
+            Integer index = classIndices.get(clazz);
+            if (index == null) {
+                classStorageService.storeClass(clazz.getName(), clazz);
+                index = nextClassIndex++;
+                classIndices.put(clazz, index);
+            }
+            return index;
+        }
+    }
+
+    // An object id in the low half, the object's class index in the high half.
+    static long packIdAndClass(int objectId, Object obj) {
+        return ((long) classIndexOf(obj.getClass()) << 32) | (objectId & 0xFFFFFFFFL);
+    }
+
+    public Runtime(ClassResolver classResolver, GcListener gcListener, StaticConfiguration config, DynamicConfiguration dynamicConfig, int runtimeId, int workerId, ObjectTable objectTable) {
         this.classResolver = classResolver;
         this.gcListener = gcListener;
         this.config = config;
+        this.discardUncaughtJsExceptions = config != null && config.appConfig != null && config.appConfig.getDiscardUncaughtJsExceptions();
+        this.multithreadedJavascript = config != null && config.appConfig != null && config.appConfig.getEnableMultithreadedJavascript();
         this.dynamicConfig = dynamicConfig;
         this.runtimeId = runtimeId;
         this.workerId = workerId;
-        this.strongInstances = strongInstances;
-        this.weakInstances = weakInstances;
-        this.strongJavaObjectToID = strongJavaObjectToId;
-        this.weakJavaObjectToID = weakJavaObjectToId;
+        this.objectTable = objectTable;
     }
 
     public Runtime(StaticConfiguration config, DynamicConfiguration dynamicConfiguration) {
+        this.objectTable = new ObjectTable();
         synchronized (Runtime.currentRuntime) {
             ManualInstrumentation.Frame frame = ManualInstrumentation.start("new Runtime");
             try {
@@ -237,18 +376,16 @@ public class Runtime {
 
                 this.runtimeId = nextRuntimeId.getAndIncrement();
                 this.config = config;
+                this.discardUncaughtJsExceptions = config.appConfig.getDiscardUncaughtJsExceptions();
+                this.multithreadedJavascript = config.appConfig.getEnableMultithreadedJavascript();
                 this.dynamicConfig = dynamicConfiguration;
                 this.threadScheduler = dynamicConfiguration.myThreadScheduler;
                 this.workerId = dynamicConfiguration.workerId;
                 // if multithreadedJS, make all maps concurrent or synchronized:
                 if (config.appConfig.getEnableMultithreadedJavascript()) {
-                    this.strongInstances = new ConcurrentHashMap<>();
-                    this.weakInstances = new ConcurrentHashMap<>();
                     // TODO: can't use a ConcurrentHashMap for loadedJavaScriptExtends because it loads null objects, which aren't supported
                     // either leave it like this or create a separate set for null caches
                     this.loadedJavaScriptExtends = Collections.synchronizedMap(new HashMap<>());
-                    this.strongJavaObjectToID = Collections.synchronizedMap(new NativeScriptHashMap<>());
-                    this.weakJavaObjectToID = Collections.synchronizedMap(new NativeScriptWeakHashMap<>());
                 }
 
                 classResolver = new ClassResolver(classStorageService);
@@ -261,6 +398,7 @@ public class Runtime {
                 // the thread-local or the cache
                 currentRuntime.set(this);
                 runtimeCache.put(this.runtimeId, this);
+                indexRuntime(this.runtimeId, this);
             } finally {
                 frame.close();
             }
@@ -288,9 +426,8 @@ public class Runtime {
         Runtime runtime = com.tns.Runtime.getCurrentRuntime();
         if (runtime != null) {
             return runtime.config.isDebuggable;
-        } else {
-            return false;
         }
+        return staticConfiguration != null && staticConfiguration.isDebuggable;
     }
 
     // Security config
@@ -316,55 +453,15 @@ public class Runtime {
     }
     
     /**
-     * checks against security.remoteModuleAllowlist.
+     * Whether the module loader would fetch `url` as a remote ES module: the
+     * native gate's answer, spelling `url` the way the loader spells the URLs
+     * it fetches.
      */
     public static boolean isRemoteUrlAllowed(String url) {
-        // Debug mode always allows all URLs
-        if (isDebuggable()) {
-            return true;
-        }
-        
-        // Production: first check if remote modules are allowed at all
-        if (!isRemoteModulesAllowed()) {
-            return false;
-        }
-        
-        // Get the allowlist
-        String[] allowlist = getRemoteModuleAllowlist();
-        
-        // If no allowlist is configured, allow all URLs (user explicitly enabled remote modules)
-        if (allowlist == null || allowlist.length == 0) {
-            return true;
-        }
-        
-        // Check if URL matches any allowlist prefix at a URL-component boundary
-        // (exact match, entry ends in '/', or next char is '/', '?', or '#').
-        // This refuses lookalike-host and lookalike-port bypasses.
-        for (String prefix : allowlist) {
-            if (url != null && prefix != null && remoteUrlMatchesAllowlistEntry(url, prefix)) {
-                return true;
-            }
-        }
-        
-        return false;
+        return isRemoteUrlAllowedNative(url);
     }
 
-    private static boolean remoteUrlMatchesAllowlistEntry(String url, String entry) {
-        if (entry.isEmpty() || url.length() < entry.length()) {
-            return false;
-        }
-        if (!url.startsWith(entry)) {
-            return false;
-        }
-        if (url.length() == entry.length()) {
-            return true;
-        }
-        if (entry.charAt(entry.length() - 1) == '/') {
-            return true;
-        }
-        char next = url.charAt(entry.length());
-        return next == '/' || next == '?' || next == '#';
-    }
+    private static native boolean isRemoteUrlAllowedNative(String url);
     
     /**
      * Test/JNI helper: boot-time security.allowRemoteModules (debug always true).
@@ -381,7 +478,8 @@ public class Runtime {
     }
     
     /**
-     * Returns the remote module allowlist as a String array for JNI.
+     * The raw security.remoteModuleAllowlist items for JNI, or null when the
+     * list is not in force. An item that is not a string is a null slot.
      */
     public static String[] getRemoteModuleAllowlist() {
         Runtime runtime = com.tns.Runtime.getCurrentRuntime();
@@ -391,20 +489,147 @@ public class Runtime {
         if (staticConfiguration != null && staticConfiguration.appConfig != null) {
             return staticConfiguration.appConfig.getRemoteModuleAllowlistArray();
         }
-        return new String[0];
+        return null;
     }
 
-    private static Runtime getObjectRuntime(Object object) {
-        Runtime runtime = null;
+    /**
+     * android.moduleFetchConcurrency for JNI: { loopback, remote }, each 0 when
+     * the app config leaves that host class at the runtime's default.
+     */
+    public static int[] getModuleFetchConcurrency() {
+        Runtime runtime = com.tns.Runtime.getCurrentRuntime();
+        if (runtime != null && runtime.config != null && runtime.config.appConfig != null) {
+            return runtime.config.appConfig.getModuleFetchConcurrency();
+        }
+        if (staticConfiguration != null && staticConfiguration.appConfig != null) {
+            return staticConfiguration.appConfig.getModuleFetchConcurrency();
+        }
+        return new int[] {0, 0};
+    }
 
-        for (Runtime r : runtimeCache.values()) {
-            if (r.getJavaObjectID(object) != null) {
-                runtime = r;
-                break;
+    /**
+     * Where the HTTP module loader's OkHttp transport keeps its HTTP cache:
+     * {@code ns-module-http-cache} under the app's cache directory (the app's
+     * data directory's {@code cache}, which is what Context.getCacheDir()
+     * returns), or null before the runtime is configured or when the process
+     * name cannot be read. A process other than the one named after the
+     * package gets a directory of its own, named by a digest of the full
+     * process name (fixed length, so any name fits a file name), since an
+     * OkHttp cache directory must not be shared between processes.
+     */
+    static File getModuleHttpCacheDir() {
+        Runtime runtime = com.tns.Runtime.getCurrentRuntime();
+        StaticConfiguration config = runtime != null && runtime.config != null
+                ? runtime.config
+                : staticConfiguration;
+        if (config == null || config.rootDir == null) {
+            return null;
+        }
+        String process = currentProcessName();
+        if (process == null || process.isEmpty()) {
+            return null;
+        }
+        String name = "ns-module-http-cache";
+        if (!process.equals(config.appName)) {
+            try {
+                byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(process.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                StringBuilder hex = new StringBuilder("-");
+                for (int i = 0; i < 16; i++) {
+                    hex.append(Character.forDigit((digest[i] >> 4) & 0xf, 16))
+                       .append(Character.forDigit(digest[i] & 0xf, 16));
+                }
+                name += hex;
+            } catch (java.security.NoSuchAlgorithmException e) {
+                return null;
             }
         }
+        return new File(new File(config.rootDir, "cache"), name);
+    }
 
-        return runtime;
+    /** Whether this is the process named after the package rather than another process of the app. */
+    static boolean isMainProcess(String appName) {
+        String process = currentProcessName();
+        return process == null || process.equals(appName);
+    }
+
+    // Below API 28, ActivityThread.currentProcessName() (no hidden-API
+    // restrictions there) gives the full name. argv[0] is only the fallback:
+    // the platform truncates it to the zygote's argument block, so processes
+    // whose names differ past that point can't be told apart by it.
+    private static String currentProcessName() {
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            return android.app.Application.getProcessName();
+        }
+        try {
+            Object name = Class.forName("android.app.ActivityThread")
+                    .getMethod("currentProcessName")
+                    .invoke(null);
+            if (name instanceof String && !((String) name).isEmpty()) {
+                return (String) name;
+            }
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            // Fall through to argv[0].
+        }
+        try (java.io.FileInputStream in = new java.io.FileInputStream("/proc/self/cmdline")) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buffer = new byte[256];
+            int read;
+            while ((read = in.read(buffer)) > 0) {
+                int end = 0;
+                while (end < read && buffer[end] != 0) {
+                    end++;
+                }
+                out.write(buffer, 0, end);
+                if (end < read) {
+                    break;
+                }
+            }
+            return out.size() == 0 ? null : new String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static final int NO_OWNING_RUNTIME = -1;
+
+    /*
+     * Records which runtime a binding instance belongs to. Called once, from
+     * initInstance, by the runtime that registers the instance; later
+     * registrations in other runtimes (getOrCreateJavaObjectID when the instance
+     * crosses into another isolate) must not overwrite it, because only the
+     * creating runtime holds the JS implementation behind the generated overrides.
+     *
+     * The tag is the runtime id plus one, so that the field's zero default means
+     * "no owner yet": runtime id 0 is the main runtime's.
+     */
+    private static void recordOwningRuntime(Object instance, int runtimeId, int objectId) {
+        if (instance instanceof NativeScriptRuntimeBound) {
+            NativeScriptRuntimeBound bound = (NativeScriptRuntimeBound) instance;
+            if (bound.getRuntimeTag__ns() == 0) {
+                // Before the tag: readers take the id only once they see a tag.
+                bound.setObjectId__ns(objectId);
+                bound.setRuntimeTag__ns(runtimeTagOf(runtimeId));
+            }
+        }
+    }
+
+    static int runtimeTagOf(int runtimeId) {
+        return runtimeId + 1;
+    }
+
+    /*
+     * The id of the runtime that created the instance, or NO_OWNING_RUNTIME when
+     * nothing has recorded one yet. A returned id may name a runtime that has
+     * since been torn down; callers decide how to report that.
+     */
+    private static int getOwningRuntimeId(Object javaObject) {
+        if (!(javaObject instanceof NativeScriptRuntimeBound)) {
+            return NO_OWNING_RUNTIME;
+        }
+
+        int tag = ((NativeScriptRuntimeBound) javaObject).getRuntimeTag__ns();
+        return (tag == 0) ? NO_OWNING_RUNTIME : tag - 1;
     }
 
     /*
@@ -474,15 +699,6 @@ public class Runtime {
         }
     }
 
-    @RuntimeCallable
-    public int getMarkingModeOrdinal() {
-        if (staticConfiguration != null && staticConfiguration.appConfig != null) {
-            return staticConfiguration.appConfig.getMarkingMode().ordinal();
-        } else {
-            return ((MarkingMode) AppConfig.KnownKeys.MarkingMode.getDefaultValue()).ordinal();
-        }
-    }
-
     public static boolean isInitialized() {
         Runtime runtime = Runtime.getCurrentRuntime();
         return (runtime != null) ? runtime.isInitializedImpl() : false;
@@ -503,18 +719,10 @@ public class Runtime {
         }
     }
 
+    // Only native code may call this, from the thread holding the isolate lock.
+    @RuntimeCallable
     public void releaseNativeCounterpart(int nativeObjectId) {
-        Object strongRef = strongInstances.get(nativeObjectId);
-        if (strongRef != null) {
-            strongInstances.remove(nativeObjectId);
-            strongJavaObjectToID.remove(strongRef);
-        }
-
-        WeakReference<Object> weakRef = weakInstances.get(nativeObjectId);
-        if (weakRef != null) {
-            weakInstances.remove(nativeObjectId);
-            weakJavaObjectToID.remove(weakRef);
-        }
+        objectTable.remove(nativeObjectId);
     }
 
     /*
@@ -523,6 +731,7 @@ public class Runtime {
      */
     public static Runtime initializeRuntimeWithConfiguration(StaticConfiguration config) {
         staticConfiguration = config;
+        ModuleHttpCache.readStartupOptions(config);
         WorkThreadScheduler mainThreadScheduler = new WorkThreadScheduler(new Handler(Looper.myLooper()));
         DynamicConfiguration dynamicConfiguration = new DynamicConfiguration(0, mainThreadScheduler, null);
         Runtime runtime = initRuntime(dynamicConfiguration);
@@ -576,6 +785,7 @@ public class Runtime {
     @RuntimeCallable
     public static void detachWorkerRuntime(int runtimeId) {
         Runtime runtime = runtimeCache.remove(runtimeId);
+        indexRuntime(runtimeId, null);
         if (runtime != null) {
             GcListener.unsubscribe(runtime);
 
@@ -600,6 +810,7 @@ public class Runtime {
             // failed bootstrap doesn't leave a stale, half-initialized runtime
             // reachable through the caches
             runtimeCache.remove(runtime.getRuntimeId());
+            indexRuntime(runtime.getRuntimeId(), null);
             currentRuntime.remove();
             GcListener.unsubscribe(runtime);
             throw t;
@@ -638,7 +849,7 @@ public class Runtime {
             this.logger = logger;
 
             boolean isMainThread = this.workerId == 0;
-            this.dexFactory = new DexFactory(logger, classLoader, dexDir, dexThumb, classStorageService, isMainThread);
+            this.dexFactory = new DexFactory(logger, classLoader, dexDir, dexThumb, classStorageService, isMainThread, appConfig.getInterfaceProxies());
 
             if (logger.isEnabled()) {
                 logger.write("Initializing NativeScript JAVA");
@@ -652,7 +863,14 @@ public class Runtime {
 
             boolean forceConsoleLog = appConfig.getForceLog() || "timeline".equalsIgnoreCase(appConfig.getProfilingMode());
 
-            initNativeScript(getRuntimeId(), Module.getApplicationFilesPath(), nativeLibDir, logger.isEnabled(), isDebuggable, appName, appConfig.getAsArray(),
+            if (ContentKeyedBindings.ENABLED && logger.isEnabled()) {
+                logger.write("Binding class names are content-keyed");
+            }
+
+            initNativeScript(getRuntimeId(), Module.getApplicationFilesPath(), nativeLibDir, logger.isEnabled(), isDebuggable, appName,
+                    appConfig.getV8Flags(), appConfig.getCodeCache(), appConfig.getProfilerOutputDir(),
+                    appConfig.getDiscardUncaughtJsExceptions(), appConfig.getUncaughtErrorPolicy(),
+                    appConfig.getWrapperLifetimeMode(), appConfig.getWrapperLifetimeScope(), multithreadedJavascript,
                     callingJsDir, appConfig.getMaxLogcatObjectSize(), forceConsoleLog);
 
             if (logger.isEnabled()) {
@@ -750,13 +968,12 @@ public class Runtime {
     }
 
     @RuntimeCallable
-    private Class<?> resolveClass(String baseClassName, String fullClassName, String[] methodOverrides, String[] implementedInterfaces, boolean isInterface) throws ClassNotFoundException, IOException {
-        Class<?> javaClass = classResolver.resolveClass(baseClassName, fullClassName, dexFactory, methodOverrides, implementedInterfaces, isInterface);
+    private Class<?> resolveClass(String baseClassName, String fullClassName, String[] methodOverrides, String[] implementedInterfaces, boolean isInterface, boolean hasExplicitName) throws ClassNotFoundException, IOException {
+        Class<?> javaClass = classResolver.resolveClass(baseClassName, fullClassName, dexFactory, methodOverrides, implementedInterfaces, isInterface, hasExplicitName);
 
         return javaClass;
     }
 
-    @RuntimeCallable
     private long getUsedMemory() {
         long usedMemory = dalvikRuntime.totalMemory() - dalvikRuntime.freeMemory();
         return usedMemory;
@@ -810,22 +1027,30 @@ public class Runtime {
         try {
             Runtime runtime = Runtime.getCurrentRuntime();
 
+            if (runtime == null) {
+                throw new NativeScriptException("Cannot initialize an instance of " + instance.getClass().getName()
+                        + ": no NativeScript runtime is bound to thread \"" + Thread.currentThread().getName()
+                        + "\". Construct it on the runtime's own thread, or from JS.");
+            }
+
             int objectId = runtime.currentObjectId;
 
-            if (objectId != -1) {
+            if (objectId != -1 && instance.getClass() == runtime.currentObjectClass) {
+                runtime.currentObjectId = -1;
                 runtime.makeInstanceStrong(instance, objectId);
             } else {
-                runtime.createJSInstance(instance);
+                objectId = runtime.createJSInstance(instance);
             }
+
+            recordOwningRuntime(instance, runtime.getRuntimeId(), objectId);
         } finally {
             frame.close();
         }
     }
 
-    private void createJSInstance(Object instance) {
+    private int createJSInstance(Object instance) {
+        // Registered by createJSInstanceNative, which holds the isolate lock.
         int javaObjectID = generateNewObjectId(getRuntimeId());
-
-        makeInstanceStrong(instance, javaObjectID);
 
         Class<?> clazz = instance.getClass();
 
@@ -847,6 +1072,52 @@ public class Runtime {
         if (logger.isEnabled()) {
             logger.write("JSInstance for " + instance.getClass().toString() + " created with overrides");
         }
+
+        return javaObjectID;
+    }
+
+    /*
+     * DefaultMethods.names of an interface, in which bit i of an instance's default-overrides
+     * mask names the i-th. Native asks once per interface per process. Never throws: an
+     * interface it cannot inspect is treated as having no default methods.
+     */
+    @RuntimeCallable
+    private static String[] getDefaultMethodNames(String interfaceName) {
+        if (android.os.Build.VERSION.SDK_INT < 24) {
+            return new String[0];
+        }
+        try {
+            Class<?> iface = classStorageService.retrieveClass(interfaceName.replace('/', '.'));
+            String[] names = DefaultMethods.names(iface);
+            if (names.length > DefaultMethods.MAX_DISPATCHED_NAMES) {
+                android.util.Log.w("JS", iface.getName() + " has " + names.length + " default method names; JS implementations of those after "
+                        + names[DefaultMethods.MAX_DISPATCHED_NAMES - 1] + " are not called from Java, which runs their Java bodies.");
+            }
+            return names;
+        } catch (Throwable e) {
+            android.util.Log.w("JS", "Could not list the default methods of " + interfaceName + ": " + e);
+            return new String[0];
+        }
+    }
+
+    private static final ConcurrentHashMap<String, Method> interfaceDefaultMethods = new ConcurrentHashMap<String, Method>();
+
+    /*
+     * Called by a RUNTIME_CALL (com.tns.bindings.DefaultMethodBodies) stub of a default method
+     * the instance's JS object does not implement: runs the interface's body on the calling
+     * thread. key is DefaultMethods.key of the method, declared by implementedInterface or
+     * one of its super-interfaces.
+     */
+    public static Object callInterfaceDefault(Object receiver, Class<?> implementedInterface, String key, Object[] args) {
+        Method method = interfaceDefaultMethods.get(key);
+        if (method == null || !method.getDeclaringClass().isAssignableFrom(implementedInterface)) {
+            method = DefaultMethods.find(implementedInterface, key);
+            if (method == null) {
+                throw new NoSuchMethodError(key);
+            }
+            interfaceDefaultMethods.put(key, method);
+        }
+        return invokeInterfaceDefault(receiver, method, args);
     }
 
     @RuntimeCallable
@@ -907,7 +1178,7 @@ public class Runtime {
         return result;
     }
 
-    private static String getTypeMetadata(Class<?> clazz) {
+    static String getTypeMetadata(Class<?> clazz) {
         StringBuilder sb = new StringBuilder();
 
         if (clazz.isInterface()) {
@@ -924,6 +1195,16 @@ public class Runtime {
 
         Class<?> baseClass = clazz.getSuperclass();
         sb.append("B " + ((baseClass != null) ? baseClass.getName() : "").replace('.', '/') + "\n");
+
+        // Android 9 drops the members it hides from a boot class's reflection results,
+        // even public methods that implement a public interface; native installs the
+        // methods of those interfaces the build-time metadata has, under names the class
+        // chain does not already provide.
+        if (!clazz.isInterface() && isBootClass(clazz)) {
+            for (Class<?> implemented : publicInterfacesOf(clazz)) {
+                sb.append("N ").append(implemented.getName().replace('.', '/')).append('\n');
+            }
+        }
 
         Method[] methods = clazz.getDeclaredMethods();
         Arrays.sort(methods, methodComparator);
@@ -962,6 +1243,76 @@ public class Runtime {
         return ret;
     }
 
+    static boolean isBootClass(Class<?> clazz) {
+        ClassLoader loader = clazz.getClassLoader();
+        return loader == null || loader == Object.class.getClassLoader();
+    }
+
+    /**
+     * The public interfaces {@code clazz} itself implements, with their super-interfaces,
+     * each listed after every sub-interface of it in the set, so a name an interface and
+     * its sub-interface both declare comes from the sub-interface and keeps its overloads.
+     * Non-public interfaces are walked through but not listed.
+     */
+    static List<Class<?>> publicInterfacesOf(Class<?> clazz) {
+        ArrayList<Class<?>> all = new ArrayList<Class<?>>();
+        ArrayDeque<Class<?>> pending = new ArrayDeque<Class<?>>(Arrays.asList(clazz.getInterfaces()));
+        while (!pending.isEmpty()) {
+            Class<?> next = pending.removeFirst();
+            if (!all.contains(next)) {
+                all.add(next);
+                pending.addAll(Arrays.asList(next.getInterfaces()));
+            }
+        }
+
+        ArrayList<Class<?>> ordered = new ArrayList<Class<?>>(all.size());
+        while (!all.isEmpty()) {
+            int pick = 0;
+            for (int i = 0; i < all.size(); i++) {
+                Class<?> candidate = all.get(i);
+                boolean hasPendingSubInterface = false;
+                for (Class<?> other : all) {
+                    if (other != candidate && candidate.isAssignableFrom(other)) {
+                        hasPendingSubInterface = true;
+                        break;
+                    }
+                }
+                if (!hasPendingSubInterface) {
+                    pick = i;
+                    break;
+                }
+            }
+            ordered.add(all.remove(pick));
+        }
+
+        ArrayList<Class<?>> result = new ArrayList<Class<?>>(ordered.size());
+        for (Class<?> implemented : ordered) {
+            if (Modifier.isPublic(implemented.getModifiers())) {
+                result.add(implemented);
+            }
+        }
+        return result;
+    }
+
+    /*
+     * Takes the place of the Java constructor call for a class DexFactory.resolveClass
+     * returned as an interface proxy. The owner and id are fixed in the handler here, so
+     * nothing goes through initInstance; registerConstructedInstance follows as usual.
+     * defaultOverrides: the instance's mask, as the defaultOverrides__ns field of the
+     * interface's default-overriding class holds it.
+     */
+    @RuntimeCallable
+    private Object newInterfaceProxy(Class<?> proxyClass, int objectId, long defaultOverrides) throws ReflectiveOperationException {
+        return DexFactory.newInterfaceProxy(proxyClass, new InterfaceProxyHandler(runtimeId, objectId, defaultOverrides));
+    }
+
+    // One upcall for what native needs after constructing an object from JS.
+    @RuntimeCallable
+    private long registerConstructedInstance(Object instance, int objectId) {
+        makeInstanceStrong(instance, objectId);
+        return getUsedMemory();
+    }
+
     @RuntimeCallable
     private void makeInstanceStrong(Object instance, int objectId) {
         if (instance == null) {
@@ -969,100 +1320,55 @@ public class Runtime {
         }
 
         int key = objectId;
-        strongInstances.put(key, instance);
-        strongJavaObjectToID.put(instance, key);
+        objectTable.putStrong(key, instance);
 
-        Class<?> clazz = instance.getClass();
-        classStorageService.storeClass(clazz.getName(), clazz);
+        // Stores the class by name on its first registration.
+        classIndexOf(instance.getClass());
 
         if (logger != null && logger.isEnabled()) {
             logger.write("MakeInstanceStrong (" + key + ", " + instance.getClass().toString() + ")");
         }
     }
 
-    private void makeInstanceWeak(int javaObjectID, boolean keepAsWeak) {
+    /*
+     * One call per finalizer batch: the JS wrappers of these ids were collected. weaken holds
+     * first collections (held strongly until now), check later ones. Each entry whose Java
+     * object is already gone is overwritten with -1 so its wrapper can be released too.
+     */
+    @RuntimeCallable
+    private void processFinalizedBatch(int[] weaken, int weakenCount, int[] check, int checkCount) {
+        objectTable.weakenAndCheckAlive(weaken, weakenCount);
+        objectTable.weakenAndCheckAlive(check, checkCount);
         if (logger.isEnabled()) {
-            logger.write("makeInstanceWeak instance " + javaObjectID + " keepAsWeak=" + keepAsWeak);
-        }
-        Object instance = strongInstances.get(javaObjectID);
-
-        if (keepAsWeak) {
-            weakJavaObjectToID.put(instance, Integer.valueOf(javaObjectID));
-            weakInstances.put(javaObjectID, new WeakReference<Object>(instance));
-        }
-
-        strongInstances.remove(javaObjectID);
-        strongJavaObjectToID.remove(instance);
-    }
-
-    @RuntimeCallable
-    private void makeInstanceWeak(ByteBuffer buff, int length, boolean keepAsWeak) {
-        buff.position(0);
-        for (int i = 0; i < length; i++) {
-            int javaObjectId = buff.getInt();
-            makeInstanceWeak(javaObjectId, keepAsWeak);
+            logger.write("processFinalizedBatch weakened=" + weakenCount + " checked=" + checkCount);
         }
     }
 
+    // The canary wrapper lifetime mode settles the canaries collected since the last batch:
+    // objects with JS state are held weakly and watched, the others are released. Overwrites
+    // the id of every object that is already gone with -1.
     @RuntimeCallable
-    private boolean makeInstanceWeakAndCheckIfAlive(int javaObjectID) {
+    private void processCanaryBatch(int[] weaken, int weakenCount, int[] release, int releaseCount) {
+        objectTable.weakenWatched(weaken, weakenCount, runtimeId, WrapperLifetimeWatcher.queue());
+        objectTable.remove(release, releaseCount);
         if (logger.isEnabled()) {
-            logger.write("makeInstanceWeakAndCheckIfAlive instance " + javaObjectID);
-        }
-        Object instance = strongInstances.get(javaObjectID);
-        if (instance == null) {
-            WeakReference<Object> ref = weakInstances.get(javaObjectID);
-            if (ref == null) {
-                return false;
-            } else {
-                instance = ref.get();
-                if (instance == null) {
-                    // The Java was moved from strong to weak, and then the Java instance was collected.
-                    weakInstances.remove(javaObjectID);
-                    weakJavaObjectToID.remove(ref);
-                    return false;
-                } else {
-                    return true;
-                }
-            }
-        } else {
-            strongInstances.remove(javaObjectID);
-            strongJavaObjectToID.remove(instance);
-
-            weakJavaObjectToID.put(instance, javaObjectID);
-            weakInstances.put(javaObjectID, new WeakReference<Object>(instance));
-
-            return true;
+            logger.write("processCanaryBatch weakened=" + weakenCount + " released=" + releaseCount);
         }
     }
 
+    // A canary is rebuilt for an object the canary mode held weakly.
     @RuntimeCallable
-    private void checkWeakObjectAreAlive(ByteBuffer input, ByteBuffer output, int length) {
-        input.position(0);
-        output.position(0);
-        for (int i = 0; i < length; i++) {
-            int javaObjectId = input.getInt();
-
-            WeakReference<Object> weakRef = weakInstances.get(javaObjectId);
-
-            int isReleased;
-
-            if (weakRef != null) {
-                Object instance = weakRef.get();
-
-                if (instance == null) {
-                    isReleased = 1;
-                    weakInstances.remove(javaObjectId);
-                } else {
-                    isReleased = 0;
-                }
-            } else {
-                isReleased = (strongInstances.get(javaObjectId) == null) ? 1 : 0;
-            }
-
-            output.putInt(isReleased);
-        }
+    private boolean strengthenInstance(int javaObjectID) {
+        return objectTable.strengthen(javaObjectID);
     }
+
+    boolean removeWatched(ObjectTable.WatchedRef ref) {
+        return objectTable.removeWatched(ref);
+    }
+
+    // From WrapperLifetimeWatcher's thread: ids[0..count) of the runtime's watched objects
+    // were collected. Thread-safe; the runtime lets go of their JS state on its own thread.
+    static native void notifyCanaryObjectsCollected(int runtimeId, int[] ids, int count);
 
     @RuntimeCallable
     private Object getJavaObjectByID(int javaObjectID) throws Exception {
@@ -1070,51 +1376,68 @@ public class Runtime {
             logger.write("Platform.getJavaObjectByID:" + javaObjectID);
         }
 
-        Object instance = strongInstances.get(javaObjectID);
-
+        Object instance = objectTable.get(javaObjectID);
         if (instance == null) {
-            instance = keyNotFoundObject;
+            throw new NativeScriptException(objectTable.contains(javaObjectID)
+                    ? "Attempt to use cleared object reference id=" + javaObjectID
+                    : "No weak reference found. Attempt to use cleared object reference id=" + javaObjectID);
         }
 
-        if (instance == keyNotFoundObject) {
-            WeakReference<Object> wr = weakInstances.get(javaObjectID);
-            if (wr == null) {
-                throw new NativeScriptException("No weak reference found. Attempt to use cleared object reference id=" + javaObjectID);
-            }
-
-            instance = wr.get();
-            if (instance == null) {
-                throw new NativeScriptException("Attempt to use cleared object reference id=" + javaObjectID);
-            }
-        }
-
-        // Log.d(DEFAULT_LOG_TAG,
-        // "Platform.getJavaObjectByID found strong object with id:" +
-        // javaObjectID);
         return instance;
     }
 
     private Integer getJavaObjectID(Object obj) {
-        Integer id = strongJavaObjectToID.get(obj);
-        if (id == null) {
-            id = weakJavaObjectToID.get(obj);
-        }
+        int id = objectTable.findId(obj);
+        return id == ObjectTable.NO_ID ? null : id;
+    }
 
-        return id;
+    // Removes id's entry if its object was collected; returns whether it was.
+    @RuntimeCallable
+    private boolean releaseIfCollected(int javaObjectID) {
+        if (objectTable.get(javaObjectID) != null) {
+            return false;
+        }
+        objectTable.remove(javaObjectID);
+        return true;
+    }
+
+    @RuntimeCallable
+    private int findJavaObjectID(Object obj) {
+        return objectTable.findId(obj);
+    }
+
+    // The class index is only needed to create a wrapper, and an object that already has
+    // an id almost always has one; native asks for the index (getClassIndex) when it does
+    // not, e.g. for the object of a canary that died.
+    @RuntimeCallable
+    private long getOrCreateJavaObjectIDAndClass(Object obj) {
+        long found = getOrCreateObjectId(obj);
+        if ((found & ObjectTable.FRESH) == 0) {
+            return found;
+        }
+        return packIdAndClass((int) found, obj);
+    }
+
+    @RuntimeCallable
+    private int getClassIndex(Object obj) {
+        return classIndexOf(obj.getClass());
     }
 
     @RuntimeCallable
     private int getOrCreateJavaObjectID(Object obj) {
-        Integer result = getJavaObjectID(obj);
-
-        if (result == null) {
-            int objectId = generateNewObjectId(getRuntimeId());
-            makeInstanceStrong(obj, objectId);
-
-            result = objectId;
+        long found = getOrCreateObjectId(obj);
+        if ((found & ObjectTable.FRESH) != 0) {
+            // Stores the class by name on its first registration.
+            classIndexOf(obj.getClass());
         }
+        return (int) found;
+    }
 
-        return result;
+    // obj's id (low 32 bits), registering it strongly under a new id if it has none, with
+    // ObjectTable.FRESH set then. Threads registering call arguments (packageArgs) do not
+    // hold the isolate lock, so the lookup and insert are one atomic step.
+    private long getOrCreateObjectId(Object obj) {
+        return objectTable.findOrRegister(obj, objectIds);
     }
 
     public static Object callJSMethodFromPossibleNonMainThread(Object javaObject, String methodName, Class<?> retType, Object... args) throws NativeScriptException {
@@ -1172,70 +1495,165 @@ public class Runtime {
     }
 
     public static Object callJSMethod(Object javaObject, String methodName, Class<?> retType, boolean isConstructor, long delay, Object... args) throws NativeScriptException {
-        Runtime runtime = Runtime.getCurrentRuntime();
-
-        // if we're not in a runtime or the runtime we're in does not have the object, try to find the right one (this might happen if a worker fires a JS method on an object created in the main thread or another worker)
-        if (runtime == null || runtime.getJavaObjectID(javaObject) == null) {
-            runtime = getObjectRuntime(javaObject);
+        int owningRuntimeId = NO_OWNING_RUNTIME;
+        int objectIdHint = -1;
+        if (javaObject instanceof NativeScriptRuntimeBound) {
+            NativeScriptRuntimeBound bound = (NativeScriptRuntimeBound) javaObject;
+            int tag = bound.getRuntimeTag__ns();
+            if (tag != 0) {
+                owningRuntimeId = tag - 1;
+                objectIdHint = bound.getObjectId__ns();
+            }
         }
-
-        if (runtime == null) {
-            throw new NativeScriptException("Cannot find runtime for instance=" + ((javaObject == null) ? "null" : javaObject));
-        }
-
-        return runtime.callJSMethodImpl(javaObject, methodName, retType, isConstructor, delay, args);
+        return callJSMethodOfOwner(owningRuntimeId, objectIdHint, javaObject, methodName, retType, isConstructor, delay, args);
     }
 
-    private Object callJSMethodImpl(Object javaObject, String methodName, Class<?> retType, boolean isConstructor, long delay, Object... args) throws NativeScriptException {
-        Integer javaObjectID = getJavaObjectID(javaObject);
-        if (javaObjectID == null) {
-            throw new NativeScriptException("Cannot find object id for instance=" + ((javaObject == null) ? "null" : javaObject));
-        }
+    static Object callJSMethodOfOwner(int owningRuntimeId, int objectIdHint, Object javaObject, String methodName, Class<?> retType, boolean isConstructor, long delay, Object[] args) throws NativeScriptException {
+        Runtime runtime;
 
-        if (logger.isEnabled()) {
-            logger.write("Platform.CallJSMethod: calling js method " + methodName + " with javaObjectID " + javaObjectID + " type=" + ((javaObject != null) ? javaObject.getClass().getName() : "null"));
-        }
+        if (owningRuntimeId != NO_OWNING_RUNTIME) {
+            runtime = runtimeForId(owningRuntimeId);
 
-        Object result = dispatchCallJSMethodNative(javaObjectID, methodName, isConstructor, delay, retType, args);
+            if (runtime == null) {
+                return discardCall(methodName, retType, describeInstance(javaObject)
+                        + " outlived the runtime that created it (id=" + owningRuntimeId + ")");
+            }
+        } else {
+            // No owner recorded yet: the instance is still being constructed and
+            // registered (a generated method invoked from the superclass
+            // constructor, or re-entered while initInstance runs), so only the
+            // constructing thread's runtime can hold it.
+            runtime = Runtime.getCurrentRuntime();
 
-        return result;
-    }
-
-    // Packages args in format (typeID, value, null) except for objects where it is
-    // (typeid, javaObjectID, canonicalName)
-    // if javaObject has no javaObjecID meaning javascript object does not
-    // exists for this object we assign one.
-    private Object[] packageArgs(Object... args) {
-        int len = (args != null) ? (args.length * 3) : 0;
-        Object[] packagedArgs = new Object[len];
-
-        if (len > 0) {
-            int jsArgsIndex = 0;
-
-            for (int i = 0; i < args.length; i++) {
-                Object value = args[i];
-                int typeId = TypeIDs.GetObjectTypeId(value);
-                String javaClassPath = null;
-
-                if (typeId == TypeIDs.JsObject) {
-                    javaClassPath = value.getClass().getName();
-                    value = getOrCreateJavaObjectID(value);
-                }
-
-                packagedArgs[jsArgsIndex++] = typeId;
-
-                packagedArgs[jsArgsIndex++] = value;
-
-                packagedArgs[jsArgsIndex++] = javaClassPath;
+            if (runtime == null) {
+                throw new NativeScriptException("Cannot find runtime for " + describeInstance(javaObject));
             }
         }
 
-        return packagedArgs;
+        return runtime.dispatchCallJSMethodNative(javaObject, objectIdHint, methodName, isConstructor, delay, retType, args);
+    }
+
+    /*
+     * Names the class rather than calling toString(): that may be one of the JS
+     * overrides, and these messages are built exactly when calling into JS is
+     * not possible.
+     */
+    private static String describeInstance(Object javaObject) {
+        return (javaObject == null) ? "null" : "an instance of " + javaObject.getClass().getName();
+    }
+
+    /*
+     * Arguments cross to native in one long[] so the native side reads them with
+     * a single region copy instead of unboxing each through JNI: count values
+     * (primitives as raw bits, float/double via floatToRawIntBits/
+     * doubleToRawLongBits; objects as a packed id and class index), then the
+     * TypeIDs.GetObjectTypeId(Object) of each, one per byte. refs holds strings
+     * and objects. Must match JavaCallArgs in ArgConverter.h.
+     */
+    private static final class PackagedArgs {
+        final int count;
+        final long[] values;
+        final Object[] refs;
+
+        PackagedArgs(int count, long[] values, Object[] refs) {
+            this.count = count;
+            this.values = values;
+            this.refs = refs;
+        }
+    }
+
+    private static final PackagedArgs NO_ARGS = new PackagedArgs(0, null, null);
+
+    // If a javaObject has no javaObjectID, meaning no JavaScript object exists
+    // for it yet, it is assigned one. Null when no id can be had: the runtime is
+    // shutting down and the call has to be dropped.
+    private PackagedArgs packageArgs(Object... args) {
+        int len = (args != null) ? args.length : 0;
+        if (len == 0) {
+            return NO_ARGS;
+        }
+
+        long[] values = new long[len + (len + 7) / 8];
+        Object[] refs = null;
+
+        for (int i = 0; i < len; i++) {
+            Object value = args[i];
+            int typeId;
+
+            if (value == null) {
+                typeId = TypeIDs.Null;
+            } else if (value instanceof Integer) {
+                typeId = TypeIDs.Int;
+                values[i] = (Integer) value;
+            } else if (value instanceof Boolean) {
+                typeId = TypeIDs.Boolean;
+                values[i] = ((Boolean) value) ? 1 : 0;
+            } else if (value instanceof Character) {
+                typeId = TypeIDs.Char;
+                values[i] = (Character) value;
+            } else if (value instanceof Byte) {
+                typeId = TypeIDs.Byte;
+                values[i] = (Byte) value;
+            } else if (value instanceof Short) {
+                typeId = TypeIDs.Short;
+                values[i] = (Short) value;
+            } else if (value instanceof Long) {
+                typeId = TypeIDs.Long;
+                values[i] = (Long) value;
+            } else if (value instanceof Float) {
+                typeId = TypeIDs.Float;
+                values[i] = Float.floatToRawIntBits((Float) value);
+            } else if (value instanceof Double) {
+                typeId = TypeIDs.Double;
+                values[i] = Double.doubleToRawLongBits((Double) value);
+            } else if (value instanceof String) {
+                typeId = TypeIDs.string;
+                if (refs == null) {
+                    refs = new Object[len];
+                }
+                refs[i] = value;
+            } else {
+                typeId = TypeIDs.JsObject;
+                if (refs == null) {
+                    refs = new Object[len];
+                }
+                refs[i] = value;
+                int id = ObjectTable.NO_ID;
+                if (value instanceof NativeScriptRuntimeBound) {
+                    // A binding of this runtime carries its id (written before the tag, never
+                    // reused); native resolves it like an identity-index hint.
+                    NativeScriptRuntimeBound bound = (NativeScriptRuntimeBound) value;
+                    if (bound.getRuntimeTag__ns() == getRuntimeId() + 1) {
+                        id = bound.getObjectId__ns();
+                    }
+                }
+                long fresh = 0;
+                if (id == ObjectTable.NO_ID) {
+                    // Registered here rather than under the isolate lock, so threads calling
+                    // in with new objects only serialize on creating their wrappers.
+                    long found = objectTable.findOrRegister(value, objectIds);
+                    id = (int) found;
+                    if (id == ObjectTable.NO_ID) {
+                        return null;
+                    }
+                    if ((found & ObjectTable.FRESH) != 0) {
+                        fresh = FRESH_ARG;
+                    }
+                }
+                values[i] = packIdAndClass(id, value) | fresh;
+            }
+
+            values[len + (i >> 3)] |= (long) typeId << ((i & 7) * 8);
+        }
+
+        return new PackagedArgs(len, values, refs);
     }
 
     static Class<?> getClassForName(String className) {
         return classStorageService.retrieveClass(className);
     }
+
+    private static final String INTERFACE_PROXY_CONSTRUCTOR_SIGNATURE = "(Ljava/lang/reflect/InvocationHandler;)V";
 
     @RuntimeCallable
     private String resolveConstructorSignature(Class<?> clazz, Object[] args) throws Exception {
@@ -1245,7 +1663,13 @@ public class Runtime {
             logger.write("resolveConstructorSignature: Resolving constructor for class " + clazz.getName());
         }
 
-        String res = MethodResolver.resolveConstructorSignature(clazz, args);
+        String res;
+        if (DexFactory.isInterfaceProxyClass(clazz)) {
+            // Native reads this signature, for no arguments, as "construct with newInterfaceProxy".
+            res = (args == null || args.length == 0) ? INTERFACE_PROXY_CONSTRUCTOR_SIGNATURE : null;
+        } else {
+            res = MethodResolver.resolveConstructorSignature(clazz, args);
+        }
 
         if (res == null) {
             throw new Exception("Failed resolving constructor for class \'" + clazz.getName() + "\' with " + (args != null ? args.length : 0) + " parameters. " + FAILED_CTOR_RESOLUTION_MSG);
@@ -1293,25 +1717,67 @@ public class Runtime {
         return arr;
     }
 
-    private Object dispatchCallJSMethodNative(final int javaObjectID, final String methodName, boolean isConstructor, Class<?> retType, final Object[] args) throws NativeScriptException {
-        return dispatchCallJSMethodNative(javaObjectID, methodName, isConstructor, 0, retType, args);
+    /*
+     * While a cross-thread call waits, the owner may terminate. Looper.quit()
+     * discards queued messages, so a call posted just before that never runs and
+     * nothing would wake the caller; it re-checks the owner at this interval.
+     */
+    private static final long QUEUED_CALL_LIVENESS_CHECK_MS = 100;
+
+    private boolean isAcceptingWork() {
+        return runtimeCache.get(runtimeId) == this && threadScheduler.getThread().isAlive();
     }
 
-    private Object dispatchCallJSMethodNative(final int javaObjectID, final String methodName, boolean isConstructor, long delay, Class<?> retType, final Object[] args) throws NativeScriptException {
+    /*
+     * Must run on this runtime's thread unless multithreaded JS is enabled: the
+     * object maps are otherwise unsynchronized, and a weak-map lookup is not even
+     * read-only (it expunges stale entries).
+     */
+    private int resolveJavaObjectID(Object javaObject, String methodName) throws NativeScriptException {
+        Integer javaObjectID = getJavaObjectID(javaObject);
+        if (javaObjectID == null) {
+            throw new NativeScriptException("Cannot find object id for " + describeInstance(javaObject));
+        }
+
+        if (logger.isEnabled()) {
+            logger.write("Platform.CallJSMethod: calling js method " + methodName + " with javaObjectID " + javaObjectID + " type=" + ((javaObject != null) ? javaObject.getClass().getName() : "null"));
+        }
+
+        return javaObjectID;
+    }
+
+    private Object dispatchCallJSMethodNative(final Object javaObject, int objectIdHint, final String methodName, boolean isConstructor, long delay, Class<?> retType, final Object[] args) throws NativeScriptException {
         final int returnType = TypeIDs.GetObjectTypeId(retType);
         Object ret = null;
 
         boolean isWorkThread = threadScheduler.getThread().equals(Thread.currentThread());
 
         final Object[] tmpArgs = extendConstructorArgs(methodName, isConstructor, args);
-        final boolean discardUncaughtJsExceptions = this.config.appConfig.getDiscardUncaughtJsExceptions();
-        boolean enableMultithreadedJavascript = this.config.appConfig.getEnableMultithreadedJavascript();
+        final boolean discardUncaughtJsExceptions = this.discardUncaughtJsExceptions;
+        boolean enableMultithreadedJavascript = this.multithreadedJavascript;
 
         if (enableMultithreadedJavascript || isWorkThread) {
-            Object[] packagedArgs = packageArgs(tmpArgs);
+            PackagedArgs packagedArgs = packageArgs(tmpArgs);
+            if (packagedArgs == null) {
+                return discardCall(methodName, retType, "runtime id=" + getRuntimeId() + " (workerId=" + workerId
+                        + ") is shutting down");
+            }
+            long[] primitiveResult = newPrimitiveResult(returnType);
             try {
-                ret = callJSMethodNative(getRuntimeId(), javaObjectID, methodName, returnType, isConstructor, packagedArgs);
+                // A hint: other threads may be writing the table, so native re-checks it under the
+                // isolate lock and resolves the id itself on a miss.
+                ret = callJSMethodNative(getRuntimeId(), javaObject,
+                        objectIdHint != ObjectTable.NO_ID ? objectIdHint : objectTable.findId(javaObject), methodName, MethodNameIds.idOf(methodName), returnType, isConstructor, packagedArgs.count, packagedArgs.values, packagedArgs.refs, primitiveResult);
+                ret = takePrimitiveResult(ret, returnType, primitiveResult);
             } catch (NativeScriptException e) {
+                // With multithreaded JS the owner can stop accepting work while
+                // the call runs on this thread; an exception from such a call is
+                // the same lifecycle race the other dead-owner paths drop.
+                if (!isAcceptingWork()) {
+                    return discardCall(methodName, retType, "runtime id=" + getRuntimeId() + " (workerId=" + workerId
+                            + ") terminated during the call");
+                }
+
                 if (discardUncaughtJsExceptions && !e.isEscapedFromJs()) {
                     String errorMessage = "Error on \"" + Thread.currentThread().getName() + "\" thread for callJSMethodNative\n";
                     android.util.Log.w("Warning", "NativeScript discarding uncaught JS exception!");
@@ -1321,17 +1787,35 @@ public class Runtime {
                 }
             }
         } else {
-            final Object[] arr = new Object[2];
+            // [0] result, [1] completion flag, [2] a lookup failure to rethrow on
+            // the calling thread rather than on the runtime's looper
+            final Object[] arr = new Object[3];
 
             final boolean isCtor = isConstructor;
+            final boolean wasRegistered = objectIdHint != ObjectTable.NO_ID;
 
             Runnable r = new Runnable() {
                 @Override
                 public void run() {
                     synchronized (this) {
                         try {
-                            final Object[] packagedArgs = packageArgs(tmpArgs);
-                            arr[0] = callJSMethodNative(getRuntimeId(), javaObjectID, methodName, returnType, isCtor, packagedArgs);
+                            final int javaObjectID;
+                            try {
+                                javaObjectID = resolveJavaObjectID(javaObject, methodName);
+                            } catch (NativeScriptException e) {
+                                if (wasRegistered) {
+                                    // As in native CallJSMethodNative: Java let go of a
+                                    // registered object, so there is nothing to call.
+                                    logDiscardedCall(methodName, describeInstance(javaObject)
+                                            + " is no longer registered with runtime id=" + getRuntimeId());
+                                } else {
+                                    arr[2] = e;
+                                }
+                                return;
+                            }
+                            final PackagedArgs packagedArgs = packageArgs(tmpArgs);
+                            final long[] primitiveResult = newPrimitiveResult(returnType);
+                            arr[0] = takePrimitiveResult(callJSMethodNative(getRuntimeId(), javaObject, javaObjectID, methodName, MethodNameIds.idOf(methodName), returnType, isCtor, packagedArgs.count, packagedArgs.values, packagedArgs.refs, primitiveResult), returnType, primitiveResult);
                         } catch (NativeScriptException e) {
                             if (discardUncaughtJsExceptions && !e.isEscapedFromJs()) {
                                 String errorMessage = "Error on \"" + Thread.currentThread().getName() + "\" thread for callJSMethodNative\n";
@@ -1360,13 +1844,27 @@ public class Runtime {
             if (success) {
                 synchronized (r) {
                     try {
-                        if (arr[1] == null) {
-                            r.wait();
+                        while (arr[1] == null) {
+                            r.wait(QUEUED_CALL_LIVENESS_CHECK_MS);
+
+                            if (arr[1] == null && !isAcceptingWork()) {
+                                logDiscardedCall(methodName, "runtime id=" + getRuntimeId() + " (workerId=" + workerId
+                                        + ") terminated before the call ran");
+                                break;
+                            }
                         }
                     } catch (InterruptedException e) {
                         ret = e;
                     }
                 }
+            } else {
+                // arr[0] stays null and primitive returns are defaulted below
+                logDiscardedCall(methodName, "runtime id=" + getRuntimeId() + " (workerId=" + workerId
+                        + ") is no longer accepting work");
+            }
+
+            if (arr[2] != null) {
+                throw (NativeScriptException) arr[2];
             }
 
             ret = arr[0];
@@ -1380,6 +1878,144 @@ public class Runtime {
         }
 
         return ret;
+    }
+
+    private static void logDiscardedCall(String methodName, String reason) {
+        android.util.Log.w("Warning", "NativeScript discarding call to \"" + methodName + "\": " + reason);
+    }
+
+    /*
+     * A call with nowhere left to run is dropped rather than thrown. These arrive
+     * on Android callbacks - lifecycle, listeners, draw - where an exception would
+     * take down the process because a worker ended, so the loss is contained to
+     * the one call and reported through the log instead. Primitive returns still
+     * need a value the generated cast can unbox.
+     */
+    private static Object discardCall(String methodName, Class<?> retType, String reason) {
+        logDiscardedCall(methodName, reason);
+
+        return (retType != null && retType.isPrimitive() && retType != void.class)
+                ? defaultPrimitiveValue(retType)
+                : null;
+    }
+
+    /*
+     * For primitive return types the native side hands the converted value back
+     * as raw bits: it writes {bits, 1} here and returns null, or leaves the
+     * array untouched and returns a boxed value from the generic conversion.
+     */
+    private static long[] newPrimitiveResult(int returnType) {
+        boolean primitive = returnType >= TypeIDs.Boolean && returnType <= TypeIDs.Double;
+        return primitive ? new long[2] : null;
+    }
+
+    private static Object takePrimitiveResult(Object nativeResult, int returnType, long[] primitiveResult) {
+        if (primitiveResult == null || primitiveResult[1] == 0) {
+            return nativeResult;
+        }
+
+        long bits = primitiveResult[0];
+        if (returnType == TypeIDs.Boolean) {
+            return bits != 0;
+        } else if (returnType == TypeIDs.Char) {
+            return (char) bits;
+        } else if (returnType == TypeIDs.Byte) {
+            return (byte) bits;
+        } else if (returnType == TypeIDs.Short) {
+            return (short) bits;
+        } else if (returnType == TypeIDs.Int) {
+            return (int) bits;
+        } else if (returnType == TypeIDs.Long) {
+            return bits;
+        } else if (returnType == TypeIDs.Float) {
+            return Float.intBitsToFloat((int) bits);
+        } else {
+            return Double.longBitsToDouble(bits);
+        }
+    }
+
+    static native void registerInterfaceProxyClass(String proxyClassName, String interfaceName);
+
+    // shorty: the JNI shorty of the method, return type first; primitive arguments travel as
+    // raw bits in primitiveArgs, references in args. A primitive result comes back in
+    // primitiveResult[0] as raw bits.
+    private static native Object invokeNonvirtualNative(Object receiver, Method method, Class<?> declaringClass, String shorty, long[] primitiveArgs, Object[] args, long[] primitiveResult);
+
+    /*
+     * Runs an interface's default method on an instance whose class does not override it,
+     * the way invokespecial would: a virtual call would come straight back to the proxy.
+     */
+    static Object invokeInterfaceDefault(Object receiver, Method method, Object[] args) {
+        Class<?>[] parameterTypes = method.getParameterTypes();
+        Class<?> returnType = method.getReturnType();
+        char[] shorty = new char[parameterTypes.length + 1];
+        shorty[0] = shortyChar(returnType);
+        long[] primitiveArgs = parameterTypes.length > 0 ? new long[parameterTypes.length] : null;
+        for (int i = 0; i < parameterTypes.length; i++) {
+            shorty[i + 1] = shortyChar(parameterTypes[i]);
+            if (parameterTypes[i].isPrimitive()) {
+                primitiveArgs[i] = rawBits(args[i]);
+            }
+        }
+        boolean primitiveReturn = returnType.isPrimitive() && returnType != void.class;
+        long[] primitiveResult = primitiveReturn ? new long[1] : null;
+        Object result = invokeNonvirtualNative(receiver, method, method.getDeclaringClass(), new String(shorty), primitiveArgs, args, primitiveResult);
+        return primitiveReturn ? fromRawBits(returnType, primitiveResult[0]) : result;
+    }
+
+    private static char shortyChar(Class<?> type) {
+        if (!type.isPrimitive()) {
+            return 'L';
+        } else if (type == boolean.class) {
+            return 'Z';
+        } else if (type == byte.class) {
+            return 'B';
+        } else if (type == char.class) {
+            return 'C';
+        } else if (type == short.class) {
+            return 'S';
+        } else if (type == int.class) {
+            return 'I';
+        } else if (type == long.class) {
+            return 'J';
+        } else if (type == float.class) {
+            return 'F';
+        } else if (type == double.class) {
+            return 'D';
+        }
+        return 'V';
+    }
+
+    private static long rawBits(Object boxed) {
+        if (boxed instanceof Boolean) {
+            return ((Boolean) boxed) ? 1 : 0;
+        } else if (boxed instanceof Character) {
+            return (Character) boxed;
+        } else if (boxed instanceof Float) {
+            return Float.floatToRawIntBits((Float) boxed);
+        } else if (boxed instanceof Double) {
+            return Double.doubleToRawLongBits((Double) boxed);
+        }
+        return ((Number) boxed).longValue();
+    }
+
+    private static Object fromRawBits(Class<?> type, long bits) {
+        if (type == boolean.class) {
+            return bits != 0;
+        } else if (type == byte.class) {
+            return (byte) bits;
+        } else if (type == char.class) {
+            return (char) bits;
+        } else if (type == short.class) {
+            return (short) bits;
+        } else if (type == int.class) {
+            return (int) bits;
+        } else if (type == long.class) {
+            return bits;
+        } else if (type == float.class) {
+            return Float.intBitsToFloat((int) bits);
+        }
+        return Double.longBitsToDouble(bits);
     }
 
     private static Object defaultPrimitiveValue(Class<?> type) {

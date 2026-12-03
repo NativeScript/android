@@ -33,11 +33,13 @@ class AndroidJsV8Inspector {
 
     private native void scheduleBreak();
 
-    protected static native void disconnect();
+    protected static native void disconnect(Object socket);
 
     protected native final void dispatchMessage(String message);
 
-    private native String handleMessageOnSocketThread(String message);
+    private native String handleMessageOnSocketThread(String message, Object socket);
+
+    private static native void socketClosed(Object socket);
 
     private Handler mainHandler;
 
@@ -279,13 +281,14 @@ class AndroidJsV8Inspector {
                 Log.d("V8Inspector", "onClose");
             }
 
+            socketClosed(JsV8InspectorWebSocket.this);
             mainHandler.post(new Runnable() {
                 @Override
                 public void run() {
                     if (currentRuntimeLogger.isEnabled()) {
                         Log.d("V8Inspector", "Disconnecting");
                     }
-                    disconnect();
+                    disconnect(JsV8InspectorWebSocket.this);
                 }
             });
         }
@@ -303,7 +306,7 @@ class AndroidJsV8Inspector {
             // too. Debugger.pause schedules a V8 interrupt and still flows
             // through the queue. A null return means "not handled" (queue it);
             // an empty string means handled with nothing left to send.
-            String fastPathResponse = handleMessageOnSocketThread(message.getTextPayload());
+            String fastPathResponse = handleMessageOnSocketThread(message.getTextPayload(), JsV8InspectorWebSocket.this);
             if (fastPathResponse != null) {
                 if (!fastPathResponse.isEmpty()) {
                     try {
@@ -378,7 +381,8 @@ class AndroidJsV8Inspector {
                     exception.printStackTrace();
                 }
             }
-            disconnect();
+            socketClosed(JsV8InspectorWebSocket.this);
+            disconnect(JsV8InspectorWebSocket.this);
         }
     }
 }

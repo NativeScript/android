@@ -1,26 +1,38 @@
 // ModuleInternalCallbacks.cpp
 #include "ModuleInternalCallbacks.h"
 
+#include <pthread.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <v8.h>
+#include <v8-external-memory-accounter.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
 #include <time.h>
 #include <vector>
 
 #include "ArgConverter.h"
 #include "EventLoop.h"
+#include "ExactUtf8.h"
 #include "HttpLoader.h"
 #include "JEnv.h"
 #include "ModuleInternal.h"
+#include "ModuleUrl.h"
 #include "NativeScriptAssert.h"
 #include "NativeScriptException.h"
 #include "NativeScriptPlatform.h"
@@ -130,80 +142,10 @@ static std::string NormalizePath(const std::string& path) {
   return NormalizeDotSegments(path);
 }
 
-// Convert a file:// URL to a filesystem path. Handles both file:///a/b and
-// file:/a/b variants. Percent-decoding is deliberately omitted — the runtime
-// only emits ASCII file:// URLs internally.
-static std::string FileURLToPath(const std::string& url) {
-  if (url.empty()) return url;
-  if (!StartsWith(url, "file://")) return url;
-  std::string tail = url.substr(7);
-  // Strip host component when present (file://host/path → /path). NS never
-  // emits a host, but be tolerant.
-  if (!tail.empty() && tail[0] != '/') {
-    size_t slash = tail.find('/');
-    tail = (slash == std::string::npos) ? std::string() : tail.substr(slash);
-  }
-  // Drop query and fragment — these have no meaning for filesystem paths.
-  size_t cut = tail.find_first_of("?#");
-  if (cut != std::string::npos) tail = tail.substr(0, cut);
-  return NormalizePath(tail);
-}
-
-// Resolve a relative or root-absolute spec against an HTTP(S) referrer URL.
-// Returns empty string if resolution is not applicable.
-static std::string ResolveHttpRelative(const std::string& referrerUrl,
-                                       const std::string& spec) {
-  if (referrerUrl.empty()) return std::string();
-  if (!(StartsWith(referrerUrl, "http://") || StartsWith(referrerUrl, "https://"))) {
-    return std::string();
-  }
-  // Normalize referrer: drop fragment and query.
-  std::string base = referrerUrl;
-  size_t hashPos = base.find('#');
-  if (hashPos != std::string::npos) base = base.substr(0, hashPos);
-  size_t qPos = base.find('?');
-  if (qPos != std::string::npos) base = base.substr(0, qPos);
-
-  size_t schemePos = base.find("://");
-  if (schemePos == std::string::npos) return std::string();
-  size_t pathStart = base.find('/', schemePos + 3);
-  std::string origin = (pathStart == std::string::npos) ? base : base.substr(0, pathStart);
-  std::string path = (pathStart == std::string::npos) ? std::string("/")
-                                                      : base.substr(pathStart);
-
-  std::string specPath = spec;
-  std::string specSuffix;
-  size_t specQ = specPath.find('?');
-  size_t specH = specPath.find('#');
-  size_t cut = std::string::npos;
-  if (specQ != std::string::npos && specH != std::string::npos) {
-    cut = std::min(specQ, specH);
-  } else if (specQ != std::string::npos) {
-    cut = specQ;
-  } else if (specH != std::string::npos) {
-    cut = specH;
-  }
-  if (cut != std::string::npos) {
-    specSuffix = specPath.substr(cut);
-    specPath = specPath.substr(0, cut);
-  }
-
-  std::string newPath;
-  if (!specPath.empty() && specPath[0] == '/') {
-    newPath = specPath;
-  } else {
-    size_t lastSlash = path.find_last_of('/');
-    std::string baseDir = (lastSlash == std::string::npos)
-                              ? std::string("/")
-                              : path.substr(0, lastSlash + 1);
-    newPath = baseDir + specPath;
-  }
-  return origin + NormalizeDotSegments(newPath) + specSuffix;
-}
-
 // Forward declarations for helpers referenced before their definitions.
 static const char* ModuleStatusToString(v8::Module::Status status);
 static void KillAsyncGraphLoadsForIsolate(v8::Isolate* isolate);
+static void DrainStreamedCompilesForIsolate(v8::Isolate* isolate);
 static v8::MaybeLocal<v8::Module> CompileJsonTextAsEsModule(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
     const std::string& jsonText, const std::string& registryAbsPath,
@@ -221,6 +163,120 @@ struct RequireFacadeEntry {
   v8::Global<v8::Module> target;
   v8::Global<v8::Module> facade;
 };
+
+// ─────────────────────────────────────────────────────────────
+// Off-thread compile of large HTTP module bodies
+//
+// ScriptStreamingTask::Run() works on the isolate's heap from another thread
+// (it opens a LocalIsolate), so the isolate must outlive every Run() and a
+// task that has run must be destroyed before the isolate is disposed. Hence:
+//   - StreamedModuleCompile (StreamedSource + task) is owned by the isolate's
+//     ModuleLoaderState and created, finalized and destroyed under the
+//     isolate's Locker only;
+//   - background threads hold a StreamTicket, which never owns V8 state;
+//   - StreamCompileGate counts Run() calls in flight; teardown closes it and
+//     waits for zero before the event loop stops and the state is destroyed.
+
+// The whole body in one chunk. Feed() and the GetMoreData() calls Run() makes
+// happen on the same thread, Feed() first. V8 takes ownership of the chunk
+// and delete[]s it.
+class BodySourceStream : public v8::ScriptCompiler::ExternalSourceStream {
+ public:
+  void Feed(std::unique_ptr<uint8_t[]> chunk, size_t length) {
+    chunk_ = std::move(chunk);
+    length_ = length;
+  }
+
+  size_t GetMoreData(const uint8_t** src) override {
+    if (chunk_ == nullptr) return 0;
+    *src = chunk_.release();
+    return length_;
+  }
+
+ private:
+  std::unique_ptr<uint8_t[]> chunk_;
+  size_t length_ = 0;
+};
+
+class StreamCompileGate {
+ public:
+  // False once closed: no Run() may start after teardown began.
+  bool TryEnter() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (closed_) return false;
+    inFlight_++;
+    return true;
+  }
+
+  void Leave() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (--inFlight_ == 0) {
+      cv_.notify_all();
+    }
+  }
+
+  // Under the isolate's Locker. A Run() that needs a GC parks until the
+  // isolate's thread performs it (CollectionBarrier::AwaitCollectionBackground),
+  // and the waiting thread is not parked itself, so a plain wait could
+  // deadlock: `serviceGcRequests` runs between short waits to let that GC
+  // happen. True when a Run() was in flight.
+  bool CloseAndDrain(const std::function<void()>& serviceGcRequests) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    closed_ = true;
+    const bool waited = inFlight_ > 0;
+    while (inFlight_ > 0) {
+      if (cv_.wait_for(lock, std::chrono::milliseconds(2),
+                       [this] { return inFlight_ == 0; })) {
+        break;
+      }
+      lock.unlock();
+      serviceGcRequests();
+      lock.lock();
+    }
+    return waited;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  int inFlight_ = 0;
+  bool closed_ = false;
+};
+
+// The background threads' view of one streamed compile. `stream` and `task`
+// are owned by the isolate-side StreamedModuleCompile and may be used only
+// between a successful gate->TryEnter() and the matching Leave(). `ran` and
+// `ascii` are written before the completion task is posted and read after it
+// runs.
+struct StreamTicket {
+  uint64_t id = 0;
+  std::shared_ptr<StreamCompileGate> gate;
+  BodySourceStream* stream = nullptr;
+  v8::ScriptCompiler::ScriptStreamingTask* task = nullptr;
+  bool ran = false;
+  bool ascii = false;
+};
+
+struct StreamedModuleCompile {
+  // Declared before `task`, which points into it.
+  std::unique_ptr<v8::ScriptCompiler::StreamedSource> source;
+  std::unique_ptr<v8::ScriptCompiler::ScriptStreamingTask> task;
+};
+
+// Which path each streamable body took, across all isolates. Read by the
+// debug-only `ns:module` streamedCompileStats() diagnostic.
+struct StreamedCompileCounters {
+  std::atomic<uint64_t> finalized{0};      // background compile finalized
+  std::atomic<uint64_t> discarded{0};      // background compile ran, key registered meanwhile
+  std::atomic<uint64_t> fellBack{0};       // compiled on the JS thread instead
+  std::atomic<int64_t> running{0};         // Run() calls in progress
+  std::atomic<uint64_t> teardownWaits{0};  // isolate teardowns that waited out a Run()
+};
+static StreamedCompileCounters g_streamedCompileCounters;
+
+// Set by NoteAppliedV8Flags before any isolate exists.
+static bool g_eagerStreamedCompiles = false;
+static size_t g_streamCompileStackBytes = 2 * 1024 * 1024;
 
 // ─────────────────────────────────────────────────────────────
 // Per-isolate module-loader state
@@ -281,6 +337,14 @@ struct ModuleLoaderState {
   // Holds the facade target across that facade's InstantiateModule and nothing
   // else — the facade's resolve callback is the only reader.
   v8::Global<v8::Module> pendingFacadeTarget;
+
+  // Streamed compiles issued and not yet finalized or discarded, by ticket id.
+  // QuiesceModuleLoadsForIsolate drains the gate before any of these die.
+  std::shared_ptr<StreamCompileGate> streamGate =
+      std::make_shared<StreamCompileGate>();
+  robin_hood::unordered_map<uint64_t, std::unique_ptr<StreamedModuleCompile>>
+      streamedCompiles;
+  uint64_t nextStreamedCompileId = 1;
 };
 
 // This isolate's loader state, or null once teardown has begun — callers must
@@ -555,9 +619,15 @@ static std::string DescribeCaughtError(v8::Isolate* isolate,
 // which nothing downstream can reconstruct. A caller that cannot let it
 // propagate must consume it through its own TryCatch and route the text into
 // its own failure channel — never drop it.
-static v8::MaybeLocal<v8::Module> CompileModuleForResolveRegisterOnly(
+//
+// `compile` produces the module for `origin`; it is not called when the key is
+// already registered.
+using ModuleCompileStep =
+    std::function<v8::MaybeLocal<v8::Module>(const v8::ScriptOrigin& origin)>;
+
+static v8::MaybeLocal<v8::Module> CompileAndRegisterModule(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
-    const std::string& code, const std::string& urlStr) {
+    const std::string& urlStr, const ModuleCompileStep& compile) {
   v8::EscapableHandleScope hs(isolate);
   auto* moduleState = ModuleLoaderStateFor(isolate);
   if (moduleState == nullptr) {
@@ -576,8 +646,6 @@ static v8::MaybeLocal<v8::Module> CompileModuleForResolveRegisterOnly(
     }
   }
 
-  v8::Local<v8::String> sourceText =
-      ArgConverter::ConvertToV8String(isolate, code);
   v8::Local<v8::String> urlV8;
   if (!v8::String::NewFromUtf8(isolate, urlStr.c_str(),
                                v8::NewStringType::kNormal)
@@ -586,11 +654,10 @@ static v8::MaybeLocal<v8::Module> CompileModuleForResolveRegisterOnly(
   }
   v8::ScriptOrigin origin(urlV8, 0, 0, false, -1, v8::Local<v8::Value>(),
                           false, false, true /* is_module */);
-  v8::ScriptCompiler::Source src(sourceText, origin);
   v8::Local<v8::Module> mod;
   {
     v8::TryCatch tcCompile(isolate);
-    if (!v8::ScriptCompiler::CompileModule(isolate, &src).ToLocal(&mod)) {
+    if (!compile(origin).ToLocal(&mod)) {
       TNS_DEBUG(Esm, "[http-esm][compile][fail] %s %s", urlStr.c_str(),
                      DescribeCaughtError(isolate, context, tcCompile).c_str());
       tcCompile.ReThrow();
@@ -603,6 +670,86 @@ static v8::MaybeLocal<v8::Module> CompileModuleForResolveRegisterOnly(
   return hs.Escape(mod);
 }
 
+static v8::MaybeLocal<v8::Module> CompileModuleForResolveRegisterOnly(
+    v8::Isolate* isolate, v8::Local<v8::Context> context,
+    const std::string& code, const std::string& urlStr) {
+  return CompileAndRegisterModule(
+      isolate, context, urlStr,
+      [isolate, &code](const v8::ScriptOrigin& origin) {
+        v8::ScriptCompiler::Source src(
+            ArgConverter::ConvertToV8String(isolate, code), origin);
+        return v8::ScriptCompiler::CompileModule(isolate, &src);
+      });
+}
+
+// A module body the isolate keeps as an external one-byte string. Valid only
+// for pure-ASCII bodies: a one-byte string is Latin-1, which matches the
+// UTF-8 bytes the streamed compile parsed only below 0x80. The bytes live
+// outside the V8 heap, so they are charged as external memory for as long as
+// the string holds them.
+class OwnedAsciiSource : public v8::String::ExternalOneByteStringResource {
+ public:
+  OwnedAsciiSource(std::string body, v8::Isolate* isolate)
+      : body_(std::move(body)), isolate_(isolate) {}
+  const char* data() const override { return body_.data(); }
+  size_t length() const override { return body_.size(); }
+
+  // Under the isolate's Locker, with the string held by a handle: the
+  // increase can run a collection before it returns.
+  void Charge() {
+    accounter_.Increase(isolate_, body_.size());
+    charged_ = true;
+  }
+
+  // V8 calls this right before Dispose(), possibly on a GC worker thread or
+  // during heap teardown; the decrease is a single atomic update.
+  void Unaccount(v8::Isolate* isolate) override {
+    if (charged_) {
+      accounter_.Decrease(isolate, body_.size());
+      charged_ = false;
+    }
+  }
+
+ private:
+  std::string body_;
+  v8::Isolate* isolate_;
+  v8::ExternalMemoryAccounter accounter_;
+  bool charged_ = false;
+};
+
+// Finalizes a streamed compile whose ScriptStreamingTask::Run() has returned.
+// `body` must be the exact bytes the stream was fed. The compile is discarded
+// unfinalized when `urlStr` is registered already.
+static v8::MaybeLocal<v8::Module> CompileStreamedModuleRegisterOnly(
+    v8::Isolate* isolate, v8::Local<v8::Context> context,
+    StreamedModuleCompile& streamed, std::string body, bool ascii,
+    const std::string& urlStr) {
+  bool finalized = false;
+  v8::MaybeLocal<v8::Module> mod = CompileAndRegisterModule(
+      isolate, context, urlStr,
+      [isolate, context, &streamed, &body, ascii,
+       &finalized](const v8::ScriptOrigin& origin) {
+        finalized = true;
+        v8::Local<v8::String> sourceText;
+        if (ascii) {
+          auto* resource = new OwnedAsciiSource(std::move(body), isolate);
+          if (!v8::String::NewExternalOneByte(isolate, resource).ToLocal(&sourceText)) {
+            delete resource;
+            return v8::MaybeLocal<v8::Module>();
+          }
+          resource->Charge();
+        } else {
+          sourceText = ArgConverter::ConvertToV8String(isolate, body);
+        }
+        return v8::ScriptCompiler::CompileModule(context, streamed.source.get(),
+                                                 sourceText, origin);
+      });
+  (finalized ? g_streamedCompileCounters.finalized
+             : g_streamedCompileCounters.discarded)
+      .fetch_add(1, std::memory_order_relaxed);
+  return mod;
+}
+
 // Returns null once teardown has begun.
 ModuleHandleMap* ModuleRegistryFor(v8::Isolate* isolate) {
   auto* state = ModuleLoaderStateFor(isolate);
@@ -611,10 +758,12 @@ ModuleHandleMap* ModuleRegistryFor(v8::Isolate* isolate) {
 
 // Neutralize any in-flight async graph loads for `isolate`: their fetch
 // completions check the dead flag before touching V8, and their context
-// Globals are Reset here, while the isolate is still alive. The rest of the
-// loader state is destroyed with the isolate's RuntimeState.
+// Globals are Reset here, while the isolate is still alive. Background compiles
+// are waited out for the same reason. The rest of the loader state is
+// destroyed with the isolate's RuntimeState.
 void QuiesceModuleLoadsForIsolate(v8::Isolate* isolate) {
   KillAsyncGraphLoadsForIsolate(isolate);
+  DrainStreamedCompilesForIsolate(isolate);
 }
 
 // The calling isolate's vocabulary, or null once teardown has begun.
@@ -630,16 +779,20 @@ std::string CanonicalizeRegistryKey(const std::string& key) {
   const char* classification = "path";
   bool traceEvenWithoutChange = false;
 
-  // Repair-first, exactly like IsHttpModulePath: a collapsed scheme
-  // separator (`http:/host/...`) must key as the URL it routes as, or the
-  // loader registers a module under a key the probes and evictions of the
-  // raw string can never find.
-  const std::string repaired = NormalizeHttpModuleUrl(key);
-  if (StartsWith(repaired, "http://") || StartsWith(repaired, "https://")) {
-    registryKey = CanonicalizeHttpUrlKey(repaired);
+  // Before any other scheme test: an http(s) URL in a spelling other than the
+  // key's (`HTTP://`, `http:/host`) must not fall through as a custom scheme
+  // and give the module a second identity.
+  const std::string httpUrl = NormalizeHttpModuleUrl(key);
+  if (!httpUrl.empty()) {
+    registryKey = CanonicalizeNormalizedHttpUrlKey(httpUrl);
     classification = "http";
   } else if (StartsWith(key, "file://")) {
-    registryKey = NormalizePath(FileURLToPath(key));
+    // The path is spelled verbatim, so a '#' before the query is part of it;
+    // only after the query does one start a fragment.
+    const size_t queryAt = key.find('?');
+    registryKey = NormalizePath(FileModulePath(key)) +
+                  (queryAt == std::string::npos ? std::string()
+                                                : ModuleQuery(key.substr(queryAt)));
     classification = "file-url";
   } else if (StartsWith(key, "blob:")) {
     registryKey = key;
@@ -656,7 +809,10 @@ std::string CanonicalizeRegistryKey(const std::string& key) {
       classification = "custom-scheme";
       traceEvenWithoutChange = true;
     } else {
-      registryKey = NormalizePath(key);
+      // A file module key is its path plus a query; the query's slashes and
+      // dot segments are not path syntax.
+      const std::string path = FileModulePath(key);
+      registryKey = NormalizePath(path) + key.substr(path.size());
     }
   }
 
@@ -675,7 +831,7 @@ v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(v8::Isolate* isolate,
     return v8::MaybeLocal<v8::Module>();
   }
   auto& registry = moduleState->registry;
-  const std::string registryKey = CanonicalizeHttpUrlKey(requestedUrl);
+  const std::string registryKey = CanonicalizeNormalizedHttpUrlKey(requestedUrl);
 
   TNS_DEBUG(Esm, "[http-esm][load][begin] request=%s key=%s",
                  requestedUrl.c_str(), registryKey.c_str());
@@ -702,7 +858,7 @@ v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(v8::Isolate* isolate,
       requestedUrl.c_str());
 
   ModuleFetchResult fetched;
-  if (!HttpFetchModule(requestedUrl, registryKey, fetched)) {
+  if (!HttpFetchModule(requestedUrl, fetched)) {
     TNS_DEBUG(Esm, "[http-esm][load][fetch-fail] request=%s key=%s status=%d",
                    requestedUrl.c_str(), registryKey.c_str(), fetched.status);
     // The classifier's reason names the URL and the cause (status, MIME or
@@ -767,12 +923,14 @@ static bool ParseImportMapEntries(v8::Isolate* isolate, v8::Local<v8::Context> c
       *error = sectionLabel + ": every key must be a string";
       return false;
     }
-    v8::String::Utf8Value keyUtf8(isolate, keyVal);
-    if (!*keyUtf8) {
+    // V8's JSON parser accepts lone surrogates, which have no UTF-8 form, so
+    // a key or target holding one is reported as not a string.
+    const std::optional<std::string> keyUtf8 = ToExactUtf8(isolate, keyVal.As<v8::String>());
+    if (!keyUtf8.has_value()) {
       *error = sectionLabel + ": every key must be a string";
       return false;
     }
-    const std::string specifier(*keyUtf8);
+    const std::string& specifier = *keyUtf8;
     if (specifier.empty()) {
       *error = sectionLabel + ": a specifier key must not be empty";
       return false;
@@ -783,14 +941,20 @@ static bool ParseImportMapEntries(v8::Isolate* isolate, v8::Local<v8::Context> c
       *error = sectionLabel + ": the target for '" + specifier + "' must be a string";
       return false;
     }
-    v8::String::Utf8Value valueUtf8(isolate, value);
-    if (!*valueUtf8) {
+    const std::optional<std::string> valueUtf8 = ToExactUtf8(isolate, value.As<v8::String>());
+    if (!valueUtf8.has_value()) {
       *error = sectionLabel + ": the target for '" + specifier + "' must be a string";
       return false;
     }
-    const std::string target(*valueUtf8);
+    const std::string& target = *valueUtf8;
     if (target.empty()) {
       *error = sectionLabel + ": the target for '" + specifier + "' must not be empty";
+      return false;
+    }
+    // A target resolves as a filesystem path or is fetched as a URL, and both
+    // go through C-string APIs that would end it at U+0000.
+    if (target.find('\0') != std::string::npos) {
+      *error = sectionLabel + ": the target for '" + specifier + "' must not contain U+0000";
       return false;
     }
 
@@ -805,6 +969,30 @@ static bool ParseImportMapEntries(v8::Isolate* isolate, v8::Local<v8::Context> c
     (*out)[specifier] = target;
   }
   return true;
+}
+
+// A scope key matches referrer registry keys by plain prefix, and an http(s)
+// referrer key is spelled by NormalizeHttpModuleUrl, so an http(s) scope key
+// is spelled the same way. A key written with no path at all stays path-less:
+// the parser gives it the path "/", which would narrow the prefix. Any other
+// trailing '/' is the parser's and stays, so dot segments can't widen a scope
+// past a path-segment boundary.
+static std::string ImportMapScopePrefix(const std::string& scopeKey) {
+  std::string prefix = NormalizeHttpModuleUrl(scopeKey);
+  if (prefix.empty()) {
+    return scopeKey;
+  }
+  const size_t colon = scopeKey.find(':');
+  const size_t authority = colon == std::string::npos
+                               ? std::string::npos
+                               : scopeKey.find_first_not_of("/\\", colon + 1);
+  const bool writtenWithoutPath =
+      authority != std::string::npos &&
+      scopeKey.find_first_of("/\\?#", authority) == std::string::npos;
+  if (writtenWithoutPath && prefix.back() == '/') {
+    prefix.pop_back();
+  }
+  return prefix;
 }
 
 // Parse without touching the live map. On any failure `error` explains what is
@@ -847,8 +1035,7 @@ static bool ParseImportMap(v8::Isolate* isolate, const std::string& json,
     v8::Local<v8::Value> sectionVal;
     std::string name;
     if (sections->Get(context, i).ToLocal(&sectionVal) && sectionVal->IsString()) {
-      v8::String::Utf8Value utf8(isolate, sectionVal);
-      if (*utf8) name = *utf8;
+      name = ToExactUtf8(isolate, sectionVal.As<v8::String>()).value_or(std::string());
     }
     if (name == "imports") {
       hasImports = true;
@@ -895,8 +1082,13 @@ static bool ParseImportMap(v8::Isolate* isolate, const std::string& json,
         *error = "scopes: every scope key must be a string";
         return false;
       }
-      v8::String::Utf8Value scopeUtf8(isolate, scopeKeyVal);
-      const std::string scopePrefix(*scopeUtf8 ? *scopeUtf8 : "");
+      const std::optional<std::string> scopeUtf8 =
+          ToExactUtf8(isolate, scopeKeyVal.As<v8::String>());
+      if (!scopeUtf8.has_value()) {
+        *error = "scopes: every scope key must be a string";
+        return false;
+      }
+      const std::string& scopePrefix = *scopeUtf8;
       if (scopePrefix.empty()) {
         *error = "scopes: a scope key must not be empty";
         return false;
@@ -912,7 +1104,7 @@ static bool ParseImportMap(v8::Isolate* isolate, const std::string& json,
                                  "scope '" + scopePrefix + "'", &entries, error)) {
         return false;
       }
-      out->scopes.emplace_back(scopePrefix, std::move(entries));
+      out->scopes.emplace_back(ImportMapScopePrefix(scopePrefix), std::move(entries));
     }
   }
 
@@ -1049,13 +1241,16 @@ static std::string LookupInEntries(const ImportMapEntries& entries,
 //
 // A scope key matches as a plain prefix of `referrerKey`, the importing
 // module's canonical registry key: an absolute http(s) URL for a served
-// module, or a canonical absolute path for a file. That key is this runtime's
-// analogue of the web's resolved referrer URL, which is what scope prefixes
-// match there. Ending a scope key with '/' keeps it on a directory boundary,
-// exactly as on the web.
+// module, or a canonical absolute path for a file — without the query a file
+// module's key may carry, so a scope matches every instance of one file alike.
+// That key is this runtime's analogue of the web's resolved referrer URL,
+// which is what scope prefixes match there. Ending a scope key with '/' keeps
+// it on a directory boundary, exactly as on the web.
 static std::string LookupImportMap(const LoaderVocabulary& vocabulary,
                                    const std::string& specifier,
-                                   const std::string& referrerKey) {
+                                   const std::string& importerKey) {
+  const std::string importerPath = FileModulePath(importerKey);
+  const std::string& referrerKey = importerPath.empty() ? importerKey : importerPath;
   for (const auto& scope : vocabulary.importMap.scopes) {
     const std::string& prefix = scope.first;
     if (referrerKey.size() < prefix.size() ||
@@ -1092,27 +1287,58 @@ struct ModuleResolution {
 
   Kind kind = Kind::kUnresolved;
   std::string url;        // kHttp
-  std::string path;       // kFile
+  std::string path;       // kFile: what is read, probed and code-cached
+  // kFile: the module's identity — the canonical path plus the specifier's
+  // query (ModuleQuery), so one file imported with two queries is two modules.
+  std::string key;
+  std::string query;      // kFile: the query `key` carries, '?' included
   std::string specifier;  // the specifier after import-map rewriting
   std::string attempted;  // kUnresolved: the last candidate tried
+  // kUnresolved: non-empty when a rule forbids the specifier outright. It is
+  // the complete error message, and nothing was probed on disk for it.
+  std::string blocked;
 };
 
-// Rebuild an HTTP URL a path join swallowed ('/app/http:/host/x' →
-// 'http://host/x'), or empty when the path embeds none.
-static std::string HttpUrlEmbeddedInPath(const std::string& p) {
-  size_t pos1 = p.find("/http:/");
-  size_t pos2 = p.find("/https:/");
-  size_t pos = std::min(pos1 == std::string::npos ? SIZE_MAX : pos1,
-                        pos2 == std::string::npos ? SIZE_MAX : pos2);
-  if (pos == SIZE_MAX) return "";
-  std::string tail = p.substr(pos + 1);
-  if (StartsWith(tail, "http:/") && !StartsWith(tail, "http://")) {
-    tail.insert(5, "/");
-  } else if (StartsWith(tail, "https:/") && !StartsWith(tail, "https://")) {
-    tail.insert(6, "/");
+static std::string UnresolvedModuleMessage(const ModuleResolution& resolution) {
+  if (!resolution.blocked.empty()) return resolution.blocked;
+  return "Cannot find module '" + resolution.specifier + "' (tried " +
+         resolution.attempted + ")";
+}
+
+struct UrlSpecifier {
+  enum class Kind {
+    kHttpUrl,   // an http(s) URL
+    kOtherUrl,  // an absolute URL with another scheme
+    kInvalid,   // a relative form that does not parse against the base
+    kBare,      // neither relative nor an absolute URL
+  };
+  Kind kind = Kind::kBare;
+  std::string href;  // kHttpUrl, kOtherUrl
+};
+
+// HTML "resolve a module specifier", import map aside, against an importer
+// whose URL is `baseUrl`. Only '/', './' and '../' prefixes are relative
+// ('//host/x' is a '/' form); '.x', '.' and '..' are bare.
+static UrlSpecifier ResolveModuleSpecifierAgainstUrl(const std::string& spec,
+                                                     const std::string& baseUrl) {
+  UrlSpecifier result;
+  const bool relative =
+      StartsWith(spec, "/") || StartsWith(spec, "./") || StartsWith(spec, "../");
+  const ModuleUrl url = ParseModuleUrl(spec, relative ? baseUrl : std::string());
+  result.href = url.href;
+  if (!url.parsed) {
+    result.kind = relative ? UrlSpecifier::Kind::kInvalid : UrlSpecifier::Kind::kBare;
+  } else {
+    result.kind = url.http ? UrlSpecifier::Kind::kHttpUrl : UrlSpecifier::Kind::kOtherUrl;
   }
-  if (!(StartsWith(tail, "http://") || StartsWith(tail, "https://"))) return "";
-  return tail;
+  return result;
+}
+
+static std::string BlockedFromHttpMessage(const std::string& rawSpec,
+                                          const std::string& referrerKey,
+                                          const char* reason) {
+  return "Cannot resolve module specifier \"" + rawSpec + "\" imported from " +
+         referrerKey + ": " + reason;
 }
 
 // `referrerKey` is the registry key of the importing module — empty when the
@@ -1139,13 +1365,6 @@ static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
   }
 
   std::string spec = rawSpec;
-  // Repair 'http:/host' (single slash) left by upstream path joins, so the URL
-  // takes the HTTP path instead of becoming '/app/http:/host'.
-  if (spec.rfind("http:/", 0) == 0 && spec.rfind("http://", 0) != 0) {
-    spec.insert(5, "/");
-  } else if (spec.rfind("https:/", 0) == 0 && spec.rfind("https://", 0) != 0) {
-    spec.insert(6, "/");
-  }
 
   TNS_DEBUG(Esm, "[resolver][spec] %s", spec.c_str());
 
@@ -1153,6 +1372,7 @@ static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
   // resolve through it to vendor or HTTP URLs. A client that rewrites
   // specifiers must map every form it emits — keys are matched literally.
   const LoaderVocabulary* vocabularyPtr = VocabularyForCurrentIsolate();
+  bool mappedByImportMap = false;
   if (vocabularyPtr != nullptr && !vocabularyPtr->importMap.empty()) {
     const LoaderVocabulary& vocabulary = *vocabularyPtr;
     std::string mapped = LookupImportMap(vocabulary, spec, referrerKey);
@@ -1160,10 +1380,11 @@ static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
       TNS_DEBUG(Esm, "[resolver][import-map] rewrite: %s -> %s", spec.c_str(),
                      mapped.c_str());
       spec = mapped;
+      mappedByImportMap = true;
     } else {
-      // A bare-looking specifier the map didn't match is about to fall back to
-      // filesystem resolution and almost certainly fail; surface the missing
-      // entry before the more cryptic `Cannot find module` follow-on.
+      // A bare-looking specifier the map didn't match either falls back to
+      // filesystem resolution and almost certainly fails, or — from an HTTP
+      // importer — is refused; surface the missing entry before that error.
       bool looksBare = spec[0] != '/' && spec[0] != '.' &&
                        spec.find("://") == std::string::npos &&
                        spec.find('\\') == std::string::npos;
@@ -1177,9 +1398,50 @@ static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
 
   result.specifier = spec;
 
-  if (StartsWith(spec, "http://") || StartsWith(spec, "https://")) {
+  // An HTTP importer resolves the way a browser does and reaches the
+  // filesystem only explicitly: through an import-map entry (whatever its
+  // target, handled below) or a file:// URL. Every other form is refused
+  // here, before anything is probed on disk.
+  const bool referrerIsHttp = IsHttpRegistryKey(referrerKey);
+  if (referrerIsHttp && !mappedByImportMap) {
+    const UrlSpecifier url = ResolveModuleSpecifierAgainstUrl(spec, referrerKey);
+    switch (url.kind) {
+      case UrlSpecifier::Kind::kHttpUrl:
+        TNS_DEBUG(Esm, "[resolver][http-importer] base=%s spec=%s -> %s",
+                       referrerKey.c_str(), spec.c_str(), url.href.c_str());
+        result.kind = ModuleResolution::Kind::kHttp;
+        result.url = url.href;
+        return result;
+      case UrlSpecifier::Kind::kInvalid:
+        result.blocked = BlockedFromHttpMessage(
+            rawSpec, referrerKey,
+            "it does not form an http(s) URL against the importer's URL.");
+        return result;
+      case UrlSpecifier::Kind::kBare:
+        if (spec[0] == '~') {
+          result.blocked = BlockedFromHttpMessage(
+              rawSpec, referrerKey,
+              "app-relative \"~/\" paths are not available to modules loaded over "
+              "HTTP (use a file:// URL, an import-map entry, or createRequire).");
+        } else {
+          result.blocked = BlockedFromHttpMessage(
+              rawSpec, referrerKey,
+              "it is not in the import map (bare specifiers from an HTTP module "
+              "must be mapped).");
+        }
+        return result;
+      case UrlSpecifier::Kind::kOtherUrl:
+        if (StartsWith(spec, "file://")) break;
+        // Not a file (data:, …); import() serves blob: itself.
+        result.attempted = spec;
+        return result;
+    }
+  }
+
+  const std::string httpUrl = NormalizeHttpModuleUrl(spec);
+  if (!httpUrl.empty()) {
     result.kind = ModuleResolution::Kind::kHttp;
-    result.url = spec;
+    result.url = httpUrl;
     return result;
   }
 
@@ -1187,7 +1449,8 @@ static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
 
   const bool specIsRelative = spec[0] == '.';
   const bool specIsRootAbs = spec[0] == '/';
-  std::string referrer = referrerKey;
+  const std::string referrerPath = FileModulePath(referrerKey);
+  std::string referrer = referrerPath.empty() ? referrerKey : referrerPath;
   if (referrer.empty() && specIsRelative) {
     TNS_DEBUG(Esm, "[resolver] No referrer for relative '%s' - assuming app root",
                    spec.c_str());
@@ -1197,29 +1460,25 @@ static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
   const std::string baseDir =
       slash == std::string::npos ? "" : referrer.substr(0, slash + 1);
 
-  // A referrer fetched over HTTP makes its relative and root-absolute imports
-  // HTTP too, the way a browser resolves them.
-  const bool referrerIsHttp = StartsWith(referrer, "http://") ||
-                              StartsWith(referrer, "https://");
+  // An HTTP importer's relative or root-absolute import-map target resolves
+  // against the importer's URL.
   if (referrerIsHttp && (specIsRelative || specIsRootAbs)) {
-    std::string resolvedHttp = ResolveHttpRelative(referrer, spec);
-    if (StartsWith(resolvedHttp, "http://") ||
-        StartsWith(resolvedHttp, "https://")) {
+    const ModuleUrl resolved = ParseModuleUrl(spec, referrerKey);
+    if (resolved.http) {
       TNS_DEBUG(Esm, "[resolver][http-rel] base=%s spec=%s -> %s",
-                     referrer.c_str(), spec.c_str(), resolvedHttp.c_str());
+                     referrerKey.c_str(), spec.c_str(), resolved.href.c_str());
       result.kind = ModuleResolution::Kind::kHttp;
-      result.url = resolvedHttp;
+      result.url = resolved.href;
       return result;
     }
   }
 
   // A query or fragment is URL syntax, never part of a file name, so
-  // `import './x.js?v=1'` names x.js on disk. It is dropped only here, after
-  // every HTTP outcome has returned: for a served module the query is part of
-  // its identity (`/ns/asm?path=A` and `/ns/asm` are two modules to the
-  // server), and that holds for a root-absolute or relative specifier just as
-  // it does for an absolute URL. Applied in this one seam, so a static import
-  // and an import() of `./x.js?v=1` name the same file.
+  // `import './x.js?v=1'` reads x.js. The query stays part of the module's
+  // identity, in its key, as it is for a served module; the fragment does not.
+  // Split in this one seam, so a static import and an import() of
+  // `./x.js?v=1` name the same module.
+  const std::string query = ModuleQuery(spec);
   {
     size_t cut = spec.find_first_of("?#");
     if (cut != std::string::npos) {
@@ -1302,15 +1561,6 @@ static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
   for (const std::string& baseCandidate : candidateBases) {
     absPath = baseCandidate;
 
-    std::string embedded = HttpUrlEmbeddedInPath(absPath);
-    if (!embedded.empty()) {
-      TNS_DEBUG(Esm, "[resolver][http-embedded] %s -> %s", absPath.c_str(),
-                     embedded.c_str());
-      result.kind = ModuleResolution::Kind::kHttp;
-      result.url = embedded;
-      return result;
-    }
-
     if (IsFile(absPath)) {
       found = true;
       break;
@@ -1338,6 +1588,8 @@ static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
   if (found) {
     result.kind = ModuleResolution::Kind::kFile;
     result.path = NormalizePath(absPath);
+    result.query = query;
+    result.key = CanonicalizeRegistryKey(result.path) + query;
     return result;
   }
 
@@ -1363,21 +1615,27 @@ static uint64_t MonotonicUs() {
 //   Enqueue(root)
 //     → local: CompileFileEsModule + register under the canonical key
 //     → http:  FetchModuleBodyAsync (background thread — see HttpLoader.cpp)
+//              → JavaScript bodies of kStreamingCompileThresholdBytes or
+//                more: parse + bytecode generation on a StreamCompilePool
+//                thread (V8 streaming)
 //              → back to the isolate's own event loop as a nestable v8 task
-//              → CompileModuleForResolveRegisterOnly (registers under the
-//                canonical URL key — the exact entry the resolver looks up)
+//              → CompileModuleForResolveRegisterOnly, or the streamed
+//                compile's finalization (registers under the canonical URL
+//                key — the exact entry the resolver looks up)
 //     → GetModuleRequests() → ResolveSpecifierToPath → Enqueue(…)
 //     → when pendingFetches drains, onComplete fires on the JS thread.
 //
 // Thread discipline: `visited`, `pendingFetches`, `failed`, `completed` are
 // touched ONLY on the isolate's JS thread (every fetch completion hops there
-// first). Only raw I/O runs off-thread. The one crossing signal is `dead`,
-// an atomic set by isolate teardown so in-flight completions become no-ops
-// instead of touching a disposed isolate.
+// first). Off-thread work is the I/O and ScriptStreamingTask::Run(). The one
+// crossing signal is `dead`, an atomic set by isolate teardown so in-flight
+// completions become no-ops instead of touching a disposed isolate.
 
 namespace {
 struct AsyncGraphLoad {
   v8::Isolate* isolate = nullptr;
+  // Reset on the JS thread when the walk completes or teardown kills it: the
+  // last reference to a load may drop on a transport or compile thread.
   v8::Global<v8::Context> context;
   std::string rootKey;                              // canonical registry key of the root
   robin_hood::unordered_set<std::string> visited;   // canonical keys (JS thread only)
@@ -1388,6 +1646,7 @@ struct AsyncGraphLoad {
   size_t fetchedCount = 0;
   size_t compiledCount = 0;
   uint64_t startUs = 0;
+  ModuleFetchDeadline fetchDeadline;
   std::atomic<bool> dead{false};                    // set by isolate teardown (any thread)
   std::function<void(bool ok, const std::string& errorMessage,
                      v8::Local<v8::Context> context)>
@@ -1430,7 +1689,283 @@ void RegisterAsyncGraphLoad(v8::Isolate* isolate,
               loads.end());
   loads.push_back(load);
 }
+
+// Smaller JavaScript bodies compile on the isolate thread: for them the round
+// trip through a background thread costs more than the compile it moves.
+constexpr size_t kStreamingCompileThresholdBytes = 32 * 1024;
+
+// Threads that run ScriptStreamingTask::Run(). The background parser checks
+// for stack overflow against V8's --stack-size (984 KB on arm64) below the
+// stack pointer at which Run() starts, so a thread with less stack than that
+// overflows for real before the parser can report a RangeError. Bionic's
+// default thread stack is just under 1 MB, hence dedicated threads sized from
+// the applied --stack-size (g_streamCompileStackBytes). When such a thread
+// cannot be started, the module compiles on the isolate thread instead. Run()
+// needs no JNI, so the threads are not attached to the JVM.
+class StreamCompilePool {
+ public:
+  static StreamCompilePool& Shared() {
+    // Never destroyed: its threads wait on its members for the life of the
+    // process.
+    static StreamCompilePool* pool = new StreamCompilePool();
+    return *pool;
+  }
+
+  // False when no thread could be started to run `job`, which is then
+  // dropped without running.
+  bool Post(std::function<void()> job) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (jobs_.size() >= idle_ && threads_ < maxThreads_ && StartThreadLocked()) {
+        threads_++;
+      }
+      if (threads_ == 0) return false;
+      jobs_.push_back(std::move(job));
+    }
+    cv_.notify_one();
+    return true;
+  }
+
+ private:
+  StreamCompilePool() {
+    const unsigned cpus = std::thread::hardware_concurrency();
+    maxThreads_ = std::clamp(cpus > 1 ? cpus - 1 : 1u, 1u, 4u);
+  }
+
+  bool StartThreadLocked() {
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return false;
+    if (pthread_attr_setstacksize(&attr, g_streamCompileStackBytes) != 0) {
+      pthread_attr_destroy(&attr);
+      return false;
+    }
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t thread;
+    const bool started = pthread_create(&thread, &attr, &ThreadMain, this) == 0;
+    pthread_attr_destroy(&attr);
+    return started;
+  }
+
+  static void* ThreadMain(void* arg) {
+    pthread_setname_np(pthread_self(), "ns-esm-compile");
+    auto* pool = static_cast<StreamCompilePool*>(arg);
+    for (;;) {
+      std::function<void()> job;
+      {
+        std::unique_lock<std::mutex> lock(pool->mutex_);
+        pool->idle_++;
+        pool->cv_.wait(lock, [pool] { return !pool->jobs_.empty(); });
+        pool->idle_--;
+        job = std::move(pool->jobs_.front());
+        pool->jobs_.pop_front();
+      }
+      job();
+    }
+    return nullptr;
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::deque<std::function<void()>> jobs_;
+  size_t idle_ = 0;
+  unsigned threads_ = 0;
+  unsigned maxThreads_ = 1;
+};
+
+// `flags` split the way V8's SetFlagsFromString splits them: on whitespace,
+// with nothing after a bare "--". V8 has no public flag getter.
+std::vector<std::string> V8FlagArgs(const std::string& flags) {
+  static constexpr const char* kSpace = " \t\n\v\f\r";
+  std::vector<std::string> args;
+  size_t pos = 0;
+  while (pos < flags.size()) {
+    const size_t start = flags.find_first_not_of(kSpace, pos);
+    if (start == std::string::npos) break;
+    size_t end = flags.find_first_of(kSpace, start);
+    if (end == std::string::npos) end = flags.size();
+    pos = end;
+    std::string arg = flags.substr(start, end - start);
+    if (arg == "--") break;
+    args.push_back(std::move(arg));
+  }
+  return args;
+}
+
+// Whether `flags` turn lazy compilation off, read the way V8 reads a bool
+// flag: an optional second dash, a "no"/"no-" negation, `_` and `-` alike, the
+// last occurrence winning.
+bool FlagsDisableLazyCompile(const std::string& flags) {
+  bool lazy = true;
+  for (std::string arg : V8FlagArgs(flags)) {
+    if (arg.size() < 2 || arg[0] != '-') continue;
+    std::replace(arg.begin(), arg.end(), '_', '-');
+    size_t name = arg[1] == '-' ? 2 : 1;
+    bool negated = false;
+    if (arg.compare(name, 2, "no") == 0) {
+      name += 2;
+      if (name < arg.size() && arg[name] == '-') name++;
+      negated = true;
+    }
+    if (arg.compare(name, std::string::npos, "lazy") == 0 ||
+        arg.compare(name, 5, "lazy=") == 0) {
+      lazy = !negated;
+    }
+  }
+  return !lazy;
+}
+
+// The --stack-size (in KB) that `flags` set, read the way V8 reads an int
+// flag: an optional second dash, `_` and `-` alike, the value after '=' or as
+// the next argument, the last occurrence winning. 0 when none is set.
+size_t FlagsStackSizeKb(const std::string& flags) {
+  const std::vector<std::string> args = V8FlagArgs(flags);
+  size_t kb = 0;
+  for (size_t i = 0; i < args.size(); i++) {
+    std::string arg = args[i];
+    if (arg.size() < 2 || arg[0] != '-') continue;
+    std::replace(arg.begin(), arg.end(), '_', '-');
+    const size_t name = arg[1] == '-' ? 2 : 1;
+    std::string value;
+    if (arg.compare(name, std::string::npos, "stack-size") == 0) {
+      if (i + 1 >= args.size()) break;
+      value = args[++i];
+    } else if (arg.compare(name, 11, "stack-size=") == 0) {
+      value = arg.substr(name + 11);
+    } else {
+      continue;
+    }
+    char* end = nullptr;
+    errno = 0;
+    const long long parsed = std::strtoll(value.c_str(), &end, 10);
+    if (errno == 0 && end != value.c_str() && *end == '\0' && parsed > 0) {
+      kb = static_cast<size_t>(parsed);
+    }
+  }
+  return kb;
+}
+
+// Isolate's Locker, at fetch issue. Null when V8 declines to stream; otherwise
+// the compile is parked in the loader state, its stream empty until the
+// transport feeds it.
+std::shared_ptr<StreamTicket> BeginStreamedCompile(v8::Isolate* isolate,
+                                                   ModuleLoaderState& state) {
+  auto compile = std::make_unique<StreamedModuleCompile>();
+  auto stream = std::make_unique<BodySourceStream>();
+  BodySourceStream* streamPtr = stream.get();
+  compile->source = std::make_unique<v8::ScriptCompiler::StreamedSource>(
+      std::move(stream), v8::ScriptCompiler::StreamedSource::UTF8);
+  // Streaming follows --lazy-streaming, not --lazy, so an app's --no-lazy has
+  // to be passed explicitly.
+  const auto options = g_eagerStreamedCompiles ? v8::ScriptCompiler::kEagerCompile
+                                               : v8::ScriptCompiler::kNoCompileOptions;
+  compile->task.reset(v8::ScriptCompiler::StartStreaming(
+      isolate, compile->source.get(), v8::ScriptType::kModule, options));
+  if (compile->task == nullptr) return nullptr;
+  auto ticket = std::make_shared<StreamTicket>();
+  ticket->id = state.nextStreamedCompileId++;
+  ticket->gate = state.streamGate;
+  ticket->stream = streamPtr;
+  ticket->task = compile->task.get();
+  state.streamedCompiles.emplace(ticket->id, std::move(compile));
+  return ticket;
+}
+
+// The issuing isolate's compile for `ticket`, now owned by the caller.
+// Isolate's Locker only.
+std::unique_ptr<StreamedModuleCompile> TakeStreamedCompile(
+    v8::Isolate* isolate, const StreamTicket* ticket) {
+  auto* state = ticket != nullptr ? ModuleLoaderStateFor(isolate) : nullptr;
+  if (state == nullptr) return nullptr;
+  auto it = state->streamedCompiles.find(ticket->id);
+  if (it == state->streamedCompiles.end()) return nullptr;
+  std::unique_ptr<StreamedModuleCompile> compile = std::move(it->second);
+  state->streamedCompiles.erase(it);
+  return compile;
+}
+
+bool IsAscii(const std::string& bytes) {
+  const unsigned char* p = reinterpret_cast<const unsigned char*>(bytes.data());
+  const size_t n = bytes.size();
+  size_t i = 0;
+  for (; i + sizeof(uint64_t) <= n; i += sizeof(uint64_t)) {
+    uint64_t word;
+    memcpy(&word, p + i, sizeof(word));
+    if (word & 0x8080808080808080ull) return false;
+  }
+  for (; i < n; i++) {
+    if (p[i] & 0x80) return false;
+  }
+  return true;
+}
+
+bool IsStreamableBody(const ModuleFetchResult& result) {
+  // The stream skips a leading UTF-8 BOM that the full source string would
+  // keep, which would shift every position the finalized script reports.
+  return result.ok && result.kind == ModuleResponseKind::kJavaScript &&
+         result.body.size() >= kStreamingCompileThresholdBytes &&
+         !StartsWith(result.body, "\xEF\xBB\xBF");
+}
+
+// Transport thread. Feeds `result` to the ticket's stream and runs the compile
+// on the StreamCompilePool, which calls `postCompletion` once Run() has
+// returned. Returns false, without running anything, when the body is not to
+// be streamed; the caller then posts the completion itself.
+bool DispatchStreamedCompile(const std::shared_ptr<AsyncGraphLoad>& load,
+                             const std::shared_ptr<StreamTicket>& ticket,
+                             const std::shared_ptr<ModuleFetchResult>& result,
+                             std::function<void()> postCompletion) {
+  if (!IsStreamableBody(*result)) return false;
+  if (!ticket->gate->TryEnter()) return false;
+  if (load->dead.load(std::memory_order_acquire)) {
+    ticket->gate->Leave();
+    return false;
+  }
+  const bool posted = StreamCompilePool::Shared().Post(
+      [load = load, ticket = ticket, result = result,
+       postCompletion = std::move(postCompletion)]() mutable {
+        if (!load->dead.load(std::memory_order_acquire)) {
+          const std::string& body = result->body;
+          std::unique_ptr<uint8_t[]> chunk(new uint8_t[body.size()]);
+          memcpy(chunk.get(), body.data(), body.size());
+          ticket->ascii = IsAscii(body);
+          ticket->stream->Feed(std::move(chunk), body.size());
+          g_streamedCompileCounters.running.fetch_add(1, std::memory_order_relaxed);
+          ticket->task->Run();
+          g_streamedCompileCounters.running.fetch_sub(1, std::memory_order_relaxed);
+          ticket->ran = true;
+          // Posted before Leave(): teardown stops the event loop only after
+          // the gate drains, so this post cannot be dropped off the isolate
+          // thread.
+          postCompletion();
+        }
+        // Released before Leave(): once the gate drains, teardown may drop the
+        // runtime's own references, and the last one to the event loop must
+        // not be released on this thread.
+        postCompletion = nullptr;
+        load.reset();
+        result.reset();
+        ticket->gate->Leave();
+      });
+  if (!posted) {
+    ticket->gate->Leave();
+    return false;
+  }
+  return true;
+}
 }  // namespace
+
+void NoteAppliedV8Flags(const std::string& flags) {
+  g_eagerStreamedCompiles = FlagsDisableLazyCompile(flags);
+  // Room for the frames above Run() and the guard page, as the 2 MB floor
+  // leaves for V8's default --stack-size.
+  constexpr size_t kHeadroomBytes = 1024 * 1024;
+  constexpr size_t kMinStackBytes = 2 * 1024 * 1024;
+  const size_t stackKb = FlagsStackSizeKb(flags);
+  const size_t maxKb = (SIZE_MAX - kHeadroomBytes) / 1024;
+  g_streamCompileStackBytes =
+      stackKb == 0 ? kMinStackBytes
+                   : std::max(kMinStackBytes, std::min(stackKb, maxKb) * 1024 + kHeadroomBytes);
+}
 
 bool HasPendingAsyncModuleGraphWork() {
   return AsyncGraphLoad::g_asyncGraphLoadsInFlightCounter().load(
@@ -1455,8 +1990,72 @@ static void KillAsyncGraphLoadsForIsolate(v8::Isolate* isolate) {
   state->asyncGraphLoads.clear();
 }
 
+// Isolate-teardown hook, after KillAsyncGraphLoadsForIsolate and before the
+// event loop stops: closes the streaming gate, waits out every Run() in flight
+// and destroys the compiles that will never be finalized, all while the
+// isolate is alive and locked. A Run() parked on a GC request is released by
+// running the loop's nestable v8 tasks, where V8 posted the request; that
+// drain reads the loop's queues directly and never polls the looper, so it is
+// safe from inside a looper callback.
+//
+// No JS may run in that drain: the runtime is half torn down (Java side
+// detached, child workers terminated, loads killed). A terminated isolate can
+// still hold microtasks, which the per-task checkpoint would run, so they are
+// suppressed; a V8 task that calls into JS directly (a wasm start function
+// run by an async instantiate) gets an exception instead.
+static void DrainStreamedCompilesForIsolate(v8::Isolate* isolate) {
+  auto* state = ModuleLoaderStateFor(isolate);
+  if (state == nullptr) return;
+  Runtime* runtime = Runtime::TryGetRuntime(isolate);
+  std::shared_ptr<EventLoop> loop =
+      runtime != nullptr ? runtime->GetEventLoop() : nullptr;
+  {
+    v8::Isolate::SuppressMicrotaskExecutionScope noMicrotasks(isolate);
+    v8::Isolate::DisallowJavascriptExecutionScope noJs(
+        isolate, v8::Isolate::DisallowJavascriptExecutionScope::THROW_ON_FAILURE);
+    const bool waited = state->streamGate->CloseAndDrain([&loop]() {
+      if (loop != nullptr) {
+        loop->RunNestableV8Tasks();
+      }
+    });
+    if (waited) {
+      g_streamedCompileCounters.teardownWaits.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+  state->streamedCompiles.clear();
+}
+
 static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
                               const ModuleResolution& resolution);
+
+// A specifier's UTF-8, sized by length, or nullopt when it contains U+0000:
+// the path and URL APIs behind resolution read C strings and would load
+// whatever precedes it.
+static std::optional<std::string> ModuleSpecifierUtf8(v8::Isolate* isolate,
+                                                      v8::Local<v8::String> specifier) {
+  v8::String::Utf8Value utf8(isolate, specifier);
+  std::string spec = *utf8 ? std::string(*utf8, utf8.length()) : std::string();
+  if (spec.find('\0') != std::string::npos) {
+    return std::nullopt;
+  }
+  return spec;
+}
+
+static std::string NulSpecifierMessage(v8::Isolate* isolate, v8::Local<v8::String> specifier) {
+  v8::String::Utf8Value utf8(isolate, specifier);
+  std::string shown;
+  if (*utf8) {
+    for (int i = 0; i < utf8.length(); i++) {
+      if ((*utf8)[i] == '\0') {
+        shown += "\\u0000";
+      } else {
+        shown += (*utf8)[i];
+      }
+    }
+  }
+  return "Cannot resolve module specifier \"" + shown +
+         "\": a module specifier must not contain U+0000";
+}
 
 // Walk `mod`'s static module requests and enqueue every edge the walk can
 // resolve. JS thread only; `moduleKey` is the registry key the module was
@@ -1471,17 +2070,18 @@ static void AsyncGraphWalkModuleRequests(
     v8::Local<v8::ModuleRequest> request =
         requests->Get(i).As<v8::ModuleRequest>();
     if (request.IsEmpty()) continue;
-    v8::Local<v8::String> specV8 = request->GetSpecifier();
-    v8::String::Utf8Value specUtf8(isolate, specV8);
-    if (!*specUtf8) continue;
+    // A specifier holding U+0000 is left for the resolver to refuse at link.
+    const std::optional<std::string> spec =
+        ModuleSpecifierUtf8(isolate, request->GetSpecifier());
+    if (!spec.has_value()) continue;
     // Builtins are served by the resolver from the builtin registry, and an
-    // unresolved specifier (typically a bare name with no import-map entry)
-    // stays on the resolver's lazy path — where it either resolves later or
-    // fails with the resolver's own message. An unmapped bare specifier's
-    // subtree is therefore not discovered here; any HTTP edge inside it is
-    // pathological and lands on the synchronous anomaly guard.
-    const ModuleResolution resolution =
-        ResolveSpecifierToPath(*specUtf8, moduleKey);
+    // unresolved specifier (typically a bare name with no import-map entry,
+    // or one an HTTP importer may not use) stays on the resolver's lazy path —
+    // where it either resolves later or fails with the resolver's own
+    // message. An unmapped bare specifier's subtree is therefore not
+    // discovered here; any HTTP edge inside it is pathological and lands on
+    // the synchronous anomaly guard.
+    const ModuleResolution resolution = ResolveSpecifierToPath(*spec, moduleKey);
     if (resolution.kind != ModuleResolution::Kind::kHttp &&
         resolution.kind != ModuleResolution::Kind::kFile) {
       continue;
@@ -1495,6 +2095,9 @@ static void AsyncGraphMaybeComplete(const std::shared_ptr<AsyncGraphLoad>& load,
                                     v8::Local<v8::Context> context) {
   if (load->completed || load->pendingFetches > 0) return;
   load->completed = true;
+  // No completion can arrive for this load any more, while transport and
+  // compile threads may still hold references to it and drop the last one.
+  load->context.Reset();
   if (LogCategoryEnabled(LogCategory::Esm)) {
     const uint64_t endUs = MonotonicUs();
     const uint64_t ms = endUs > load->startUs ? (endUs - load->startUs) / 1000ull : 0ull;
@@ -1519,7 +2122,9 @@ static void AsyncGraphMaybeComplete(const std::shared_ptr<AsyncGraphLoad>& load,
 // isolate the same way other cross-thread callbacks do.
 static void AsyncGraphOnFetchCompleted(
     const std::shared_ptr<AsyncGraphLoad>& load, const std::string& url,
-    const std::shared_ptr<ModuleFetchResult>& fetched) {
+    const std::shared_ptr<ModuleFetchResult>& fetched,
+    const std::shared_ptr<StreamTicket>& ticket) {
+  // Dead loads leave their streamed compile to DrainStreamedCompilesForIsolate.
   if (load->dead.load(std::memory_order_acquire)) return;
   v8::Isolate* isolate = load->isolate;
   if (Runtime::TryGetRuntime(isolate) == nullptr) return;
@@ -1527,13 +2132,16 @@ static void AsyncGraphOnFetchCompleted(
   v8::Locker locker(isolate);
   v8::Isolate::Scope isolate_scope(isolate);
   v8::HandleScope handle_scope(isolate);
+  std::unique_ptr<StreamedModuleCompile> streamed =
+      TakeStreamedCompile(isolate, ticket.get());
+  const bool streamedRan = streamed != nullptr && ticket->ran;
   v8::Local<v8::Context> context = load->context.Get(isolate);
   if (context.IsEmpty()) return;
   v8::Context::Scope context_scope(context);
 
   load->pendingFetches--;
 
-  const std::string key = CanonicalizeRegistryKey(url);
+  const std::string key = CanonicalizeNormalizedHttpUrlKey(url);
   const bool isRoot = (key == load->rootKey);
 
   if (!load->failed) {
@@ -1576,9 +2184,20 @@ static void AsyncGraphOnFetchCompleted(
         // compile exception must be consumed here rather than left pending; its
         // text goes into the load's own failure channel instead.
         v8::TryCatch tcCompile(isolate);
-        compiled = CompileModuleForResolveRegisterOnly(isolate, context,
-                                                       fetched->body, key)
-                       .ToLocal(&mod);
+        if (streamedRan) {
+          compiled = CompileStreamedModuleRegisterOnly(
+                         isolate, context, *streamed, std::move(fetched->body),
+                         ticket->ascii, key)
+                         .ToLocal(&mod);
+          streamed.reset();
+        } else {
+          if (IsStreamableBody(*fetched)) {
+            g_streamedCompileCounters.fellBack.fetch_add(1, std::memory_order_relaxed);
+          }
+          compiled = CompileModuleForResolveRegisterOnly(isolate, context,
+                                                         fetched->body, key)
+                         .ToLocal(&mod);
+        }
         if (!compiled) {
           compileError = DescribeCaughtError(isolate, context, tcCompile);
         }
@@ -1613,18 +2232,21 @@ static void AsyncGraphOnFetchCompleted(
 // unregistered is exactly what makes those paths run and report.
 static void AsyncGraphCompileLocalModule(
     const std::shared_ptr<AsyncGraphLoad>& load, v8::Local<v8::Context> context,
-    const std::string& path, const std::string& key) {
+    const ModuleResolution& resolution) {
   v8::Isolate* isolate = load->isolate;
   auto* moduleState = ModuleLoaderStateFor(isolate);
   if (moduleState == nullptr) return;
+  const std::string& path = resolution.path;
+  const std::string& key = resolution.key;
 
   v8::Local<v8::Module> mod;
   {
     v8::TryCatch tcCompile(isolate);
     bool compiled = false;
     try {
-      compiled =
-          tns::ModuleInternal::CompileFileEsModule(isolate, path).ToLocal(&mod);
+      compiled = tns::ModuleInternal::CompileFileEsModule(isolate, path,
+                                                          resolution.query)
+                     .ToLocal(&mod);
     } catch (NativeScriptException& ex) {
       TNS_DEBUG(Esm, "[graph][local-compile-fail] %s %s (left to the resolver)",
                      path.c_str(), ex.GetErrorMessage().c_str());
@@ -1649,10 +2271,10 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
                               const ModuleResolution& resolution) {
   const bool isHttp = resolution.kind == ModuleResolution::Kind::kHttp;
   const std::string& target = isHttp ? resolution.url : resolution.path;
-  // One keying function for both schemes: it dispatches to the HTTP canonical
-  // key for URLs and to the normalized path otherwise, so the walk registers
-  // every module under the exact key the resolver will look up.
-  const std::string key = CanonicalizeRegistryKey(target);
+  // The key the resolver looks the module up by, so the walk registers every
+  // module under it; a resolved URL is already spelled, so only its
+  // vocabulary is applied.
+  const std::string key = isHttp ? CanonicalizeNormalizedHttpUrlKey(target) : resolution.key;
   if (!load->visited.insert(key).second) return;
 
   v8::Isolate* isolate = load->isolate;
@@ -1681,7 +2303,7 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
     if (EndsWith(target, ".json")) return;
     v8::Local<v8::Context> context = load->context.Get(isolate);
     if (!context.IsEmpty()) {
-      AsyncGraphCompileLocalModule(load, context, target, key);
+      AsyncGraphCompileLocalModule(load, context, resolution);
     }
     return;
   }
@@ -1689,9 +2311,9 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
   load->pendingFetches++;
   std::shared_ptr<AsyncGraphLoad> loadRef = load;
   const std::string url = target;
-  // The canonical key is computed here, on the isolate's thread; the fetch
-  // carries it so background threads never touch per-isolate vocabulary.
-  FetchModuleBodyAsync(url, key, [loadRef, url](ModuleFetchResult result) {
+  std::shared_ptr<StreamTicket> ticket = BeginStreamedCompile(isolate, *moduleState);
+  const ModuleFetchDeadline deadline = load->fetchDeadline;
+  FetchModuleBodyAsync(url, deadline, [loadRef, url, ticket](ModuleFetchResult result) {
     // Arbitrary thread. Hop to the isolate's home thread as a nestable v8
     // foreground task — delivery is a property of the isolate, not of the
     // thread that started the fetch, and the pumped walk's
@@ -1706,26 +2328,38 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
                             : nullptr;
     if (loop == nullptr) return;
     auto resultPtr = std::make_shared<ModuleFetchResult>(std::move(result));
-    loop->PostV8Task(
-        std::make_unique<FetchCompletionTask>([loadRef, url, resultPtr]() {
-          AsyncGraphOnFetchCompleted(loadRef, url, resultPtr);
-        }),
-        /*nestable=*/true, /*delaySeconds=*/0);
+    auto postCompletion = [loop, loadRef, url, resultPtr, ticket]() {
+      loop->PostV8Task(
+          std::make_unique<FetchCompletionTask>([loadRef, url, resultPtr, ticket]() {
+            AsyncGraphOnFetchCompleted(loadRef, url, resultPtr, ticket);
+          }),
+          /*nestable=*/true, /*delaySeconds=*/0);
+    };
+    if (ticket != nullptr &&
+        DispatchStreamedCompile(loadRef, ticket, resultPtr, postCompletion)) {
+      return;
+    }
+    postCompletion();
   });
 }
 
 // Classify a walk root. The root arrives already resolved — an absolute URL
-// from the HTTP loader, or a canonical path from LoadESModule — so it needs
-// only scheme dispatch, not the full specifier resolution.
+// from the HTTP loader, a canonical path from LoadESModule, or a file module's
+// registry key from import() — so it needs only scheme dispatch, not the full
+// specifier resolution.
 static ModuleResolution ResolutionForRoot(const std::string& root) {
   ModuleResolution resolution;
   resolution.specifier = root;
-  if (StartsWith(root, "http://") || StartsWith(root, "https://")) {
+  const std::string httpUrl = NormalizeHttpModuleUrl(root);
+  const std::string path = FileModulePath(root);
+  if (!httpUrl.empty()) {
     resolution.kind = ModuleResolution::Kind::kHttp;
-    resolution.url = root;
-  } else if (IsFile(root)) {
+    resolution.url = httpUrl;
+  } else if (!path.empty() && IsFile(path)) {
     resolution.kind = ModuleResolution::Kind::kFile;
-    resolution.path = root;
+    resolution.path = path;
+    resolution.key = CanonicalizeRegistryKey(root);
+    resolution.query = root.substr(path.size());
   }
   // Anything else stays kUnresolved: there is nothing to walk, and the
   // caller's own load path reports why.
@@ -1734,15 +2368,19 @@ static ModuleResolution ResolutionForRoot(const std::string& root) {
 
 void StartModuleGraphLoad(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
-    const std::string& root,
+    const std::string& root, ModuleFetchDeadline fetchDeadline,
     std::function<void(bool ok, const std::string& errorMessage,
                        v8::Local<v8::Context> context)>
         onComplete) {
+  const ModuleResolution rootResolution = ResolutionForRoot(root);
   auto load = std::make_shared<AsyncGraphLoad>();
   load->isolate = isolate;
   load->context.Reset(isolate, context);
-  load->rootKey = CanonicalizeRegistryKey(root);
+  load->rootKey = rootResolution.kind == ModuleResolution::Kind::kHttp
+                      ? CanonicalizeNormalizedHttpUrlKey(rootResolution.url)
+                      : CanonicalizeRegistryKey(root);
   load->startUs = MonotonicUs();
+  load->fetchDeadline = fetchDeadline;
   load->onComplete = std::move(onComplete);
 
   AsyncGraphLoad::g_asyncGraphLoadsInFlightCounter().fetch_add(
@@ -1752,7 +2390,6 @@ void StartModuleGraphLoad(
   TNS_DEBUG(Esm, "[graph][start] root=%s key=%s", root.c_str(),
                  load->rootKey.c_str());
 
-  const ModuleResolution rootResolution = ResolutionForRoot(root);
   if (rootResolution.kind != ModuleResolution::Kind::kUnresolved) {
     AsyncGraphEnqueue(load, rootResolution);
   }
@@ -1765,8 +2402,14 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate,
                               v8::Local<v8::Context> context,
                               const std::string& root, double timeoutSeconds) {
   if (timeoutSeconds <= 0.0) timeoutSeconds = kModuleEvaluateDeadlineSeconds;
+  // Taken before the walk starts: local modules compile inline inside
+  // StartModuleGraphLoad, and that time spends the same budget.
+  const auto deadline =
+      std::chrono::steady_clock::now() +
+      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+          std::chrono::duration<double>(timeoutSeconds));
   auto done = std::make_shared<bool>(false);
-  StartModuleGraphLoad(isolate, context, root,
+  StartModuleGraphLoad(isolate, context, root, deadline,
                        [done](bool /*ok*/, const std::string& /*errorMessage*/,
                               v8::Local<v8::Context>) { *done = true; });
 
@@ -1779,7 +2422,9 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate,
   std::shared_ptr<EventLoop> eventLoop =
       runtime != nullptr ? runtime->GetEventLoop() : nullptr;
   if (!*done && eventLoop != nullptr) {
-    if (eventLoop->PumpUntil(timeoutSeconds, [&]() { return *done; },
+    const double remainingSeconds =
+        std::chrono::duration<double>(deadline - std::chrono::steady_clock::now()).count();
+    if (eventLoop->PumpUntil(remainingSeconds, [&]() { return *done; },
                              /*drainLooperWork=*/true) ==
         EventLoop::PumpResult::kTerminated) {
       // terminating isolate or stopped loop: nothing can complete the walk,
@@ -1827,7 +2472,7 @@ void RemoveModuleFromRegistry(v8::Isolate* isolate,
 
   const LoaderVocabulary& vocabulary = moduleState->vocabulary;
   auto classify = [&vocabulary](const std::string& s) -> const char* {
-    bool http = StartsWith(s, "http://") || StartsWith(s, "https://");
+    bool http = IsHttpRegistryKey(s);
     if (http) {
       // `http:volatile` is client-configured, via volatilePatterns; every other
       // arm is derived from the URL's own shape, never from a client's
@@ -1852,8 +2497,7 @@ void RemoveModuleFromRegistry(v8::Isolate* isolate,
 
   auto it = registry.find(registryKey);
   if (it != registry.end()) {
-    bool isHttpKey =
-        StartsWith(registryKey, "http://") || StartsWith(registryKey, "https://");
+    bool isHttpKey = IsHttpRegistryKey(registryKey);
     if (!isHttpKey) {
       TNS_DEBUG(Esm, "[resolver] removing stale module %s", registryKey.c_str());
     }
@@ -1879,7 +2523,8 @@ std::vector<std::string> GetLoadedModuleUrls() {
 
   for (const auto& entry : registry) {
     const std::string& key = entry.first;
-    if (key.empty()) continue;
+    // A file module's key is a path, whatever its query contains.
+    if (key.empty() || !FileModulePath(key).empty()) continue;
     if (StartsWith(key, "blob:") || key.find("://") != std::string::npos) {
       urls.push_back(key);
     }
@@ -1918,14 +2563,6 @@ void InvalidateModules(v8::Isolate* isolate, v8::Local<v8::Context> context,
     RejectAndClearInvalidatedModuleState(isolate, context, url);
     RemoveModuleFromRegistry(isolate, url);
   }
-
-  // Second layer: the OS HTTP cache is outside our control and may serve
-  // a previous save's body even with no-store headers. Mark every
-  // invalidated key so the NEXT network fetch carries a unique
-  // `__ns_dev_nonce` query param — the network sees a URL it has never
-  // cached and must go to origin. The nonce is transport-only; module
-  // identity stays the canonical URL.
-  MarkKeysForCacheBust(uniqueUrls);
 
   TNS_DEBUG(Registry, "invalidate summary unique=%lu hits=%lu misses=%lu "
                       "(registry now=%lu)",
@@ -2198,7 +2835,7 @@ static v8::MaybeLocal<v8::Module> CompileJsonTextAsEsModule(
 // The filesystem entry point: read the file, then share the wrap.
 static v8::MaybeLocal<v8::Module> CompileJsonAsEsModule(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
-    const std::string& absPath, const std::string& registryAbsPath) {
+    const std::string& absPath, const std::string& registryKey) {
   Runtime* runtime = Runtime::TryGetRuntime(isolate);
   if (runtime == nullptr) {
     // Resolve-callback contract: an empty return needs an exception scheduled,
@@ -2208,8 +2845,8 @@ static v8::MaybeLocal<v8::Module> CompileJsonAsEsModule(
     return v8::MaybeLocal<v8::Module>();
   }
   const std::string jsonText = runtime->ReadFileText(absPath);
-  return CompileJsonTextAsEsModule(isolate, context, jsonText, registryAbsPath,
-                                   "file://" + absPath);
+  return CompileJsonTextAsEsModule(isolate, context, jsonText, registryKey,
+                                   ReportedModuleUrl(registryKey));
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -2233,8 +2870,13 @@ v8::MaybeLocal<v8::Module> ResolveModuleCallback(
     return v8::MaybeLocal<v8::Module>();
   }
 
-  v8::String::Utf8Value specUtf8(isolate, specifier);
-  const std::string rawSpec = *specUtf8 ? *specUtf8 : "";
+  const std::optional<std::string> spec = ModuleSpecifierUtf8(isolate, specifier);
+  if (!spec.has_value()) {
+    isolate->ThrowException(v8::Exception::Error(
+        ArgConverter::ConvertToV8String(isolate, NulSpecifierMessage(isolate, specifier))));
+    return v8::MaybeLocal<v8::Module>();
+  }
+  const std::string& rawSpec = *spec;
   if (rawSpec.empty()) return v8::MaybeLocal<v8::Module>();
 
   const std::string referrerPath =
@@ -2278,10 +2920,8 @@ static v8::MaybeLocal<v8::Module> LoadResolvedModule(
     case ModuleResolution::Kind::kUnresolved: {
       // Surfaced as an exception rather than left to ReadFileText, which would
       // abort trying to open a directory.
-      std::string msg = "Cannot find module '" + resolution.specifier +
-                        "' (tried " + resolution.attempted + ")";
-      isolate->ThrowException(
-          v8::Exception::Error(ArgConverter::ConvertToV8String(isolate, msg)));
+      isolate->ThrowException(v8::Exception::Error(ArgConverter::ConvertToV8String(
+          isolate, UnresolvedModuleMessage(resolution))));
       return v8::MaybeLocal<v8::Module>();
     }
     case ModuleResolution::Kind::kFile:
@@ -2289,11 +2929,11 @@ static v8::MaybeLocal<v8::Module> LoadResolvedModule(
   }
 
   const std::string& absPath = resolution.path;
-  const std::string registryAbsPath = CanonicalizeRegistryKey(absPath);
+  const std::string& registryKey = resolution.key;
 
   // JSON module: compile a synthetic ESM.
   if (EndsWith(absPath, ".json")) {
-    return CompileJsonAsEsModule(isolate, context, absPath, registryAbsPath);
+    return CompileJsonAsEsModule(isolate, context, absPath, registryKey);
   }
 
   // Reuse any live, non-errored registry entry. The resolver never evaluates,
@@ -2301,33 +2941,33 @@ static v8::MaybeLocal<v8::Module> LoadResolvedModule(
   // simply rejoins the graph V8 is currently linking — that is how import
   // cycles terminate, the same way Node/Blink break them with the module-map
   // self-insert.
-  auto it = registry.find(registryAbsPath);
+  auto it = registry.find(registryKey);
   if (it != registry.end()) {
     v8::Local<v8::Module> existing = it->second.Get(isolate);
     if (!existing.IsEmpty() && existing->GetStatus() != v8::Module::kErrored) {
-      TNS_DEBUG(Esm, "[resolver] cache hit %s (status=%s)", absPath.c_str(),
+      TNS_DEBUG(Esm, "[resolver] cache hit %s (status=%s)", registryKey.c_str(),
                      ModuleStatusToString(existing->GetStatus()));
       return v8::MaybeLocal<v8::Module>(existing);
     }
-    RemoveModuleFromRegistry(isolate, absPath);
+    RemoveModuleFromRegistry(isolate, registryKey);
   }
 
   // Compile + register only — never instantiate or evaluate here. V8 is
   // instantiating the importer and continues the graph walk by resolving this
   // module's own requests next; evaluating inside the resolver would run
   // dependencies in resolver order instead of the spec's evaluation order.
-  TNS_DEBUG(Esm, "[resolver] -> compile-register %s", absPath.c_str());
+  TNS_DEBUG(Esm, "[resolver] -> compile-register %s", registryKey.c_str());
   try {
     v8::Local<v8::Module> mod;
-    if (!tns::ModuleInternal::CompileFileEsModule(isolate, absPath)
+    if (!tns::ModuleInternal::CompileFileEsModule(isolate, absPath, resolution.query)
              .ToLocal(&mod)) {
       // The compile exception is pending on the isolate; V8 fails the
       // importer's instantiation with it.
       return v8::MaybeLocal<v8::Module>();
     }
-    UnindexRegistryKey(*moduleState, isolate, registryAbsPath);
-    registry[registryAbsPath].Reset(isolate, mod);
-    IndexRegisteredModule(*moduleState, registryAbsPath, mod);
+    UnindexRegistryKey(*moduleState, isolate, registryKey);
+    registry[registryKey].Reset(isolate, mod);
+    IndexRegisteredModule(*moduleState, registryKey, mod);
     return v8::MaybeLocal<v8::Module>(mod);
   } catch (NativeScriptException& ex) {
     TNS_DEBUG(Esm, "[resolver] failed to compile '%s' -> '%s'",
@@ -2500,9 +3140,21 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
   auto& modulesInFlight = moduleState->modulesInFlight;
   auto& httpDynamicWaiters = moduleState->httpDynamicWaiters;
 
-  v8::String::Utf8Value specUtf8(isolate, specifier);
-  const char* cSpec = (*specUtf8) ? *specUtf8 : "<invalid>";
-  TNS_DEBUG(Esm, "[dyn-import] -> %s", cSpec);
+  const std::optional<std::string> specUtf8 = ModuleSpecifierUtf8(isolate, specifier);
+  if (!specUtf8.has_value()) {
+    v8::EscapableHandleScope nulScope(isolate);
+    v8::Local<v8::Promise::Resolver> nulResolver;
+    if (!v8::Promise::Resolver::New(context).ToLocal(&nulResolver)) {
+      return v8::MaybeLocal<v8::Promise>();
+    }
+    nulResolver
+        ->Reject(context, v8::Exception::Error(ArgConverter::ConvertToV8String(
+                              isolate, NulSpecifierMessage(isolate, specifier))))
+        .FromMaybe(false);
+    return nulScope.Escape(nulResolver->GetPromise());
+  }
+  std::string rawSpec = *specUtf8;
+  TNS_DEBUG(Esm, "[dyn-import] -> %s", rawSpec.c_str());
   if (LogCategoryEnabled(LogCategory::Esm)) {
     v8::Local<v8::Value> resName = resource_name;
     if (!resName.IsEmpty() && resName->IsString()) {
@@ -2512,8 +3164,6 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
       }
     }
   }
-
-  std::string rawSpec = cSpec ? std::string(cSpec) : std::string();
 
   // Builtin modules never touch the loader below; the namespace comes straight
   // from the realm's synthetic module.
@@ -2570,21 +3220,36 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
   }
   const ModuleResolution dynamicResolution =
       ResolveSpecifierToPath(normalizedSpec, dynamicReferrerKey);
+  if (!dynamicResolution.blocked.empty()) {
+    resolver
+        ->Reject(context, v8::Exception::Error(ArgConverter::ConvertToV8String(
+                              isolate, UnresolvedModuleMessage(dynamicResolution))))
+        .FromMaybe(false);
+    return scope.Escape(resolver->GetPromise());
+  }
   if (!dynamicResolution.specifier.empty() &&
       dynamicResolution.specifier != normalizedSpec) {
     normalizedSpec = dynamicResolution.specifier;
     TNS_DEBUG(Esm, "[dyn-import][import-map] rewrite: %s -> %s",
                    rawSpec.c_str(), normalizedSpec.c_str());
   }
-  // A relative or root-absolute specifier from a served referrer resolves to
-  // a URL the specifier itself never spells out. Routing on that URL keeps
-  // such an import() on the async fetch path with its absolute-URL siblings.
+  // Whatever resolves to an http(s) URL continues as the URL the resolver
+  // spelled, through the HTTP path.
   if (dynamicResolution.kind == ModuleResolution::Kind::kHttp &&
       !dynamicResolution.url.empty() &&
       dynamicResolution.url != normalizedSpec) {
     TNS_DEBUG(Esm, "[dyn-import][http-rel] %s -> %s", normalizedSpec.c_str(),
                    dynamicResolution.url.c_str());
     normalizedSpec = dynamicResolution.url;
+  }
+
+  // A blob URL is looked up, and keyed, the way the File API resolves it:
+  // without its fragment, with its query.
+  {
+    const std::string blobUrl = BlobStoreUrl(normalizedSpec);
+    if (!blobUrl.empty()) {
+      normalizedSpec = blobUrl;
+    }
   }
 
   try {
@@ -2971,16 +3636,14 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
 
     // ── HTTP(S) fast path ──
     // Security: HttpFetchModule gates remote module access centrally.
-    if (!normalizedSpec.empty() &&
-        (StartsWith(normalizedSpec, "http://") ||
-         StartsWith(normalizedSpec, "https://"))) {
+    if (dynamicResolution.kind == ModuleResolution::Kind::kHttp) {
       TNS_DEBUG(Esm, "[dyn-import][http-loader] trying URL %s",
                      normalizedSpec.c_str());
-      std::string key = CanonicalizeHttpUrlKey(normalizedSpec);
+      std::string key = CanonicalizeNormalizedHttpUrlKey(normalizedSpec);
 
       // Volatile-pattern eviction: if the URL matches any configured volatile
-      // pattern, evict the cached module so we always re-fetch. Policy is
-      // supplied exclusively by JS via ns:module `configureLoader({
+      // pattern, evict the registered module so every import requests it
+      // again. Policy is supplied exclusively by JS via ns:module `configureLoader({
       // volatilePatterns })` — the runtime carries no framework or server URL
       // vocabulary of its own.
       bool isVolatile = IsVolatileUrl(vocabulary, normalizedSpec);
@@ -3141,7 +3804,7 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
       httpDynamicWaiters[key].emplace_back(isolate, resolver);
       const std::string requestUrl = normalizedSpec;
       StartModuleGraphLoad(
-          isolate, context, requestUrl,
+          isolate, context, requestUrl, /*fetchDeadline=*/std::nullopt,
           [key, requestUrl, isolate](bool ok, const std::string& errorMessage,
                                       v8::Local<v8::Context> completionContext) {
             v8::Isolate* iso = isolate;
@@ -3164,7 +3827,7 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
     // settles inside the call, so a local-only dynamic import is unchanged —
     // it neither waits nor touches the looper.
     if (dynamicResolution.kind == ModuleResolution::Kind::kFile) {
-      RunModuleGraphLoadPumped(isolate, context, dynamicResolution.path,
+      RunModuleGraphLoadPumped(isolate, context, dynamicResolution.key,
                                kModuleEvaluateDeadlineSeconds);
     }
 
@@ -3366,34 +4029,7 @@ void InitializeImportMetaObject(v8::Local<v8::Context> context,
 
   const std::string modulePath = FindKeyForModule(*moduleState, isolate, module);
 
-  // A registry key either carries a URL scheme — http(s):, blob:, node:, and
-  // whatever else a synthetic module is keyed under — or it is a filesystem
-  // path. A scheme'd key IS the module's identity and passes through untouched;
-  // only a path becomes a file:// URL.
-  auto hasUrlScheme = [](const std::string& s) -> bool {
-    if (s.empty()) return false;
-    size_t colonPos = s.find(':');
-    if (colonPos == 0 || colonPos == std::string::npos) return false;
-    size_t slashPos = s.find('/');
-    if (slashPos != std::string::npos && slashPos < colonPos) return false;
-    for (size_t i = 0; i < colonPos; i++) {
-      char c = s[i];
-      const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                      (c >= '0' && c <= '9') || c == '+' || c == '-' ||
-                      c == '.';
-      if (!ok) return false;
-    }
-    return true;
-  };
-
-  std::string moduleUrl;
-  if (modulePath.empty()) {
-    moduleUrl = "file:///app/";
-  } else if (hasUrlScheme(modulePath)) {
-    moduleUrl = modulePath;
-  } else {
-    moduleUrl = "file://" + modulePath;
-  }
+  const std::string moduleUrl = ReportedModuleUrl(modulePath);
 
   // `dirname` is a filesystem notion; a URL-backed module has no directory, so
   // it gets the URL with its last path segment stripped — stable and useful in
@@ -3402,7 +4038,7 @@ void InitializeImportMetaObject(v8::Local<v8::Context> context,
   std::string moduleDirname;
   if (modulePath.empty()) {
     moduleDirname = "/app";
-  } else if (hasUrlScheme(modulePath)) {
+  } else if (HasUrlScheme(modulePath)) {
     size_t schemeEnd = modulePath.find("://");
     size_t pathStart = (schemeEnd == std::string::npos)
                            ? std::string::npos
@@ -3415,9 +4051,10 @@ void InitializeImportMetaObject(v8::Local<v8::Context> context,
       moduleDirname = modulePath;
     }
   } else {
-    size_t lastSlash = modulePath.find_last_of("/\\");
+    const std::string path = FileModulePath(modulePath);
+    size_t lastSlash = path.find_last_of("/\\");
     moduleDirname =
-        lastSlash == std::string::npos ? "/app" : modulePath.substr(0, lastSlash);
+        lastSlash == std::string::npos ? "/app" : path.substr(0, lastSlash);
   }
 
   meta->CreateDataProperty(
@@ -3736,6 +4373,70 @@ void GetLoadedModuleUrlsCallback(const v8::FunctionCallbackInfo<v8::Value>& info
     }
 }
 
+// Debug-only: how the loader would fetch `url` — the active transport, the
+// URL's host class and that class's concurrency cap.
+void HttpFetchDiagnosticsCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    v8::Isolate* isolate = info.GetIsolate();
+    v8::Local<v8::Context> context = isolate->GetCurrentContext();
+    if (info.Length() < 1 || !info[0]->IsString()) {
+        isolate->ThrowException(v8::Exception::TypeError(
+                ToV8String(isolate, "httpFetchDiagnostics expects a URL string")));
+        return;
+    }
+    const ModuleFetchHostClass hostClass =
+            ModuleFetchHostClassOf(ArgConverter::ToString(isolate, info[0]));
+    v8::Local<v8::Object> result = v8::Object::New(isolate);
+    if (!result->CreateDataProperty(context, ToV8String(isolate, "transport"),
+                                    ToV8String(isolate, ActiveModuleTransportName()))
+                 .FromMaybe(false) ||
+        !result->CreateDataProperty(context, ToV8String(isolate, "hostClass"),
+                                    ToV8String(isolate, ModuleFetchHostClassName(hostClass)))
+                 .FromMaybe(false) ||
+        !result->CreateDataProperty(
+                        context, ToV8String(isolate, "concurrency"),
+                        v8::Number::New(isolate, (double) ModuleFetchConcurrency(hostClass)))
+                 .FromMaybe(false)) {
+        return;
+    }
+    info.GetReturnValue().Set(result);
+}
+
+// Debug-only: forcePlatformHttpTransport(force) — process-wide, for every
+// isolate, from the next fetch on.
+void ForcePlatformHttpTransportCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    v8::Isolate* isolate = info.GetIsolate();
+    if (info.Length() < 1 || !info[0]->IsBoolean()) {
+        isolate->ThrowException(v8::Exception::TypeError(
+                ToV8String(isolate, "forcePlatformHttpTransport expects a boolean")));
+        return;
+    }
+    SetForcePlatformModuleTransport(info[0]->BooleanValue(isolate));
+}
+
+void SetHttpCacheEnabledCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    v8::Isolate* isolate = info.GetIsolate();
+    if (info.Length() < 1 || !info[0]->IsBoolean()) {
+        isolate->ThrowException(v8::Exception::TypeError(
+                ToV8String(isolate, "setHttpCacheEnabled expects a boolean")));
+        return;
+    }
+    SetModuleHttpCacheEnabled(info[0]->BooleanValue(isolate));
+}
+
+void ClearHttpCacheCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    try {
+        ClearModuleHttpCache();
+    } catch (NativeScriptException& e) {
+        e.ReThrowToV8();
+    } catch (std::exception& e) {
+        NativeScriptException nsEx(std::string("Error: c++ exception: ") + e.what() + "\n");
+        nsEx.ReThrowToV8();
+    } catch (...) {
+        NativeScriptException nsEx(std::string("Error: c++ exception!"));
+        nsEx.ReThrowToV8();
+    }
+}
+
 }  // namespace
 
 bool BuildNsModuleBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> binding) {
@@ -3745,12 +4446,20 @@ bool BuildNsModuleBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> 
     InstallDevFunction(isolate, context, binding, "invalidateModules", InvalidateModulesCallback);
     InstallDevFunction(isolate, context, binding, "getLoadedModuleUrls",
                        GetLoadedModuleUrlsCallback);
+    InstallDevFunction(isolate, context, binding, "setHttpCacheEnabled",
+                       SetHttpCacheEnabledCallback);
+    InstallDevFunction(isolate, context, binding, "clearHttpCache", ClearHttpCacheCallback);
 
     if (!ModuleInternal::InstallCreateRequireBinding(context, binding)) {
         return false;
     }
 
     if (IsDebuggable()) {
+        InstallDevFunction(isolate, context, binding, "httpFetchDiagnostics",
+                           HttpFetchDiagnosticsCallback);
+        InstallDevFunction(isolate, context, binding, "forcePlatformHttpTransport",
+                           ForcePlatformHttpTransportCallback);
+
         auto canonicalizeCb = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
             v8::Isolate* iso = info.GetIsolate();
             try {
@@ -3786,6 +4495,84 @@ bool BuildNsModuleBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> 
                          .FromMaybe(false)) {
                 return false;
             }
+        }
+
+        // The release allowlist rule, which debug builds never apply to
+        // fetches. `url` is spelled as the loader spells the URL it fetches,
+        // and `entries` goes through the same loading as the
+        // `security.remoteModuleAllowlist` config array.
+        auto allowlistCb = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+            v8::Isolate* iso = info.GetIsolate();
+            v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+            std::vector<std::optional<std::string>> entries;
+            bool valid = info.Length() >= 2 && info[0]->IsString() && info[1]->IsArray();
+            if (valid) {
+                v8::Local<v8::Array> list = info[1].As<v8::Array>();
+                for (uint32_t i = 0; valid && i < list->Length(); i++) {
+                    v8::Local<v8::Value> item;
+                    if (!list->Get(ctx, i).ToLocal(&item)) {
+                        return;  // the element getter threw
+                    }
+                    valid = item->IsString();
+                    if (valid) {
+                        entries.push_back(ToExactUtf8(iso, item.As<v8::String>()));
+                    }
+                }
+            }
+            if (!valid) {
+                iso->ThrowException(v8::Exception::TypeError(ToV8String(
+                        iso,
+                        "remoteUrlMatchesAllowlist expects a URL string and an array of strings")));
+                return;
+            }
+            const std::string raw = ArgConverter::ToString(iso, info[0]);
+            const std::string url = NormalizeHttpModuleUrl(raw);
+            info.GetReturnValue().Set(RemoteUrlAllowedByAllowlist(
+                    url.empty() ? raw : url, RemoteModuleAllowlistFromConfig(entries)));
+        };
+        v8::Local<v8::Function> allowlistFn;
+        if (!v8::Function::New(context, allowlistCb).ToLocal(&allowlistFn)) {
+            return false;
+        }
+        allowlistFn->SetName(ToV8String(isolate, "remoteUrlMatchesAllowlist"));
+        if (!binding
+                     ->CreateDataProperty(context,
+                                          ToV8String(isolate, "remoteUrlMatchesAllowlist"),
+                                          allowlistFn)
+                     .FromMaybe(false)) {
+            return false;
+        }
+
+        auto statsCb = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+            v8::Isolate* iso = info.GetIsolate();
+            v8::Local<v8::Context> ctx = iso->GetCurrentContext();
+            const std::pair<const char*, double> fields[] = {
+                    {"finalized", (double) g_streamedCompileCounters.finalized.load()},
+                    {"discarded", (double) g_streamedCompileCounters.discarded.load()},
+                    {"fellBack", (double) g_streamedCompileCounters.fellBack.load()},
+                    {"running", (double) g_streamedCompileCounters.running.load()},
+                    {"teardownWaits", (double) g_streamedCompileCounters.teardownWaits.load()},
+            };
+            v8::Local<v8::Object> stats = v8::Object::New(iso);
+            for (const auto& field : fields) {
+                if (!stats->CreateDataProperty(ctx, ToV8String(iso, field.first),
+                                               v8::Number::New(iso, field.second))
+                             .FromMaybe(false)) {
+                    return;
+                }
+            }
+            info.GetReturnValue().Set(stats);
+        };
+        v8::Local<v8::Function> statsFn;
+        if (!v8::Function::New(context, statsCb).ToLocal(&statsFn)) {
+            return false;
+        }
+        statsFn->SetName(ToV8String(isolate, "streamedCompileStats"));
+        if (!binding
+                     ->CreateDataProperty(context, ToV8String(isolate, "streamedCompileStats"),
+                                          statsFn)
+                     .FromMaybe(false)) {
+            return false;
         }
     }
 

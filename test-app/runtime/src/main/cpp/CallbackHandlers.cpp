@@ -5,11 +5,11 @@
 #include "V8GlobalHelpers.h"
 #include "V8StringConstants.h"
 #include "Constants.h"
-//#include "./conversions/JSToJavaConverter.h"
 #include "JsArgConverter.h"
 #include "JsArgToArrayConverter.h"
 #include "ArgConverter.h"
 #include "v8-profiler.h"
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -19,10 +19,12 @@
 #include <cstdio>
 #include <chrono>
 #include "HttpLoader.h"
+#include "ModuleUrl.h"
 #include "MethodCache.h"
 #include "ModuleInternal.h"
 #include "SimpleProfiler.h"
 #include "Runtime.h"
+#include "RuntimeState.h"
 #include "WorkerMessage.h"
 #include "WorkerWrapper.h"
 #include <unistd.h>
@@ -51,19 +53,30 @@ void CallbackHandlers::Init(Isolate *isolate) {
         NS_CHECK(RUNTIME_CLASS != nullptr);
 
         RESOLVE_CLASS_METHOD_ID = env.GetMethodID(RUNTIME_CLASS, "resolveClass",
-                                                  "(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;Z)Ljava/lang/Class;");
+                                                  "(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;ZZ)Ljava/lang/Class;");
         NS_CHECK(RESOLVE_CLASS_METHOD_ID != nullptr);
 
         CURRENT_OBJECTID_FIELD_ID = env.GetFieldID(RUNTIME_CLASS, "currentObjectId", "I");
         NS_CHECK(CURRENT_OBJECTID_FIELD_ID != nullptr);
 
-        MAKE_INSTANCE_STRONG_ID = env.GetMethodID(RUNTIME_CLASS, "makeInstanceStrong",
-                                                  "(Ljava/lang/Object;I)V");
-        NS_CHECK(MAKE_INSTANCE_STRONG_ID != nullptr);
+        CURRENT_OBJECTCLASS_FIELD_ID = env.GetFieldID(RUNTIME_CLASS, "currentObjectClass", "Ljava/lang/Class;");
+        NS_CHECK(CURRENT_OBJECTCLASS_FIELD_ID != nullptr);
+
+        REGISTER_CONSTRUCTED_INSTANCE_ID = env.GetMethodID(RUNTIME_CLASS, "registerConstructedInstance",
+                                                           "(Ljava/lang/Object;I)J");
+        NS_CHECK(REGISTER_CONSTRUCTED_INSTANCE_ID != nullptr);
+
+        NEW_INTERFACE_PROXY_ID = env.GetMethodID(RUNTIME_CLASS, "newInterfaceProxy",
+                                                 "(Ljava/lang/Class;IJ)Ljava/lang/Object;");
+        NS_CHECK(NEW_INTERFACE_PROXY_ID != nullptr);
 
         GET_TYPE_METADATA = env.GetStaticMethodID(RUNTIME_CLASS, "getTypeMetadata",
                                                   "(Ljava/lang/String;I)[Ljava/lang/String;");
         NS_CHECK(GET_TYPE_METADATA != nullptr);
+
+        GET_DEFAULT_METHOD_NAMES = env.GetStaticMethodID(RUNTIME_CLASS, "getDefaultMethodNames",
+                                                         "(Ljava/lang/String;)[Ljava/lang/String;");
+        NS_CHECK(GET_DEFAULT_METHOD_NAMES != nullptr);
 
         ENABLE_VERBOSE_LOGGING_METHOD_ID = env.GetMethodID(RUNTIME_CLASS, "enableVerboseLogging",
                                                            "()V");
@@ -89,6 +102,7 @@ void CallbackHandlers::Init(Isolate *isolate) {
 namespace {
 struct JavaCallScope {
     explicit JavaCallScope(Runtime* runtime) : runtime_(runtime) {
+        runtime_->GetObjectManager()->FlushFinalizedBatchIfPending();
         runtime_->EnterJavaCall();
     }
     ~JavaCallScope() {
@@ -98,12 +112,114 @@ struct JavaCallScope {
 };
 }  // namespace
 
+// Publishes the instance JS is constructing to Runtime.initInstance for the duration of the
+// Java constructor, and restores the enclosing construction afterwards: JS run by a
+// callback the constructor makes may construct another instance. Raw JNI, so that the
+// destructor never throws.
+class CallbackHandlers::ConstructionScope {
+public:
+    ConstructionScope(Runtime* runtime, int javaObjectId, jclass clazz)
+            : _runtime(runtime), _previous(runtime->CurrentConstruction()) {
+        Publish({javaObjectId, clazz});
+    }
+
+    ~ConstructionScope() {
+        Publish(_previous);
+    }
+
+private:
+    // The class is written only when it changes: initInstance reads it only while an id is
+    // published, so a stale one is harmless, and repeated constructions of one class then
+    // cost a single field write each way.
+    void Publish(const Runtime::Construction& construction) {
+        _runtime->CurrentConstruction() = construction;
+        JNIEnv* env = JEnv();
+        jobject javaRuntime = _runtime->GetJavaRuntime();
+        jclass& published = _runtime->PublishedConstructionClass();
+        if (construction.id != -1 && construction.clazz != published) {
+            env->SetObjectField(javaRuntime, CURRENT_OBJECTCLASS_FIELD_ID, construction.clazz);
+            published = construction.clazz;
+        }
+        env->SetIntField(javaRuntime, CURRENT_OBJECTID_FIELD_ID, construction.id);
+    }
+
+    Runtime* _runtime;
+    Runtime::Construction _previous;
+};
+
+namespace {
+/*
+ * A prebuilt class of the interface, used instead of the default-overriding class when the
+ * app has one, lacks the field and keeps its own behaviour. The class cache hands out one
+ * global reference per class name for the life of the process, so it is a stable key.
+ */
+void SetDefaultOverrides(Runtime* runtime, JNIEnv* env, jobject instance, jclass clazz, uint64_t defaultOverrides) {
+    auto& fields = runtime->GetDefaultOverridesFields();
+
+    jfieldID field;
+    auto found = fields.find(clazz);
+    if (found != fields.end()) {
+        field = found->second;
+    } else {
+        field = env->GetFieldID(clazz, "defaultOverrides__ns", "J");
+        if (field == nullptr) {
+            env->ExceptionClear();
+        }
+        fields.emplace(clazz, field);
+    }
+
+    if (field != nullptr) {
+        env->SetLongField(instance, field, static_cast<jlong>(defaultOverrides));
+    }
+}
+}  // namespace
+
+bool CallbackHandlers::HasImplementedInterfaces(Isolate *isolate, const Local<Object> &implementationObject) {
+    auto context = GetCreationContextOrCurrent(isolate, implementationObject);
+    Local<Value> prop;
+    if (!implementationObject->Get(context, String::NewFromUtf8Literal(isolate, "interfaces")).ToLocal(&prop) || !prop->IsArray()) {
+        return false;
+    }
+    auto interfaces = prop.As<Array>();
+    for (uint32_t i = 0, length = interfaces->Length(); i < length; i++) {
+        Local<Value> element;
+        if (interfaces->Get(context, i).ToLocal(&element) && element->IsFunction()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::string> CallbackHandlers::GetDefaultMethodNames(const std::string &interfaceName) {
+    JEnv env;
+
+    JniLocalRef className(env.NewStringUTF(Util::ConvertFromJniToCanonicalName(interfaceName).c_str()));
+    JniLocalRef names(env.CallStaticObjectMethod(RUNTIME_CLASS, GET_DEFAULT_METHOD_NAMES, (jstring) className));
+
+    std::vector<std::string> result;
+    if (names.IsNull()) {
+        return result;
+    }
+
+    jsize length = env.GetArrayLength(names);
+    for (jsize i = 0; i < length; i++) {
+        JniLocalRef name(env.GetObjectArrayElement(names, i));
+        result.push_back(ArgConverter::jstringToString((jstring) name));
+    }
+    return result;
+}
+
 bool CallbackHandlers::RegisterInstance(Isolate *isolate, const Local<Object> &jsObject,
                                         const std::string &fullClassName,
                                         const ArgsWrapper &argWrapper,
                                         const Local<Object> &implementationObject,
                                         bool isInterface,
-                                        const std::string &baseClassName) {
+                                        const std::string &baseClassName,
+                                        uint64_t defaultOverrides,
+                                        const vector<string> *contentMemberNames,
+                                        jclass *resolvedClass,
+                                        const Persistent<ObjectTemplate> *instanceTemplate,
+                                        DispatchOverrides *dispatchOverrides) {
     bool success;
 
     DEBUG_WRITE("RegisterInstance called for '%s'", fullClassName.c_str());
@@ -117,47 +233,70 @@ bool CallbackHandlers::RegisterInstance(Isolate *isolate, const Local<Object> &j
 
     JEnv env;
 
-    jclass generatedJavaClass = ResolveClass(isolate, baseClassName, fullClassName,
-                                             implementationObject,
-                                             isInterface);
+    // The default-overriding class does not depend on the implementation object, whose
+    // properties ResolveClass would otherwise read, getters included.
+    jclass generatedJavaClass = resolvedClass != nullptr ? *resolvedClass : nullptr;
+    if (generatedJavaClass == nullptr) {
+        generatedJavaClass = ResolveClass(isolate, baseClassName, fullClassName,
+                                          defaultOverrides != 0 ? Local<Object>() : implementationObject,
+                                          isInterface, contentMemberNames);
+        if (resolvedClass != nullptr) {
+            *resolvedClass = generatedJavaClass;
+        }
+    }
 
     int javaObjectID = objectManager->GenerateNewObjectID();
 
-    objectManager->Link(jsObject, javaObjectID, nullptr);
+    // Java calls into JS through an extended class's or an interface implementation's
+    // instance; a plain class constructed from JS is a plain wrapper.
+    objectManager->Link(jsObject, javaObjectID, nullptr,
+                        !implementationObject.IsEmpty() || isInterface
+                            ? ObjectManager::LinkKind::kExtended
+                            : ObjectManager::LinkKind::kPlain,
+                        instanceTemplate, dispatchOverrides);
 
     // resolve constructor
-    auto mi = MethodCache::ResolveConstructorSignature(argWrapper, fullClassName,
+    const auto &mi = MethodCache::ResolveConstructorSignature(argWrapper, fullClassName,
                                                        generatedJavaClass, isInterface);
 
-    // while the "instance" is being created, if an exception is thrown during the construction
-    // this scope will guarantee the "javaObjectID" will be set to -1 and won't have an invalid value
     jobject instance;
-    {
-        JavaObjectIdScope objIdScope(env, CURRENT_OBJECTID_FIELD_ID, runtime->GetJavaRuntime(),
-                                     javaObjectID);
+    if (mi.isInterfaceProxy) {
+        instance = env.CallObjectMethod(runtime->GetJavaRuntime(), NEW_INTERFACE_PROXY_ID,
+                                        generatedJavaClass, javaObjectID, static_cast<jlong>(defaultOverrides));
+    } else {
+        ConstructionScope construction(runtime, javaObjectID, generatedJavaClass);
 
         if (argWrapper.type == ArgType::Interface) {
             instance = env.NewObject(generatedJavaClass, mi.mid);
         } else {
             // resolve arguments before passing them on to the constructor
-//            JSToJavaConverter argConverter(isolate, argWrapper.args, mi.signature);
-            JsArgConverter argConverter(argWrapper.args, mi.signature);
+            JsArgConverter argConverter(argWrapper.args, mi.parsedSig);
             auto ctorArgs = argConverter.ToArgs();
 
             instance = env.NewObjectA(generatedJavaClass, mi.mid, ctorArgs);
         }
     }
 
-    env.CallVoidMethod(runtime->GetJavaRuntime(), MAKE_INSTANCE_STRONG_ID, instance, javaObjectID);
+    // Before any Java code but the constructor's own can see the instance.
+    // An interface proxy's handler received the mask with the instance.
+    if (defaultOverrides != 0 && instance != nullptr && !mi.isInterfaceProxy) {
+        SetDefaultOverrides(runtime, env, instance, generatedJavaClass, defaultOverrides);
+    }
 
-    AdjustAmountOfExternalAllocatedMemory(env, isolate);
+    jlong usedJavaMemory = env.CallLongMethod(runtime->GetJavaRuntime(), REGISTER_CONSTRUCTED_INSTANCE_ID,
+                                              instance, javaObjectID);
+    // While the constructor ran, an instance of the same class that Java created could take
+    // this id until the registration above replaced it; a jweak cached then names that one.
+    objectManager->ForgetCachedJavaObject(javaObjectID);
+
+    AdjustAmountOfExternalAllocatedMemory(isolate, usedJavaMemory);
 
     JniLocalRef localInstance(instance);
     success = !localInstance.IsNull();
 
     if (success) {
-        jclass instanceClass = env.FindClass(fullClassName);
-        objectManager->SetJavaClass(jsObject, instanceClass);
+        // ResolveClass returned the class cache's global ref for fullClassName.
+        objectManager->SetJavaClass(jsObject, generatedJavaClass);
     } else {
         DEBUG_WRITE_FORCE("RegisterInstance failed with null new instance class: %s",
                           fullClassName.c_str());
@@ -168,7 +307,9 @@ bool CallbackHandlers::RegisterInstance(Isolate *isolate, const Local<Object> &j
 
 jclass CallbackHandlers::ResolveClass(Isolate *isolate, const string &baseClassName,
                                       const string &fullClassName,
-                                      const Local<Object> &implementationObject, bool isInterface) {
+                                      const Local<Object> &implementationObject, bool isInterface,
+                                      const vector<string> *contentMemberNames,
+                                      bool hasExplicitName) {
     JEnv env;
     jclass globalRefToGeneratedClass = env.CheckForClassInCache(fullClassName);
 
@@ -178,7 +319,11 @@ jclass CallbackHandlers::ResolveClass(Isolate *isolate, const string &baseClassN
         JniLocalRef javaBaseClassName(env.NewStringUTF(baseClassName.c_str()));
         JniLocalRef javaFullClassName(env.NewStringUTF(fullClassName.c_str()));
 
-        jobjectArray methodOverrides = GetMethodOverrides(env, implementationObject);
+        // A content-keyed class must get the overrides the static binding generator
+        // writes for its name, which are not only the function-valued members.
+        jobjectArray methodOverrides = contentMemberNames != nullptr
+                                       ? ToJavaStringArray(env, *contentMemberNames)
+                                       : GetMethodOverrides(env, implementationObject);
 
         jobjectArray implementedInterfaces = GetImplementedInterfaces(env, implementationObject);
 
@@ -191,7 +336,8 @@ jclass CallbackHandlers::ResolveClass(Isolate *isolate, const string &baseClassN
                                                               (jstring) javaFullClassName,
                                                               methodOverrides,
                                                               implementedInterfaces,
-                                                              isInterface);
+                                                              isInterface,
+                                                              hasExplicitName);
 
         globalRefToGeneratedClass = env.InsertClassIntoCache(fullClassName, generatedClass);
 
@@ -210,16 +356,17 @@ string CallbackHandlers::ResolveClassName(Isolate *isolate, jclass &clazz) {
     return className;
 }
 
-Local<Value> CallbackHandlers::GetArrayElement(Local<Context> context, const Local<Object> &array,
+Local<Value> CallbackHandlers::GetArrayElement(Isolate *isolate, Local<Context> context,
+                                               const Local<Object> &array,
                                                uint32_t index, const string &arraySignature) {
-    return arrayElementAccessor.GetArrayElement(context, array, index, arraySignature);
+    return arrayElementAccessor.GetArrayElement(isolate, context, array, index, arraySignature);
 }
 
-void CallbackHandlers::SetArrayElement(Local<Context> context, const Local<Object> &array,
-                                       uint32_t index,
+void CallbackHandlers::SetArrayElement(Isolate *isolate, Local<Context> context,
+                                       const Local<Object> &array, uint32_t index,
                                        const string &arraySignature, Local<Value> &value) {
 
-    arrayElementAccessor.SetArrayElement(context, array, index, arraySignature, value);
+    arrayElementAccessor.SetArrayElement(isolate, context, array, index, arraySignature, value);
 }
 
 Local<Value> CallbackHandlers::GetJavaField(Isolate *isolate, const Local<Object> &caller,
@@ -230,6 +377,17 @@ Local<Value> CallbackHandlers::GetJavaField(Isolate *isolate, const Local<Object
 void CallbackHandlers::SetJavaField(Isolate *isolate, const Local<Object> &target,
                                     const Local<Value> &value, FieldCallbackData *fieldData) {
     fieldAccessor.SetJavaField(isolate, target, value, fieldData);
+}
+
+// java.lang.String is final, so an object returned through any other declared
+// type can only be a String if that type is one of String's supertypes.
+static bool CanBeJavaString(const std::string &jniReturnType) {
+    return jniReturnType == "Ljava/lang/Object;" ||
+           jniReturnType == "Ljava/lang/CharSequence;" ||
+           jniReturnType == "Ljava/lang/Comparable;" ||
+           jniReturnType == "Ljava/io/Serializable;" ||
+           jniReturnType == "Ljava/lang/constant/Constable;" ||
+           jniReturnType == "Ljava/lang/constant/ConstantDesc;";
 }
 
 void CallbackHandlers::CallJavaMethod(const Local<Object> &caller, const string &className,
@@ -243,16 +401,17 @@ void CallbackHandlers::CallJavaMethod(const Local<Object> &caller, const string 
 
     jclass clazz;
     jmethodID mid;
-    string *sig = nullptr;
-    string *returnType = nullptr;
+    const string *sig = nullptr;
+    const string *returnType = nullptr;
     auto retType = MethodReturnType::Unknown;
-    MethodCache::CacheMethodInfo mi;
+    const MethodCache::CacheMethodInfo *mi = nullptr;
 
     auto isolate = args.GetIsolate();
+    auto runtime = Runtime::GetRuntime(isolate);
 
     // The Java method may synchronously call back into JS (an overridden
     // method on the receiver) - that whole window is a JS-initiated chain.
-    JavaCallScope javaCallScope(Runtime::GetRuntime(isolate));
+    JavaCallScope javaCallScope(runtime);
 
     if ((entry != nullptr) && entry->getIsResolved()) {
         auto &entrySignature = entry->getSig();
@@ -262,7 +421,7 @@ void CallbackHandlers::CallJavaMethod(const Local<Object> &caller, const string 
             clazz = env.FindClass(className);
 
             if (clazz == nullptr) {
-                MetadataNode *callerNode = MetadataNode::GetNodeFromHandle(caller);
+                MetadataNode *callerNode = MetadataNode::GetNodeFromHandle(isolate, caller);
                 const string callerClassName = callerNode->GetName();
 
                 DEBUG_WRITE("Cannot resolve class: %s while calling method: %s callerClassName: %s",
@@ -329,19 +488,19 @@ void CallbackHandlers::CallJavaMethod(const Local<Object> &caller, const string 
 
         clazz = env.FindClass(className);
         if (clazz != nullptr) {
-            mi = MethodCache::ResolveMethodSignature(className, methodName, args, isStatic);
-            if (mi.mid == nullptr) {
+            mi = &MethodCache::ResolveMethodSignature(className, methodName, args, isStatic);
+            if (mi->mid == nullptr) {
                 DEBUG_WRITE("Cannot resolve class=%s, method=%s, isStatic=%d, isSuper=%d",
                             className.c_str(), methodName.c_str(), isStatic, isSuper);
                 return;
             }
         } else {
-            MetadataNode *callerNode = MetadataNode::GetNodeFromHandle(caller);
+            MetadataNode *callerNode = MetadataNode::GetNodeFromHandle(isolate, caller);
             const string callerClassName = callerNode->GetName();
             DEBUG_WRITE("Resolving method on caller class: %s.%s on className %s",
                         callerClassName.c_str(), methodName.c_str(), className.c_str());
-            mi = MethodCache::ResolveMethodSignature(callerClassName, methodName, args, isStatic);
-            if (mi.mid == nullptr) {
+            mi = &MethodCache::ResolveMethodSignature(callerClassName, methodName, args, isStatic);
+            if (mi->mid == nullptr) {
                 DEBUG_WRITE(
                         "Cannot resolve class=%s, method=%s, isStatic=%d, isSuper=%d, callerClass=%s",
                         className.c_str(), methodName.c_str(), isStatic, isSuper,
@@ -350,11 +509,11 @@ void CallbackHandlers::CallJavaMethod(const Local<Object> &caller, const string 
             }
         }
 
-        clazz = mi.clazz;
-        mid = mi.mid;
-        sig = &mi.signature;
-        returnType = &mi.returnType;
-        retType = mi.retType;
+        clazz = mi->clazz;
+        mid = mi->mid;
+        sig = &mi->signature;
+        returnType = &mi->returnType;
+        retType = mi->retType;
     }
 
     if (!isStatic) {
@@ -366,13 +525,10 @@ void CallbackHandlers::CallJavaMethod(const Local<Object> &caller, const string 
                     methodName.c_str());
     }
 
-//    JSToJavaConverter argConverter = (entry != nullptr && entry->isExtensionFunction)
-//                                     ? JSToJavaConverter(isolate, args, *sig, entry, caller)
-//                                     : JSToJavaConverter(isolate, args, *sig, entry);
-
+    const std::vector<std::string> *parsedSig = mi != nullptr ? &mi->parsedSig : nullptr;
     JsArgConverter argConverter = (entry != nullptr && entry->isExtensionFunction)
-                                        ? JsArgConverter(caller, args, *sig, entry)
-                                        : JsArgConverter(args, false, *sig, entry);
+                                        ? JsArgConverter(caller, args, *sig, entry, parsedSig)
+                                        : JsArgConverter(args, false, *sig, entry, parsedSig);
 
 
     if (!argConverter.IsValid()) {
@@ -384,7 +540,6 @@ void CallbackHandlers::CallJavaMethod(const Local<Object> &caller, const string 
 
     jvalue *javaArgs = argConverter.ToArgs();
 
-    auto runtime = Runtime::GetRuntimeFromIsolateData(isolate);
     auto objectManager = runtime->GetObjectManager();
 
     if (!isStatic) {
@@ -447,11 +602,7 @@ void CallbackHandlers::CallJavaMethod(const Local<Object> &caller, const string 
                 result = env.CallCharMethodA(callerJavaObject, mid, javaArgs);
             }
 
-            JniLocalRef str(env.NewString(&result, 1));
-            jboolean bol = true;
-            const char *resP = env.GetStringUTFChars(str, &bol);
-            args.GetReturnValue().Set(ArgConverter::ConvertToV8String(isolate, resP, 1));
-            env.ReleaseStringUTFChars(str, resP);
+            args.GetReturnValue().Set(ArgConverter::jcharToV8String(isolate, result));
             break;
         }
         case MethodReturnType::Short: {
@@ -552,19 +703,14 @@ void CallbackHandlers::CallJavaMethod(const Local<Object> &caller, const string 
             }
 
             if (result != nullptr) {
-                auto isString = env.IsInstanceOf(result, JAVA_LANG_STRING);
+                auto isString = (returnType == nullptr || CanBeJavaString(*returnType))
+                                && env.IsInstanceOf(result, JAVA_LANG_STRING);
 
                 Local<Value> objectResult;
                 if (isString) {
                     objectResult = ArgConverter::jstringToV8String(isolate, (jstring) result);
                 } else {
-                    jint javaObjectID = objectManager->GetOrCreateObjectId(result);
-                    objectResult = objectManager->GetJsObjectByJavaObject(javaObjectID);
-
-                    if (objectResult.IsEmpty()) {
-                        objectResult = objectManager->CreateJSWrapper(javaObjectID, *returnType,
-                                                                      result);
-                    }
+                    objectResult = objectManager->GetOrCreateJSWrapper(result);
                 }
 
                 args.GetReturnValue().Set(objectResult);
@@ -588,9 +734,9 @@ void CallbackHandlers::CallJavaMethod(const Local<Object> &caller, const string 
 //    }
 }
 
-void CallbackHandlers::AdjustAmountOfExternalAllocatedMemory(JEnv &env, Isolate *isolate) {
+void CallbackHandlers::AdjustAmountOfExternalAllocatedMemory(Isolate *isolate, int64_t usedJavaMemory) {
     auto runtime = Runtime::GetRuntime(isolate);
-    runtime->AdjustAmountOfExternalAllocatedMemory();
+    runtime->AdjustAmountOfExternalAllocatedMemory(usedJavaMemory);
     runtime->TryCallGC();
 }
 
@@ -603,15 +749,14 @@ Local<Object> CallbackHandlers::CreateJSWrapper(Isolate *isolate, jint javaObjec
 }
 
 
-jobjectArray
-CallbackHandlers::GetImplementedInterfaces(JEnv &env, const Local<Object> &implementationObject) {
+vector<string>
+CallbackHandlers::CollectImplementedInterfaceNames(Isolate *isolate, const Local<Object> &implementationObject) {
+    vector<string> interfaceNames;
     if (implementationObject.IsEmpty()) {
-        return CallbackHandlers::GetJavaStringArray(env, 0);
+        return interfaceNames;
     }
 
-    vector<jstring> interfacesToImplement;
-    auto isolate = v8::Isolate::GetCurrent();
-    auto context = implementationObject->GetCreationContext(isolate).ToLocalChecked();
+    auto context = GetCreationContextOrCurrent(isolate, implementationObject);
     Local<String> interfacesName = String::NewFromUtf8Literal(isolate, "interfaces");
     Local<Value> prop;
     if (implementationObject->Get(context, interfacesName).ToLocal(&prop) && !prop.IsEmpty() && prop->IsArray()) {
@@ -627,26 +772,95 @@ CallbackHandlers::GetImplementedInterfaces(JEnv &env, const Local<Object> &imple
             if (element->IsFunction()) {
                 auto node = MetadataNode::GetTypeMetadataName(isolate, element);
 
-                node = Util::ReplaceAll(node, std::string("/"), std::string("."));
-
-                jstring value = env.NewStringUTF(node.c_str());
-                interfacesToImplement.push_back(value);
+                interfaceNames.push_back(Util::ReplaceAll(node, std::string("/"), std::string(".")));
             }
         }
     }
 
-    int interfacesCount = interfacesToImplement.size();
+    return interfaceNames;
+}
 
-    jobjectArray implementedInterfaces = CallbackHandlers::GetJavaStringArray(env, interfacesCount);
-    for (int i = 0; i < interfacesCount; i++) {
-        env.SetObjectArrayElement(implementedInterfaces, i, interfacesToImplement[i]);
+jobjectArray
+CallbackHandlers::GetImplementedInterfaces(JEnv &env, const Local<Object> &implementationObject) {
+    return ToJavaStringArray(env, CollectImplementedInterfaceNames(v8::Isolate::GetCurrent(), implementationObject));
+}
+
+jobjectArray CallbackHandlers::ToJavaStringArray(JEnv &env, const vector<string> &values) {
+    int count = values.size();
+    jobjectArray result = CallbackHandlers::GetJavaStringArray(env, count);
+    for (int i = 0; i < count; i++) {
+        JniLocalRef value(env.NewStringUTF(values[i].c_str()));
+        env.SetObjectArrayElement(result, i, (jstring) value);
+    }
+    return result;
+}
+
+// Must select the same names as the static binding generator's
+// ContentKey.memberNames applied to the JS parser's member list.
+static bool IsContentMemberName(const string &name) {
+    if (name.empty()) {
+        return false;
+    }
+    for (size_t i = 0; i < name.size(); i++) {
+        char c = name[i];
+        bool valid = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c == '$' ||
+                     (i > 0 && c >= '0' && c <= '9');
+        if (!valid) {
+            return false;
+        }
+    }
+    return name != "constructor" && name != "super" && name != "__parent" && name != "__child";
+}
+
+vector<string>
+CallbackHandlers::CollectContentMemberNames(Isolate *isolate, const Local<Object> &implementationObject) {
+    vector<string> memberNames;
+    if (implementationObject.IsEmpty()) {
+        return memberNames;
     }
 
-    for (int i = 0; i < interfacesCount; i++) {
-        env.DeleteLocalRef(interfacesToImplement[i]);
+    auto context = GetCreationContextOrCurrent(isolate, implementationObject);
+    Local<Array> keys;
+    if (!implementationObject->GetOwnPropertyNames(context,
+                                                   static_cast<PropertyFilter>(ONLY_ENUMERABLE | SKIP_SYMBOLS),
+                                                   KeyConversionMode::kConvertToString).ToLocal(&keys)) {
+        return memberNames;
     }
 
-    return implementedInterfaces;
+    auto interfacesName = String::NewFromUtf8Literal(isolate, "interfaces");
+    auto valueName = String::NewFromUtf8Literal(isolate, "value");
+    for (uint32_t i = 0; i < keys->Length(); i++) {
+        Local<Value> key;
+        if (!keys->Get(context, i).ToLocal(&key) || !key->IsString()) {
+            continue;
+        }
+        string name = ArgConverter::ConvertToString(key.As<String>());
+        if (!IsContentMemberName(name)) {
+            continue;
+        }
+
+        // Reads the descriptor, not the property: a getter must not run here.
+        Local<Value> descriptor;
+        if (!implementationObject->GetOwnPropertyDescriptor(context, key.As<String>()).ToLocal(&descriptor) ||
+            !descriptor->IsObject()) {
+            continue;
+        }
+        Local<Value> value;
+        auto descriptorObject = descriptor.As<Object>();
+        if (!descriptorObject->HasOwnProperty(context, valueName).FromMaybe(false) ||
+            !descriptorObject->Get(context, valueName).ToLocal(&value)) {
+            continue;
+        }
+        if (value->IsArray() && key.As<String>()->StringEquals(interfacesName)) {
+            continue;
+        }
+
+        memberNames.push_back(name);
+    }
+
+    sort(memberNames.begin(), memberNames.end());
+    memberNames.erase(unique(memberNames.begin(), memberNames.end()), memberNames.end());
+    return memberNames;
 }
 
 jobjectArray
@@ -657,7 +871,7 @@ CallbackHandlers::GetMethodOverrides(JEnv &env, const Local<Object> &implementat
 
     vector<jstring> methodNames;
     auto isolate = v8::Isolate::GetCurrent();
-    auto context = implementationObject->GetCreationContext(isolate).ToLocalChecked();
+    auto context = GetCreationContextOrCurrent(isolate, implementationObject);
     auto propNames = implementationObject->GetOwnPropertyNames(context).ToLocalChecked();
     for (int i = 0; i < propNames->Length(); i++) {
         auto name = propNames->Get(context, i).ToLocalChecked().As<String>();
@@ -708,10 +922,16 @@ void CallbackHandlers::RunOnMainThreadCallback(const FunctionCallbackInfo<v8::Va
         return;
     }
 
+    std::shared_ptr<IsolateGate> gate;
+    if (auto wrapper = WorkerWrapper::FromIsolate(isolate)) {
+        gate = wrapper->Gate();
+    }
+
     {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         bool inserted;
-        std::tie(std::ignore, inserted) = cache_.try_emplace(key, isolate, callback);
+        std::tie(std::ignore, inserted) = cache_.try_emplace(key, isolate, callback,
+                                                             std::move(gate));
         NS_DCHECK(inserted && "Main thread callback ID should not be duplicated");
     }
 
@@ -723,6 +943,7 @@ void CallbackHandlers::RunOnMainThreadCallback(const FunctionCallbackInfo<v8::Va
 
 void CallbackHandlers::RunMainThreadEntry(uint64_t key) {
     Isolate *isolate;
+    std::shared_ptr<IsolateGate> gate;
     {
         std::lock_guard<std::mutex> lock(cacheMutex_);
         auto it = cache_.find(key);
@@ -730,9 +951,23 @@ void CallbackHandlers::RunMainThreadEntry(uint64_t key) {
             return;
         }
         isolate = it->second.isolate_;
+        gate = it->second.gate_;
+    }
+
+    // A worker that has started shutting down may dispose its isolate at any
+    // moment, so its callback is dropped without touching the isolate.
+    std::unique_lock<std::mutex> gateLock;
+    if (gate != nullptr) {
+        gateLock = std::unique_lock<std::mutex>(gate->mutex);
+        if (!gate->open) {
+            return;
+        }
     }
 
     v8::Locker locker(isolate);
+    if (gateLock.owns_lock()) {
+        gateLock.unlock();
+    }
     Isolate::Scope isolate_scope(isolate);
     HandleScope handle_scope(isolate);
     Local<v8::Function> cb;
@@ -755,6 +990,15 @@ void CallbackHandlers::RunMainThreadEntry(uint64_t key) {
 
     if (tc.HasCaught() &&
         !NativeScriptException::ContainUncaughtCallbackException(isolate, tc)) {
+        if (gate != nullptr) {
+            // A worker's error belongs to the worker, as if the callback had
+            // run on its own thread: its onerror, then the parent's Worker
+            // object. Thrown from here it would become a Java exception on the
+            // main thread. Under the "report" policy the containment above
+            // is the whole report: the parent never hears about the error.
+            CallWorkerScopeOnErrorHandle(isolate, tc);
+            return;
+        }
         // surfaces via the event loop's guard as a pending Java exception
         throw NativeScriptException(tc);
     }
@@ -973,9 +1217,8 @@ void CallbackHandlers::ExitMethodCallback(const v8::FunctionCallbackInfo<v8::Val
     exit(-1);
 }
 
-void CallbackHandlers::CreateGlobalCastFunctions(Isolate *isolate,
-                                                 const Local<ObjectTemplate> &globalTemplate) {
-    castFunctions.CreateGlobalCastFunctions(isolate, globalTemplate);
+bool CallbackHandlers::AddCastFunctions(Local<Context> context, Local<Object> target) {
+    return castFunctions.AddCastFunctions(context, target);
 }
 
 vector<string> CallbackHandlers::GetTypeMetadata(const string &name, int index) {
@@ -1006,42 +1249,53 @@ vector<string> CallbackHandlers::GetTypeMetadata(const string &name, int index) 
 }
 
 Local<Value> CallbackHandlers::CallJSMethod(Isolate *isolate, JNIEnv *_env,
-                                            const Local<Object> &jsObject, const string &methodName,
-                                            jobjectArray args) {
+                                            const Local<Object> &jsObject, const Local<String> &methodName,
+                                            const JavaCallArgs &args, DispatchOverrides *dispatchOverrides,
+                                            int methodNameId) {
     SET_PROFILER_FRAME();
 
     JEnv env(_env);
     Local<Value> result;
 
     auto context = Runtime::GetRuntime(isolate)->GetContext();
-    auto method = jsObject->Get(context, ArgConverter::ConvertToV8String(isolate,
-                                                                         methodName)).ToLocalChecked();
+    auto method = jsObject->Get(context, methodName).ToLocalChecked();
 
     if (method.IsEmpty() || method->IsUndefined()) {
         stringstream ss;
-        ss << "Cannot find method '" << methodName << "' implementation";
+        ss << "Cannot find method '" << ArgConverter::ConvertToString(methodName) << "' implementation";
         throw NativeScriptException(ss.str());
     } else if (!method->IsFunction()) {
         stringstream ss;
-        ss << "Property '" << methodName << "' is not a function";
+        ss << "Property '" << ArgConverter::ConvertToString(methodName) << "' is not a function";
         throw NativeScriptException(ss.str());
     } else {
         EscapableHandleScope handleScope(isolate);
 
         auto jsMethod = method.As<Function>();
-        auto jsArgs = ArgConverter::ConvertJavaArgsToJsArgs(context, args);
-        int argc = jsArgs->Length();
-
-        std::vector<Local<Value>> arguments(argc);
-        for (int i = 0; i < argc; i++) {
-            arguments[i] = jsArgs->Get(context, i).ToLocalChecked();
+#ifdef APPLICATION_IN_DEBUG
+        if (dispatchOverrides != nullptr) {
+            dispatchOverrides->Check(isolate, context, jsObject, methodName, methodNameId, jsMethod);
+        } else {
+            DispatchOverrides::CheckInstanceProperty(isolate, context, jsObject, methodName, methodNameId, jsMethod);
         }
+#endif
+        int argc = args.count;
+
+        constexpr int kInlineArgs = 16;
+        Local<Value> inlineArguments[kInlineArgs];
+        std::vector<Local<Value>> heapArguments;
+        Local<Value>* arguments = inlineArguments;
+        if (argc > kInlineArgs) {
+            heapArguments.resize(argc);
+            arguments = heapArguments.data();
+        }
+        ArgConverter::ConvertJavaArgsToJsArgs(isolate, env, args, argc, arguments);
 
         TryCatch tc(isolate);
         Local<Value> jsResult;
         {
             SET_PROFILER_FRAME();
-            jsMethod->Call(context, jsObject, argc, argc == 0 ? nullptr : arguments.data()).ToLocal(
+            jsMethod->Call(context, jsObject, argc, argc == 0 ? nullptr : arguments).ToLocal(
                     &jsResult);
         }
 
@@ -1054,7 +1308,7 @@ Local<Value> CallbackHandlers::CallJSMethod(Isolate *isolate, JNIEnv *_env,
                 jsResult = v8::Undefined(isolate);
             } else {
                 stringstream ss;
-                ss << "Calling js method " << methodName << " failed";
+                ss << "Calling js method " << ArgConverter::ConvertToString(methodName) << " failed";
                 throw NativeScriptException(tc, ss.str());
             }
         }
@@ -1074,12 +1328,7 @@ Local<Object> CallbackHandlers::FindClass(Isolate *isolate, const string &classN
         auto runtime = Runtime::GetRuntime(isolate);
         auto objectManager = runtime->GetObjectManager();
 
-        jint javaObjectID = objectManager->GetOrCreateObjectId(c);
-        clazz = objectManager->GetJsObjectByJavaObject(javaObjectID);
-
-        if (clazz.IsEmpty()) {
-            clazz = objectManager->CreateJSWrapper(javaObjectID, "Ljava/lang/Class;", c);
-        }
+        clazz = objectManager->GetOrCreateJSWrapper(c);
     }
     return clazz;
 }
@@ -1404,6 +1653,49 @@ bool ParseWorkerResourceLimits(Isolate *isolate, Local<Context> context,
 
 }  // namespace
 
+namespace {
+
+/*
+ * The constructor template InitWorkerConstructor put on the global template.
+ * A template's function is cached per context, so instantiating it again
+ * yields the very function the global was created with.
+ */
+struct WorkerConstructorState {
+    Global<FunctionTemplate> constructor;
+};
+
+}  // namespace
+
+void CallbackHandlers::InitWorkerConstructor(Isolate *isolate,
+                                             Local<ObjectTemplate> globalTemplate) {
+    Local<FunctionTemplate> workerFuncTemplate =
+            FunctionTemplate::New(isolate, CallbackHandlers::NewThreadCallback);
+    Local<ObjectTemplate> prototype = workerFuncTemplate->PrototypeTemplate();
+
+    prototype->Set(ArgConverter::ConvertToV8String(isolate, "postMessage"),
+                   FunctionTemplate::New(isolate,
+                                         CallbackHandlers::WorkerObjectPostMessageCallback));
+    prototype->Set(ArgConverter::ConvertToV8String(isolate, "terminate"),
+                   FunctionTemplate::New(isolate,
+                                         CallbackHandlers::WorkerObjectTerminateCallback));
+
+    globalTemplate->Set(ArgConverter::ConvertToV8String(isolate, "Worker"), workerFuncTemplate);
+
+    if (auto *state = RuntimeState::For<WorkerConstructorState>(isolate)) {
+        state->constructor.Reset(isolate, workerFuncTemplate);
+    }
+}
+
+MaybeLocal<Function> CallbackHandlers::WorkerConstructor(Local<Context> context) {
+    Isolate *isolate = v8::Isolate::GetCurrent();
+    auto *state = RuntimeState::For<WorkerConstructorState>(isolate);
+    if (state == nullptr || state->constructor.IsEmpty()) {
+        isolate->ThrowError("The Worker constructor is not available in this runtime");
+        return MaybeLocal<Function>();
+    }
+    return state->constructor.Get(isolate)->GetFunction(context);
+}
+
 void CallbackHandlers::NewThreadCallback(const v8::FunctionCallbackInfo<v8::Value> &args) {
     try {
         if (!args.IsConstructCall()) {
@@ -1476,7 +1768,8 @@ void CallbackHandlers::NewThreadCallback(const v8::FunctionCallbackInfo<v8::Valu
         // module loader's HTTP branch fetches it on the worker's own thread
         // under the same security gate every other remote load passes. The
         // URL is what the worker registers its entry under, so it is also what
-        // the settle gate probes — it must reach the wrapper unrewritten.
+        // the settle gate probes — it must reach the wrapper spelled, but not
+        // canonicalized or path-resolved.
         const bool isHttpEntry = ModuleInternal::IsHttpModulePath(workerPath);
 
         // Resolve tilde paths before creating the worker
@@ -1501,6 +1794,12 @@ void CallbackHandlers::NewThreadCallback(const v8::FunctionCallbackInfo<v8::Valu
             auto currentExecutingScriptName = stack->GetFrame(isolate, 0)->GetScriptName();
             auto currentExecutingScriptNameStr = ArgConverter::ConvertToString(
                     currentExecutingScriptName);
+            // A file module's script URL carries its query, whose slashes are
+            // not path syntax.
+            const std::string callerPath = FileModulePath(currentExecutingScriptNameStr);
+            if (!callerPath.empty()) {
+                currentExecutingScriptNameStr = callerPath;
+            }
             auto lastForwardSlash = currentExecutingScriptNameStr.find_last_of("/");
             if (lastForwardSlash != std::string::npos) {
                 auto callerDir = currentExecutingScriptNameStr.substr(0, lastForwardSlash + 1);
@@ -1518,7 +1817,7 @@ void CallbackHandlers::NewThreadCallback(const v8::FunctionCallbackInfo<v8::Valu
         // the entry's registry key must be what was resolved here.
         std::string entryPath;
         if (isHttpEntry) {
-            // Repaired, not canonicalized: the canonical key depends on the
+            // Spelled, not canonicalized: the canonical key depends on the
             // worker's own canonicalization vocabulary, which is installed on
             // its isolate, and both the loader and the settle gate derive it
             // there from this URL.
@@ -1732,11 +2031,12 @@ CallbackHandlers::WorkerObjectTerminateCallback(const v8::FunctionCallbackInfo<v
 
         auto wrapper = WorkerWrapper::GetById(id);
         if (wrapper != nullptr) {
+            // Only starts the wind-down. The Worker object stays rooted and
+            // the registry entry stays until the worker thread's own last act
+            // notifies the parent, so no GC can condemn a wrapper whose thread
+            // is still draining.
             wrapper->Terminate();
         }
-
-        // Reset the persistent Worker object handle and drop the registry entry
-        WorkerWrapper::ClearWorkerOnParent(id);
     } catch (NativeScriptException &ex) {
         ex.ReThrowToV8();
     } catch (std::exception e) {
@@ -1842,6 +2142,9 @@ static void ExtractTryCatchInfo(Isolate *isolate, Local<Context> context, TryCat
         }
     }
 
+    // `stack` may be an accessor. One that throws only costs the stack: caught
+    // here, its exception cannot replace the one `tc` holds.
+    TryCatch stackTc(isolate);
     Local<Value> outStackTrace = tc.StackTrace(context).FromMaybe(Local<Value>());
     if (!outStackTrace.IsEmpty()) {
         Local<String> stackTraceStr =
@@ -1898,15 +2201,20 @@ void CallbackHandlers::CallWorkerScopeOnErrorHandle(Isolate *isolate, TryCatch &
         std::string message, source, stackTrace;
         int lineno;
 
-        // will account for exceptions thrown inside the error handler
+        // A scope handler that threw replaces the error it was offered: the
+        // parent sees the handler's own error, and only that one.
         if (innerTc.HasCaught()) {
             ExtractTryCatchInfo(isolate, context, innerTc, message, source, stackTrace, lineno);
-            wrapper->PassUncaughtExceptionFromWorkerToParent(message, source, stackTrace, lineno);
+            wrapper->PassUncaughtExceptionFromWorkerToParent(message, source, stackTrace, lineno,
+                                                             innerTc.Exception());
+            return;
         }
 
-        // bubble up to the main thread's Worker object `onerror`
+        // Unhandled at the worker scope - including when there is no scope
+        // handler at all - so it becomes the parent's error event.
         ExtractTryCatchInfo(isolate, context, tc, message, source, stackTrace, lineno);
-        wrapper->PassUncaughtExceptionFromWorkerToParent(message, source, stackTrace, lineno);
+        wrapper->PassUncaughtExceptionFromWorkerToParent(message, source, stackTrace, lineno,
+                                                         tc.Exception());
     } catch (NativeScriptException &ex) {
         ex.ReThrowToV8();
     } catch (std::exception e) {
@@ -1943,9 +2251,12 @@ short CallbackHandlers::MAX_JAVA_STRING_ARRAY_LENGTH = 100;
 jclass CallbackHandlers::RUNTIME_CLASS = nullptr;
 jclass CallbackHandlers::JAVA_LANG_STRING = nullptr;
 jfieldID CallbackHandlers::CURRENT_OBJECTID_FIELD_ID = nullptr;
+jfieldID CallbackHandlers::CURRENT_OBJECTCLASS_FIELD_ID = nullptr;
 jmethodID CallbackHandlers::RESOLVE_CLASS_METHOD_ID = nullptr;
-jmethodID CallbackHandlers::MAKE_INSTANCE_STRONG_ID = nullptr;
+jmethodID CallbackHandlers::REGISTER_CONSTRUCTED_INSTANCE_ID = nullptr;
+jmethodID CallbackHandlers::NEW_INTERFACE_PROXY_ID = nullptr;
 jmethodID CallbackHandlers::GET_TYPE_METADATA = nullptr;
+jmethodID CallbackHandlers::GET_DEFAULT_METHOD_NAMES = nullptr;
 jmethodID CallbackHandlers::ENABLE_VERBOSE_LOGGING_METHOD_ID = nullptr;
 jmethodID CallbackHandlers::DISABLE_VERBOSE_LOGGING_METHOD_ID = nullptr;
 
