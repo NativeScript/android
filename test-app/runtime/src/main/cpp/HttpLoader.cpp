@@ -980,15 +980,9 @@ static bool PerformHttpFetchOnceSync(const std::string& url, int timeoutMs, bool
                 }
             }
         }
-        // A truncated read only matters when the body is what the caller
-        // needs: on a non-2xx the status alone decides the outcome, so keep
-        // the answer rather than turning it into a retryable network error.
-        if (readFailed && (!haveStatus || (status >= 200 && status < 300))) {
-            return false;
-        }
-
-        // Clear-Site-Data, now that the stream is closed. A failure here costs
-        // only the clear, never the module.
+        // Clear-Site-Data, now that the stream is closed, and whether or not
+        // the body arrived whole, as on the OkHttp transport. A failure here
+        // costs only the clear, never the module.
         if (isHttp) {
             jclass clsCache = env.FindClass("com/tns/ModuleHttpCache");
             jmethodID onResponse =
@@ -999,6 +993,13 @@ static bool PerformHttpFetchOnceSync(const std::string& url, int timeoutMs, bool
                 raw->CallStaticVoidMethod(clsCache, onResponse, conn);
             }
             raw->ExceptionClear();
+        }
+
+        // A truncated read only matters when the body is what the caller
+        // needs: on a non-2xx the status alone decides the outcome, so keep
+        // the answer rather than turning it into a retryable network error.
+        if (readFailed && (!haveStatus || (status >= 200 && status < 300))) {
+            return false;
         }
 
         jmethodID getContentType =
