@@ -547,12 +547,23 @@ public class Runtime {
         return new File(new File(config.rootDir, "cache"), name);
     }
 
-    // Below API 28 the name comes from argv[0], which the platform truncates to
-    // the size of the zygote's argument block; processes whose names differ
-    // only past that point can't be told apart there.
+    // Below API 28, ActivityThread.currentProcessName() (no hidden-API
+    // restrictions there) gives the full name. argv[0] is only the fallback:
+    // the platform truncates it to the zygote's argument block, so processes
+    // whose names differ past that point can't be told apart by it.
     private static String currentProcessName() {
         if (android.os.Build.VERSION.SDK_INT >= 28) {
             return android.app.Application.getProcessName();
+        }
+        try {
+            Object name = Class.forName("android.app.ActivityThread")
+                    .getMethod("currentProcessName")
+                    .invoke(null);
+            if (name instanceof String && !((String) name).isEmpty()) {
+                return (String) name;
+            }
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            // Fall through to argv[0].
         }
         try (java.io.FileInputStream in = new java.io.FileInputStream("/proc/self/cmdline")) {
             java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
