@@ -1,4 +1,6 @@
 #include "Runtime.h"
+#include "WrapperLifetime.h"
+#include "RuntimeGates.h"
 
 #include <console/Console.h>
 
@@ -12,6 +14,7 @@
 
 #include "AppFiles.h"
 #include "ArgConverter.h"
+#include "BenchVariant.h"
 #include "BuiltinLoader.h"
 #include "CallbackHandlers.h"
 #include "Constants.h"
@@ -98,6 +101,13 @@ void Runtime::Init(JavaVM* vm, void* reserved) {
                       NATIVE_SCRIPT_RUNTIME_VERSION,
                       NATIVE_SCRIPT_RUNTIME_COMMIT_SHA);
 
+#ifdef NS_BENCH_VARIANTS
+  InitBenchVariant();
+  // tools/perf checks this line to reject a launch that ran the wrong variant.
+  __android_log_print(ANDROID_LOG_INFO, "TNS.Runtime", "NS_BENCH_VARIANT=%d",
+                      BenchVariant());
+#endif
+
   if (Runtime::s_jvm == nullptr) {
     s_jvm = vm;
 
@@ -137,20 +147,14 @@ Runtime::Runtime(JNIEnv* env, jobject runtime, int id)
   m_runtime = env->NewGlobalRef(runtime);
   m_objectManager = new ObjectManager(m_runtime);
   m_state = std::make_unique<RuntimeState>();
+  RuntimeGates::Open(id, this);
   {
     std::lock_guard<std::mutex> lock(s_runtimeCacheMutex);
     s_id2RuntimeCache.emplace(id, this);
   }
 }
 
-Runtime* Runtime::GetRuntime(int runtimeId) {
-  // A runtime is only destroyed on its own thread, which is busy in this call,
-  // so the calling thread's own runtime needs neither the lock nor the map.
-  auto& current = s_current;
-  if (runtimeId == current.id) {
-    return current.runtime;
-  }
-
+Runtime* Runtime::GetRuntimeSlow(int runtimeId) {
   Runtime* runtime = nullptr;
   {
     std::lock_guard<std::mutex> lock(s_runtimeCacheMutex);
@@ -167,18 +171,8 @@ Runtime* Runtime::GetRuntime(int runtimeId) {
   return runtime;
 }
 
-Runtime* Runtime::GetRuntime(v8::Isolate* isolate) {
-  /*
-   * Hot path, called from V8 callbacks on the isolate's own thread. The slot
-   * is written once in PrepareV8Runtime before the isolate runs any JS, so
-   * reading it requires no lock.
-   */
-  auto runtime = TryGetRuntime(isolate);
-  if (runtime != nullptr) {
-    return runtime;
-  }
-
-  // covers the window during isolate setup before SetData has run
+Runtime* Runtime::GetRuntimeSlow(v8::Isolate* isolate) {
+  Runtime* runtime;
   {
     std::lock_guard<std::mutex> lock(s_runtimeCacheMutex);
     auto it = s_isolate2RuntimesCache.find(isolate);
@@ -194,27 +188,9 @@ Runtime* Runtime::GetRuntime(v8::Isolate* isolate) {
   return runtime;
 }
 
-Runtime* Runtime::GetRuntimeFromIsolateData(v8::Isolate* isolate) {
-  auto runtime = TryGetRuntime(isolate);
-
-  if (runtime == nullptr) {
-    stringstream ss;
-    ss << "Cannot find runtime for isolate: " << isolate;
-    throw NativeScriptException(ss.str());
-  }
-
-  return runtime;
-}
-
 ObjectManager* Runtime::GetObjectManager(v8::Isolate* isolate) {
   return GetRuntime(isolate)->GetObjectManager();
 }
-
-Isolate* Runtime::GetIsolate() const { return m_isolate; }
-
-jobject Runtime::GetJavaRuntime() const { return m_runtime; }
-
-ObjectManager* Runtime::GetObjectManager() const { return m_objectManager; }
 
 void Runtime::Init(JNIEnv* _env, jobject obj, int runtimeId, jstring filesPath,
                    jstring nativeLibDir, jboolean verboseLoggingEnabled,
@@ -263,6 +239,8 @@ void Runtime::Init(JNIEnv* env, jstring filesPath, jstring nativeLibDir,
   m_uncaughtErrorPolicy = options.uncaughtErrorPolicy == "throw"
                               ? UncaughtErrorPolicy::Throw
                               : UncaughtErrorPolicy::Report;
+  ConfigureWrapperLifetime(options.wrapperLifetimeMode, options.wrapperLifetimeScope);
+  m_objectManager->SetMultithreadedJavascript(options.multithreadedJavascript);
 
   DEBUG_WRITE("Initializing Telerik NativeScript");
 
@@ -294,10 +272,13 @@ Runtime::~Runtime() {
   }
 
   /*
-   * Idempotent backstop for the erase DestroyRuntime does: a bootstrap that
-   * failed before PrepareV8Runtime ran never reached it. The isolate entry is
-   * matched on value so it cannot evict a new runtime that reused the pointer.
+   * Idempotent backstops for the gate retirement and the erase the teardown
+   * does: a bootstrap that failed before PrepareV8Runtime ran never reached
+   * them. The gate goes first, while every member a pinned thread may read is
+   * still alive. The isolate entry is matched on value so it cannot evict a
+   * new runtime that reused the pointer.
    */
+  RuntimeGates::WaitUntilUnpinnedAndRetire(m_id);
   {
     std::lock_guard<std::mutex> lock(s_runtimeCacheMutex);
     s_id2RuntimeCache.erase(m_id);
@@ -604,9 +585,10 @@ struct CallbackMethodNames {
   std::vector<v8::Global<v8::String>> byId;
 };
 
-Local<String> GetCallbackMethodName(Isolate* isolate, JNIEnv* env,
-                                    jstring methodName, jint methodNameId) {
-  auto* names = RuntimeState::For<CallbackMethodNames>(isolate);
+Local<String> GetCallbackMethodName(Runtime* runtime, Isolate* isolate,
+                                    JNIEnv* env, jstring methodName,
+                                    jint methodNameId) {
+  auto* names = RuntimeState::For<CallbackMethodNames>(runtime);
   if (names == nullptr || methodNameId < 0) {
     return ArgConverter::jstringToInternalizedV8String(isolate, env, methodName);
   }
@@ -638,20 +620,38 @@ jobject Runtime::CallJSMethodNative(JNIEnv* _env, jobject obj,
   DEBUG_WRITE("CallJSMethodNative called javaObjectID=%d", javaObjectID);
 
   m_objectManager->FlushFinalizedBatchIfPending();
+  args.releasesAtStart = m_objectManager->ReleaseCount();
 
   // javaObjectID may be a hint read without the isolate lock; resolve it exactly when it
-  // does not name a linked wrapper.
+  // names neither a linked wrapper nor a canary that can be rebuilt.
   Local<Object> jsObject;
+  DispatchOverrides* dispatchOverrides = nullptr;
   if (javaObjectID != -1) {
-    jsObject = m_objectManager->GetLinkedJsObjectByJavaObject(javaObjectID);
+    jsObject = m_objectManager->GetLinkedJsObjectByJavaObject(javaObjectID,
+                                                              &dispatchOverrides);
   }
   if (jsObject.IsEmpty() && javaObject != nullptr) {
+    auto registeredAs = javaObjectID;
     javaObjectID = m_objectManager->FindObjectId(javaObject);
     if (javaObjectID == -1) {
+      if (registeredAs != -1) {
+        // Registered once, and Java has let go of it since (cleared its weak
+        // reference before finalizing it, or released its link). Dropped, not
+        // thrown: the caller is often a framework callback. Runtime.java
+        // defaults a primitive return.
+        __android_log_print(
+            ANDROID_LOG_WARN, "Warning",
+            "NativeScript discarding call to \"%s\": an instance of %s is no "
+            "longer registered with runtime id=%d",
+            ArgConverter::jstringToString(methodName).c_str(),
+            m_objectManager->GetClassName(javaObject).c_str(), m_id);
+        return nullptr;
+      }
       throw NativeScriptException("Cannot find object id for an instance of " +
                                   m_objectManager->GetClassName(javaObject));
     }
-    jsObject = m_objectManager->GetJsObjectByJavaObject(javaObjectID);
+    jsObject = m_objectManager->GetJsObjectByJavaObject(javaObjectID,
+                                                        &dispatchOverrides);
   }
   if (jsObject.IsEmpty()) {
     stringstream ss;
@@ -663,20 +663,14 @@ jobject Runtime::CallJSMethodNative(JNIEnv* _env, jobject obj,
     throw NativeScriptException(ss.str());
   }
 
-  if (isConstructor) {
-    DEBUG_WRITE(
-        "CallJSMethodNative: Updating linked instance with its real class");
-    jclass instanceClass = env.GetObjectClass(obj);
-    m_objectManager->SetJavaClass(jsObject, instanceClass);
-  }
-
   DEBUG_WRITE("CallJSMethodNative called jsObject=%d",
               jsObject->GetIdentityHash());
 
   auto jsMethodName =
-      GetCallbackMethodName(m_isolate, _env, methodName, methodNameId);
+      GetCallbackMethodName(this, m_isolate, _env, methodName, methodNameId);
   auto jsResult = CallbackHandlers::CallJSMethod(m_isolate, env, jsObject,
-                                                 jsMethodName, args);
+                                                 jsMethodName, args,
+                                                 dispatchOverrides, methodNameId);
 
   // Type::Null is the id of void.class: the Java caller discards the result.
   if (retType == static_cast<jint>(Type::Null)) {
@@ -712,20 +706,23 @@ void Runtime::CreateJSInstanceNative(JNIEnv* _env, jobject obj,
   m_objectManager->FlushFinalizedBatchIfPending();
   m_objectManager->RegisterStrong(javaObject, javaObjectID);
 
-  string existingClassName = ArgConverter::jstringToString(className);
-  string jniName = Util::ConvertFromCanonicalToJniName(existingClassName);
+  // Java passes javaObject.getClass().getName(), the name
+  // ObjectManager::GetClassName(javaObject) would read back through JNI.
+  string jniName = Util::ConvertFromCanonicalToJniName(
+      ArgConverter::jstringToString(className));
   Local<Object> jsInstance;
   Local<Object> implementationObject;
 
-  auto proxyClassName = m_objectManager->GetClassName(javaObject);
-  DEBUG_WRITE("createJSInstanceNative class %s", proxyClassName.c_str());
-  jsInstance = MetadataNode::CreateExtendedJSWrapper(isolate, m_objectManager,
-                                                     proxyClassName);
+  DEBUG_WRITE("createJSInstanceNative class %s", jniName.c_str());
+  const Persistent<ObjectTemplate>* instanceTemplate = nullptr;
+  DispatchOverrides* dispatchOverrides = nullptr;
+  jsInstance = MetadataNode::CreateExtendedJSWrapper(
+      isolate, m_objectManager, jniName, &instanceTemplate, &dispatchOverrides);
 
   if (jsInstance.IsEmpty()) {
     throw NativeScriptException(
         string("Failed to create JavaScript extend wrapper for class '" +
-               proxyClassName + "'"));
+               jniName + "'"));
   }
 
   implementationObject =
@@ -738,7 +735,9 @@ void Runtime::CreateJSInstanceNative(JNIEnv* _env, jobject obj,
               implementationObject->GetIdentityHash());
 
   jclass clazz = env.FindClass(jniName);
-  m_objectManager->Link(jsInstance, javaObjectID, clazz);
+  m_objectManager->Link(jsInstance, javaObjectID, clazz,
+                        ObjectManager::LinkKind::kExtended, instanceTemplate,
+                        dispatchOverrides);
 }
 
 jint Runtime::GenerateNewObjectId(JNIEnv* env, jobject obj) {
@@ -853,6 +852,7 @@ static void InitializeV8() {
   // per isolate. Runtime::Init has already read them out of the Java config.
   V8::SetFlagsFromString(Constants::V8_STARTUP_FLAGS.c_str(),
                          Constants::V8_STARTUP_FLAGS.size());
+  tns::NoteAppliedV8Flags(Constants::V8_STARTUP_FLAGS);
   // wrap the default platform so foreground tasks ride each runtime thread's
   // Java Looper instead of sitting in never-pumped libplatform queues
   Runtime::platform =
@@ -905,16 +905,18 @@ void Runtime::UnwindFailedInit() {
   /*
    * Reuses the two teardown windows rather than adding a third cleanup path.
    * Every step DestroyRuntime takes is null-tolerant, which is what makes it
-   * usable on a runtime that never finished building; the Locker is reentrant,
-   * so it does not matter whether the failure unwound past the one
-   * PrepareV8Runtime holds.
+   * usable on a runtime that never finished building. The caller must not
+   * hold the isolate's Locker: the wait for pins below would deadlock against
+   * a pinned thread waiting for it.
    */
   if (m_isolate != nullptr) {
+    NS_DCHECK(!v8::Locker::IsLocked(m_isolate));
     {
       v8::Locker locker(m_isolate);
       Isolate::Scope isolateScope(m_isolate);
       DestroyRuntime();
     }
+    RuntimeGates::WaitUntilUnpinnedAndRetire(m_id);
     m_isolate->Dispose();
     m_isolate = nullptr;
   }
@@ -992,6 +994,7 @@ Isolate* Runtime::PrepareV8Runtime(const string& filesPath,
   auto consts = new V8StringConstants::PerIsolateV8Constants(isolate);
   isolate->SetData((uint32_t)Runtime::IsolateData::RUNTIME, this);
   isolate->SetData((uint32_t)Runtime::IsolateData::CONSTANTS, consts);
+  isolate->SetData((uint32_t)Runtime::IsolateData::OBJECT_MANAGER, m_objectManager);
 
   isolate->SetCaptureStackTraceForUncaughtExceptions(true, 100,
                                                      StackTrace::kOverview);
@@ -1052,6 +1055,11 @@ Isolate* Runtime::PrepareV8Runtime(const string& filesPath,
   globalTemplate->Set(
       ArgConverter::ConvertToV8String(isolate, "__time"),
       FunctionTemplate::New(isolate, CallbackHandlers::TimeCallback));
+#ifdef NS_BENCH_VARIANTS
+  globalTemplate->Set(ArgConverter::ConvertToV8String(isolate, "__benchVariant"),
+                      v8::Integer::New(isolate, BenchVariant()),
+                      readOnlyFlags);
+#endif
 
   // queueMicrotask(callback) per spec:
   // https://developer.mozilla.org/en-US/docs/Web/API/Window/queueMicrotask
@@ -1078,11 +1086,8 @@ Isolate* Runtime::PrepareV8Runtime(const string& filesPath,
       FunctionTemplate::New(isolate,
                             CallbackHandlers::RunOnMainThreadCallback));
   FrameCallbacks::Init(isolate, globalTemplate);
-  globalTemplate->Set(ArgConverter::ConvertToV8String(isolate, "URL"),
-                      URLImpl::GetCtor(isolate));
-  globalTemplate->Set(
-      ArgConverter::ConvertToV8String(isolate, "URLSearchParams"),
-      URLSearchParamsImpl::GetCtor(isolate));
+  URLImpl::Init(isolate, globalTemplate);
+  URLSearchParamsImpl::Init(isolate, globalTemplate);
   globalTemplate->Set(ArgConverter::ConvertToV8String(isolate, "URLPattern"),
                       URLPatternImpl::GetCtor(isolate));
 
@@ -1113,28 +1118,7 @@ Isolate* Runtime::PrepareV8Runtime(const string& filesPath,
    * may be created from the main thread or from within other workers
    * (mirroring the iOS runtime).
    */
-  {
-    Local<FunctionTemplate> workerFuncTemplate =
-        FunctionTemplate::New(isolate, CallbackHandlers::NewThreadCallback);
-    Local<ObjectTemplate> prototype = workerFuncTemplate->PrototypeTemplate();
-
-    /*
-     * Attach methods from the EventTarget interface (postMessage, terminate) to
-     * the Worker object prototype
-     */
-    auto postMessageFuncTemplate = FunctionTemplate::New(
-        isolate, CallbackHandlers::WorkerObjectPostMessageCallback);
-    auto terminateWorkerFuncTemplate = FunctionTemplate::New(
-        isolate, CallbackHandlers::WorkerObjectTerminateCallback);
-
-    prototype->Set(ArgConverter::ConvertToV8String(isolate, "postMessage"),
-                   postMessageFuncTemplate);
-    prototype->Set(ArgConverter::ConvertToV8String(isolate, "terminate"),
-                   terminateWorkerFuncTemplate);
-
-    globalTemplate->Set(ArgConverter::ConvertToV8String(isolate, "Worker"),
-                        workerFuncTemplate);
-  }
+  CallbackHandlers::InitWorkerConstructor(isolate, globalTemplate);
 
   // Unhandled-promise-rejection tracker; fed by the SetPromiseRejectCallback
   // above and drained via an event-loop task once per looper turn.
@@ -1265,14 +1249,8 @@ jobject Runtime::ConvertJsValueToJavaObject(JEnv& env,
                                             int classReturnType) {
   auto context = this->GetContext();
   JsArgToArrayConverter argConverter(
-      context, value, false /*is implementation object*/, classReturnType);
-  jobject jr = argConverter.GetConvertedArg();
-  jobject javaResult = nullptr;
-  if (jr != nullptr) {
-    javaResult = env.NewLocalRef(jr);
-  }
-
-  return javaResult;
+      m_isolate, context, value, false /*is implementation object*/, classReturnType);
+  return argConverter.ReleaseConvertedArg();
 }
 
 void Runtime::SetManualInstrumentationMode(jstring mode) {
@@ -1289,6 +1267,10 @@ double Runtime::PerformanceNowMillis() {
 
 void Runtime::DestroyRuntime() {
   NS_CHECK(std::this_thread::get_id() == m_ownerThread);
+  NS_DCHECK(v8::Locker::IsLocked(m_isolate));
+  // A thread that pinned this runtime and then waited for the Locker drops
+  // its call when it finds this set.
+  m_destroyed = true;
   CrashBreadcrumbs::UnregisterRuntime(m_id);
   {
     std::lock_guard<std::mutex> lock(s_runtimeCacheMutex);
@@ -1341,18 +1323,9 @@ void Runtime::DestroyRuntime() {
   m_dispatchNativeUncaughtErrorFunc.Reset();
   // Both hold v8::Global handles to JS callbacks, so their entries must be
   // dropped here rather than in ~Runtime, which runs after Isolate::Dispose --
-  // resetting a Global then writes into a freed handle table. Doing it here
-  // also closes a window in which the main thread could take a Locker on this
-  // isolate (RunMainThreadEntry) after it had already been disposed.
+  // resetting a Global then writes into a freed handle table.
   CallbackHandlers::RemoveIsolateEntries(m_isolate);
   FrameCallbacks::RemoveIsolateEntries(m_isolate);
-
-  // The transport's process-wide state (the cache-bust marks) is shared
-  // across isolates; only the main isolate may clear it (worker teardown must
-  // not wipe the main isolate's session).
-  if (m_isMainThread) {
-    tns::CleanupHttpLoaderGlobals();
-  }
 
   // V8 does not run weak callbacks when an isolate is disposed, so anything
   // still bound to one has to be deleted explicitly, here, while the isolate
@@ -1401,13 +1374,11 @@ void Runtime::DestroyRuntime() {
   if (m_state != nullptr) {
     m_state->Clear();
   }
-}
 
-Local<Context> Runtime::GetContext() {
-  return this->m_context->Get(this->m_isolate);
+  // New pins are refused from here on; the isolate is disposed only once the
+  // threads already pinned have let go.
+  RuntimeGates::Close(m_id);
 }
-
-int Runtime::GetId() { return this->m_id; }
 
 
 JavaVM* Runtime::s_jvm = nullptr;
@@ -1423,7 +1394,7 @@ v8::Platform* Runtime::platform = nullptr;
 int Runtime::m_androidVersion = Runtime::GetAndroidVersion();
 std::shared_ptr<EventLoop> Runtime::s_mainEventLoop;
 
-thread_local Runtime::CurrentRuntime Runtime::s_current;
+constinit thread_local Runtime::CurrentRuntime Runtime::s_current;
 thread_local PendingIsolateSetup Runtime::s_pendingIsolateSetup;
 
 void Runtime::SetPendingIsolateSetup(PendingIsolateSetup setup) {

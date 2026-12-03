@@ -3,6 +3,9 @@
 // platforms.
 var appRoot = __dirname.replace(/\/tests$/, "");
 var origin = "http://127.0.0.1:" + com.tns.tests.ModuleTestServer.ensureStarted();
+// The stats route is imported as a JSON module, so each query needs its own
+// URL or the registry answers with the first count.
+var requestStatsQueries = 0;
 
 describe("HTTP ESM Loader", function () {
 
@@ -18,12 +21,8 @@ describe("HTTP ESM Loader", function () {
         }
     }
 
-    // This Jasmine's fail() throws, which inside a promise reaction surfaces as
-    // an opaque spec timeout instead of a diff. Every rejection handler below
-    // reports through a non-throwing expect for that reason.
     function reportRejection(error, done) {
-        expect("rejected: " + formatError(error)).toBe("resolved");
-        done();
+        done.fail("rejected: " + formatError(error));
     }
 
     function withTimeout(promise, ms, label) {
@@ -179,6 +178,671 @@ describe("HTTP ESM Loader", function () {
         });
     });
 
+    // A module served over HTTP resolves specifiers the way a browser does,
+    // against its own URL, and reaches the filesystem only explicitly. The
+    // bundled fixtures named by refused specifiers exist, so an implicit
+    // filesystem fallback would have loaded them.
+    describe("specifier resolution from an HTTP importer", function () {
+        useHttpTimeout();
+
+        var nsModule = require("ns:module");
+
+        afterEach(function () {
+            nsModule.configureLoader({ importMap: { imports: {} } });
+        });
+
+        function importer(base, dir) {
+            return import(base + "/esm/resolve/" + dir + "/importer.mjs");
+        }
+
+        function expectRefused(promise, done, check) {
+            promise.then(function () {
+                expect("resolved").toBe("rejected");
+                done();
+            }, function (error) {
+                check(String((error && error.message) || error));
+                done();
+            });
+        }
+
+        function rejectionMessage(promise) {
+            return promise.then(function () {
+                return "resolved";
+            }, function (error) {
+                return String((error && error.message) || error);
+            });
+        }
+
+        it("resolves ./, ../, root- and scheme-relative import() against the importer's URL",
+           function (done) {
+            var schemeRelative = origin.replace(/^https?:/, "") + "/esm/resolve/rel/scheme.mjs";
+            importer(origin, "rel/dir").then(function (mod) {
+                return Promise.all([
+                    mod.load("./sibling.mjs"),
+                    mod.load("../parent.mjs"),
+                    mod.load("/esm/resolve/rel/rooted.mjs"),
+                    mod.load(schemeRelative),
+                ]);
+            }).then(function (mods) {
+                expect(mods.map(function (m) { return m.path; })).toEqual([
+                    "/esm/resolve/rel/dir/sibling.mjs",
+                    "/esm/resolve/rel/parent.mjs",
+                    "/esm/resolve/rel/rooted.mjs",
+                    "/esm/resolve/rel/scheme.mjs",
+                ]);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("keeps an import()'s query as part of the module's identity", function (done) {
+            importer(origin, "query").then(function (mod) {
+                return Promise.all([mod.load("./target.mjs?k=1"), mod.load("./target.mjs?k=2")]);
+            }).then(function (mods) {
+                expect([mods[0].query, mods[1].query]).toEqual(["k=1", "k=2"]);
+                expect(mods[0]).not.toBe(mods[1]);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("refuses a static bare import the import map does not cover", function (done) {
+            var spec = "esm/http-importer/bare-static.mjs";
+            expectRefused(
+                import(origin + "/esm/resolve/static.mjs?spec=" + encodeURIComponent(spec)),
+                done,
+                function (message) {
+                    expect(message).toContain("\"" + spec + "\"");
+                    expect(message).toContain("not in the import map");
+                    expect(globalThis.__nsHttpImporterDiskRead_bareStatic).toBeUndefined();
+                });
+        });
+
+        it("refuses a dynamic bare import the import map does not cover", function (done) {
+            var spec = "esm/http-importer/bare-dynamic.mjs";
+            expectRefused(importer(origin, "bare").then(function (mod) {
+                return mod.load(spec);
+            }), done, function (message) {
+                expect(message).toContain("\"" + spec + "\"");
+                expect(message).toContain(origin + "/esm/resolve/bare/importer.mjs");
+                expect(message).toContain("not in the import map");
+                expect(globalThis.__nsHttpImporterDiskRead_bareDynamic).toBeUndefined();
+            });
+        });
+
+        it("refuses an app-relative ~/ import", function (done) {
+            var spec = "~/esm/http-importer/tilde.mjs";
+            expectRefused(importer(origin, "tilde").then(function (mod) {
+                return mod.load(spec);
+            }), done, function (message) {
+                expect(message).toContain("\"" + spec + "\"");
+                expect(message).toContain("\"~/\" paths are not available");
+                expect(globalThis.__nsHttpImporterDiskRead_tilde).toBeUndefined();
+            });
+        });
+
+        // The fixture is written at run time: a colon in a checked-in file
+        // name cannot be checked out on Windows.
+        describe("with a module at the app root named like an other-scheme URL", function () {
+            var spec = "x-ns-test:other-scheme.mjs";
+            var fixture = new java.io.File(appRoot + "/" + spec);
+
+            afterEach(function () {
+                if (fixture.exists()) {
+                    fixture["delete"]();
+                }
+            });
+
+            it("refuses the import() instead of reading the app root", function (done) {
+                var body = "globalThis.__nsHttpImporterDiskRead_otherScheme = true;\n" +
+                           "export const name = \"other-scheme\";\n";
+                var out = new java.io.FileOutputStream(fixture);
+                out.write(new java.lang.String(body).getBytes("UTF-8"));
+                out.close();
+                expect(fixture.exists()).toBe(true);
+                expectRefused(importer(origin, "other-scheme").then(function (mod) {
+                    return mod.load(spec);
+                }), done, function (message) {
+                    expect(message).toContain(spec);
+                    expect(globalThis.__nsHttpImporterDiskRead_otherScheme).toBeUndefined();
+                });
+            });
+        });
+
+        it("imports a builtin", function (done) {
+            importer(origin, "builtin").then(function (mod) {
+                return mod.load("ns:module");
+            }).then(function (ns) {
+                expect(ns.createRequire).toBe(nsModule.createRequire);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("imports a bundled module named by an explicit file:// URL", function (done) {
+            importer(origin, "file-url").then(function (mod) {
+                return mod.load("file:///app/esm/http-importer/file-url.mjs");
+            }).then(function (ns) {
+                expect(ns.name).toBe("file-url");
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("imports a bare specifier through its import-map entry, whatever the target",
+           function (done) {
+            nsModule.configureLoader({
+                importMap: {
+                    imports: { "ns-http-importer-mapped": "~/esm/http-importer/mapped.mjs" },
+                },
+            });
+            importer(origin, "mapped").then(function (mod) {
+                return mod.load("ns-http-importer-mapped");
+            }).then(function (ns) {
+                expect(ns.name).toBe("mapped");
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("resolves a relative import-map target against the importer's URL", function (done) {
+            nsModule.configureLoader({
+                importMap: { imports: { "ns-http-importer-relative": "./mapped-target.mjs?k=map" } },
+            });
+            Promise.all([
+                importer(origin, "map-relative").then(function (mod) {
+                    return mod.load("ns-http-importer-relative");
+                }),
+                import(origin + "/esm/resolve/static.mjs?spec=ns-http-importer-relative"),
+            ]).then(function (namespaces) {
+                expect([namespaces[0].path, namespaces[0].query])
+                    .toEqual(["/esm/resolve/map-relative/mapped-target.mjs", "k=map"]);
+                expect([namespaces[1].dep.path, namespaces[1].dep.query])
+                    .toEqual(["/esm/resolve/mapped-target.mjs", "k=map"]);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("imports a blob:nativescript URL", function (done) {
+            // The bare test realm has no Blob; createObjectURL needs an
+            // instance carrying `type`, and the loader only calls `.text()`.
+            var previousBlob = globalThis.Blob;
+            globalThis.Blob = function Blob(parts, options) {
+                this._text = (parts || []).join("");
+                this.type = (options && options.type) || "";
+            };
+            globalThis.Blob.prototype.text = function () {
+                return Promise.resolve(this._text);
+            };
+            var url = URL.createObjectURL(
+                new Blob(["export const name = 'http-importer-blob';\n"],
+                         { type: "text/javascript" }),
+                { ext: ".mjs" });
+            function cleanUp() {
+                URL.revokeObjectURL(url);
+                if (typeof previousBlob === "undefined") {
+                    delete globalThis.Blob;
+                } else {
+                    globalThis.Blob = previousBlob;
+                }
+            }
+            importer(origin, "blob").then(function (mod) {
+                return mod.load(url);
+            }).then(function (ns) {
+                cleanUp();
+                expect(ns.name).toBe("http-importer-blob");
+                done();
+            }).catch(function (error) {
+                cleanUp();
+                reportRejection(error, done);
+            });
+        });
+
+        it("stays an HTTP importer when the import map maps its own URL to a file",
+           function (done) {
+            var importerUrl = origin + "/esm/resolve/self-mapped/importer.mjs";
+            var mod;
+            import(importerUrl).then(function (loaded) {
+                mod = loaded;
+                var imports = {};
+                imports[importerUrl] = "~/esm/http-importer/self-mapped.mjs";
+                nsModule.configureLoader({ importMap: { imports: imports } });
+                return mod.load("./target.mjs?k=self");
+            }).then(function (target) {
+                expect([target.path, target.query])
+                    .toEqual(["/esm/resolve/self-mapped/target.mjs", "k=self"]);
+                return rejectionMessage(mod.load("esm/http-importer/self-mapped-bare.mjs"));
+            }).then(function (bareMessage) {
+                expect(bareMessage).toContain("not in the import map");
+                return rejectionMessage(mod.load("~/esm/http-importer/self-mapped-tilde.mjs"));
+            }).then(function (tildeMessage) {
+                expect(tildeMessage).toContain("\"~/\" paths are not available");
+                expect(globalThis.__nsHttpImporterDiskRead_selfMappedBare).toBeUndefined();
+                expect(globalThis.__nsHttpImporterDiskRead_selfMappedTilde).toBeUndefined();
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("refuses a static import of a dot-prefixed bare specifier", function (done) {
+            var spec = ".hidden/dep.mjs";
+            expectRefused(
+                import(origin + "/esm/resolve/static.mjs?spec=" + encodeURIComponent(spec)),
+                done,
+                function (message) {
+                    expect(message).toContain("\"" + spec + "\"");
+                    expect(message).toContain("not in the import map");
+                });
+        });
+
+        it("refuses a dynamic import of '.x', '.' and '..' as bare specifiers", function (done) {
+            importer(origin, "dot-bare/dir").then(function (mod) {
+                return Promise.all([".hidden/dynamic.mjs", ".", ".."].map(function (spec) {
+                    return rejectionMessage(mod.load(spec));
+                }));
+            }).then(function (messages) {
+                messages.forEach(function (message) {
+                    expect(message).toContain("not in the import map");
+                });
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        // `new URL()` and the loader share the WHATWG URL parser, so every
+        // spelling of one URL names one module.
+        it("imports one module for every spelling of its URL from import()", function (done) {
+            var importerUrl = origin + "/esm/resolve/identity/importer.mjs";
+            import(importerUrl).then(function (mod) {
+                return Promise.all([
+                    mod.load("./x.mjs?v=1"),
+                    mod.load("./sub/../x.mjs?v=1"),
+                    mod.load("/esm/resolve/identity/./x.mjs?v=1"),
+                    import(origin + "/esm/resolve/identity/x.mjs?v=1"),
+                    import(new URL("./x.mjs?v=1", importerUrl).href),
+                ]);
+            }).then(function (namespaces) {
+                expect(namespaces[0].query).toBe("v=1");
+                namespaces.forEach(function (ns) {
+                    expect(ns).toBe(namespaces[0]);
+                });
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("imports one module for every spelling of its URL from a static import", function (done) {
+            function staticImporter(spec) {
+                return import(origin + "/esm/resolve/static.mjs?spec=" + encodeURIComponent(spec));
+            }
+            Promise.all([
+                staticImporter("./identity-static/x.mjs?v=1"),
+                staticImporter("/esm/resolve/identity-static/./x.mjs?v=1"),
+                import(origin + "/esm/resolve/identity-static/x.mjs?v=1"),
+            ]).then(function (namespaces) {
+                expect(namespaces[2].query).toBe("v=1");
+                expect(namespaces[0].dep).toBe(namespaces[2]);
+                expect(namespaces[1].dep).toBe(namespaces[2]);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        // `LOCALHOST` reaches the same server as the canonical origin but is
+        // spelled the way the parser would not spell it.
+        it("keeps the importer's origin as written in the URLs it resolves", function (done) {
+            var written = origin.replace("127.0.0.1", "LOCALHOST");
+            var childUrl = written + "/esm/resolve/authority/x.mjs";
+            var direct;
+            import(childUrl).then(function (ns) {
+                direct = ns;
+                return Promise.all([
+                    importer(written, "authority").then(function (mod) {
+                        return Promise.all([
+                            mod.load("./x.mjs"),
+                            mod.load("/esm/resolve/authority/x.mjs"),
+                        ]);
+                    }),
+                    import(written + "/esm/resolve/authority/static.mjs?spec=" +
+                           encodeURIComponent("./x.mjs")),
+                    importer(origin, "authority-own").then(function (mod) {
+                        return Promise.all([
+                            mod.load(childUrl.replace(/^http:/, "")),
+                            mod.load(childUrl.replace(/^http:/, "HTTP:")),
+                        ]);
+                    }),
+                ]);
+            }).then(function (results) {
+                expect(results[0][0]).toBe(direct);
+                expect(results[0][1]).toBe(direct);
+                expect(results[1].dep).toBe(direct);
+                expect(results[2][0]).toBe(direct);
+                expect(results[2][1]).toBe(direct);
+                expect(direct.url).toBe(childUrl);
+                expect(nsModule.getLoadedModuleUrls()).toContain(childUrl);
+                nsModule.invalidateModules([childUrl]);
+                expect(nsModule.getLoadedModuleUrls()).not.toContain(childUrl);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("matches an http(s) scope the way the URL parser spells it", function (done) {
+            var base = origin + "/esm/resolve/scope-norm";
+            var scopes = {};
+            scopes[base + "/x/../dots/"] = { "ns-scope-norm": base + "/target.mjs?k=dots" };
+            scopes[base + "/m\u00f6dir/"] = { "ns-scope-norm": base + "/target.mjs?k=nonascii" };
+            // No trailing slash: still a plain prefix, here inside a segment.
+            scopes[base + "/pla"] = { "ns-scope-norm": base + "/target.mjs?k=plain" };
+            scopes[origin] = { "ns-scope-norm-origin": base + "/target.mjs?k=origin" };
+            nsModule.configureLoader({ importMap: { imports: {}, scopes: scopes } });
+            function load(dir, spec) {
+                return importer(origin, "scope-norm/" + dir).then(function (mod) {
+                    return mod.load(spec);
+                });
+            }
+            Promise.all([
+                load("dots", "ns-scope-norm"),
+                load("m\u00f6dir", "ns-scope-norm"),
+                load("plain", "ns-scope-norm"),
+                load("dots", "ns-scope-norm-origin"),
+            ]).then(function (mods) {
+                expect(mods.map(function (m) { return m.query; }))
+                    .toEqual(["k=dots", "k=nonascii", "k=plain", "k=origin"]);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("does not widen an http(s) scope whose key ends in a dot segment", function (done) {
+            var base = origin + "/esm/resolve/scope-dot-end";
+            var scopes = {};
+            scopes[base + "/sub/."] = { "ns-scope-dot-end": base + "/target.mjs?k=sub" };
+            scopes[base + "/up/a/.."] = { "ns-scope-dot-end": base + "/target.mjs?k=up" };
+            nsModule.configureLoader({ importMap: { imports: {}, scopes: scopes } });
+            function load(dir) {
+                return importer(origin, "scope-dot-end/" + dir).then(function (mod) {
+                    return mod.load("ns-scope-dot-end").then(function (m) {
+                        return m.query;
+                    }, function (error) {
+                        return String((error && error.message) || error);
+                    });
+                });
+            }
+            Promise.all([load("sub"), load("subx"), load("up"), load("upx")]).then(function (r) {
+                expect(r[0]).toBe("k=sub");
+                expect(r[1]).toContain("it is not in the import map");
+                expect(r[2]).toBe("k=up");
+                expect(r[3]).toContain("it is not in the import map");
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("keeps an http(s) scope key containing U+0000 whole", function (done) {
+            var base = origin + "/esm/resolve/nul-scope";
+            var scopes = {};
+            scopes[base + "/a\u0000/b/"] = { "ns-nul-scope": base + "/target.mjs?k=nul" };
+            nsModule.configureLoader({ importMap: { imports: {}, scopes: scopes } });
+            importer(origin, "nul-scope/a").then(function (mod) {
+                return rejectionMessage(mod.load("ns-nul-scope"));
+            }).then(function (message) {
+                expect(message).toContain("not in the import map");
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("rejects an import() whose import-map target resolves to nothing", function (done) {
+            nsModule.configureLoader({
+                importMap: {
+                    imports: {
+                        "ns-tail-a": "ns-tail-b",
+                        "ns-tail-b": "~/esm/query-map/literal.mjs",
+                    },
+                },
+            });
+            importer(origin, "tail").then(function (mod) {
+                return rejectionMessage(mod.load("ns-tail-a"));
+            }).then(function (message) {
+                expect(message).toContain("Cannot find module 'ns-tail-b'");
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("keeps the importer's origin as written when the query or fragment is empty",
+           function (done) {
+            var written = origin.replace("127.0.0.1", "LOCALHOST");
+            importer(written, "authority-empty").then(function (mod) {
+                return Promise.all([mod.load("./query.mjs?"), mod.load("./hash.mjs#")]);
+            }).then(function (mods) {
+                expect(mods[0].url).toBe(written + "/esm/resolve/authority-empty/query.mjs?");
+                expect(mods[1].url).toBe(written + "/esm/resolve/authority-empty/hash.mjs");
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("normalizes a specifier the way the WHATWG URL parser does", function (done) {
+            importer(origin, "norm").then(function (mod) {
+                return Promise.all([
+                    mod.load("/esm/resolve/norm/./a/../dots.mjs"),
+                    mod.load("../../../../../esm/resolve/norm/climb.mjs"),
+                    mod.load("./sub\\back.mjs"),
+                    mod.load(origin.replace(/^http:/, "HTTP:") + "/esm/resolve/norm/upper.mjs"),
+                ]);
+            }).then(function (mods) {
+                expect(mods.map(function (m) { return m.path; })).toEqual([
+                    "/esm/resolve/norm/dots.mjs",
+                    "/esm/resolve/norm/climb.mjs",
+                    "/esm/resolve/norm/sub/back.mjs",
+                    "/esm/resolve/norm/upper.mjs",
+                ]);
+                expect(mods[3].url).toBe(origin + "/esm/resolve/norm/upper.mjs");
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+    });
+
+    describe("an import-map entry keyed by a file module's own URL", function () {
+        useHttpTimeout();
+
+        var nsModule = require("ns:module");
+
+        afterEach(function () {
+            nsModule.configureLoader({ importMap: { imports: {} } });
+        });
+
+        // `mapKey` derives the entry key from the loaded module's own URL; the
+        // entry points at the test server.
+        function expectStaysFileImporter(dir, mapKey, done) {
+            import("~/esm/" + dir + "/local.mjs").then(function (mod) {
+                var imports = {};
+                var key = mapKey(mod.url);
+                imports[key] = origin + "/esm/resolve/" + dir + "/" +
+                               (key.charAt(key.length - 1) === "/" ? "" : "local.mjs");
+                nsModule.configureLoader({ importMap: { imports: imports } });
+                return Promise.all([
+                    mod.load("~/esm/" + dir + "/tilde-dep.mjs"),
+                    mod.load("esm/" + dir + "/bare-dep.mjs"),
+                    mod.load("./sibling.mjs"),
+                ]);
+            }).then(function (namespaces) {
+                expect(namespaces.map(function (ns) { return ns.name; })).toEqual([
+                    dir + "-tilde",
+                    dir + "-bare",
+                    dir + "-sibling",
+                ]);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        }
+
+        it("leaves an exact entry out of the module's import() resolution", function (done) {
+            expectStaysFileImporter("self-mapped-file", function (url) {
+                return url;
+            }, done);
+        });
+
+        it("leaves a prefix entry out of the module's import() resolution", function (done) {
+            expectStaysFileImporter("self-mapped-prefix", function (url) {
+                return url.substring(0, url.lastIndexOf("/") + 1);
+            }, done);
+        });
+    });
+
+    // Each row compares a static import with an import() issued from a module
+    // in the same directory. A static importer links once per process, so each
+    // one serves a single map.
+    describe("import-map lookup of a query from a file module", function () {
+        useHttpTimeout();
+
+        var nsModule = require("ns:module");
+        var dir = "~/esm/query-map/";
+
+        afterEach(function () {
+            nsModule.configureLoader({ importMap: { imports: {} } });
+        });
+
+        function settle(promise, pick) {
+            return promise.then(pick, function (error) {
+                return "rejected: " + formatError(error);
+            });
+        }
+
+        function name(ns) {
+            return ns.name;
+        }
+
+        function dynamicImport(spec) {
+            return import(dir + "importer.mjs").then(function (mod) {
+                return mod.load(spec);
+            });
+        }
+
+        // Resolves to [static import's result, import()'s result].
+        function bothForms(staticImporter, spec, pick) {
+            return Promise.all([
+                settle(import(dir + staticImporter), function (ns) {
+                    return pick(ns.dep);
+                }),
+                settle(dynamicImport(spec), pick),
+            ]);
+        }
+
+        it("looks the query up in the map for import() as for a static import", function (done) {
+            nsModule.configureLoader({
+                importMap: {
+                    imports: {
+                        "ns-query-map-pkg": dir + "stripped.mjs",
+                        "ns-query-map-pkg?x": dir + "literal.mjs",
+                    },
+                },
+            });
+            bothForms("static-importer.mjs", "ns-query-map-pkg?x", name).then(function (results) {
+                expect(results).toEqual(["literal", "literal"]);
+                done();
+            });
+        });
+
+        it("applies no entry of the query-less specifier to either form", function (done) {
+            nsModule.configureLoader({
+                importMap: { imports: { "ns-query-map-unmapped": dir + "stripped.mjs" } },
+            });
+            bothForms("static-unmapped.mjs", "ns-query-map-unmapped?x", name).then(function (results) {
+                expect(results[0]).toContain("Cannot find module 'ns-query-map-unmapped?x'");
+                expect(results[1]).toContain("Cannot find module 'ns-query-map-unmapped?x'");
+                done();
+            });
+        });
+
+        it("matches a prefix entry rather than the query-less specifier's exact entry",
+           function (done) {
+            nsModule.configureLoader({
+                importMap: {
+                    imports: {
+                        "ns-query-map-dir/": dir + "dir/",
+                        "ns-query-map-dir/sub.mjs": dir + "stripped.mjs",
+                    },
+                },
+            });
+            bothForms("static-prefix.mjs", "ns-query-map-dir/sub.mjs?x", name).then(function (results) {
+                expect(results).toEqual(["sub", "sub"]);
+                done();
+            });
+        });
+
+        it("keeps the query on a prefix entry's http(s) target", function (done) {
+            nsModule.configureLoader({
+                importMap: { imports: { "ns-query-map-http/": origin + "/esm/" } },
+            });
+            bothForms("static-http-prefix.mjs", "ns-query-map-http/query.mjs?k=pfx", function (ns) {
+                return ns.query;
+            }).then(function (results) {
+                expect(results).toEqual(["k=pfx", "k=pfx"]);
+                done();
+            });
+        });
+
+        it("applies a scope to import() as to a static import", function (done) {
+            var scopes = {};
+            scopes[appRoot + "/esm/query-map/"] = { "ns-query-map-scoped?x": dir + "literal.mjs" };
+            nsModule.configureLoader({
+                importMap: {
+                    imports: { "ns-query-map-scoped": dir + "stripped.mjs" },
+                    scopes: scopes,
+                },
+            });
+            bothForms("static-scoped.mjs", "ns-query-map-scoped?x", name).then(function (results) {
+                expect(results).toEqual(["literal", "literal"]);
+                done();
+            });
+        });
+
+        it("loads the file a relative or ~/ specifier names, whatever its query or fragment",
+           function (done) {
+            var specs = [
+                "./file.mjs?v=1",
+                "./file.mjs#frag",
+                dir + "file.mjs?v=1",
+                "./file.mjs?from=/../../nope",
+            ];
+            Promise.all([
+                settle(import(dir + "static-files.mjs"), function (ns) {
+                    return [ns.query.name, ns.fragment.name, ns.tilde.name, ns.dotsInQuery.name];
+                }),
+                Promise.all(specs.map(function (spec) {
+                    return settle(dynamicImport(spec), name);
+                })),
+            ]).then(function (results) {
+                expect(results[0]).toEqual(["file", "file", "file", "file"]);
+                expect(results[1]).toEqual(["file", "file", "file", "file"]);
+                done();
+            });
+        });
+    });
+
     describe("HTTP Fetch Integration", function () {
 
         it("settles a local dynamic import issued from a background thread", function (done) {
@@ -265,6 +929,1063 @@ describe("HTTP ESM Loader", function () {
             });
         });
 
+        // Dev servers transform cold modules on demand, and responses have
+        // been measured at 5-9 s. A 7 s module must land inside the transport
+        // timeout (30 s per attempt in debug builds) on its first request: a
+        // timeout would show as a second request, from the retry or from the
+        // synchronous fallback.
+        describe("fetch budget", function () {
+            var originalTimeout;
+            beforeEach(function () {
+                originalTimeout = jasmine.DEFAULT_TIMEOUT_INTERVAL;
+                jasmine.DEFAULT_TIMEOUT_INTERVAL = 30000;
+            });
+            afterEach(function () {
+                jasmine.DEFAULT_TIMEOUT_INTERVAL = originalTimeout;
+                require("ns:module").configureLoader({ importMap: { imports: {} } });
+            });
+
+            function statsCount(target) {
+                return import(origin + "/esm/request-stats.json?target=" +
+                              encodeURIComponent(target) + "&n=" + (++requestStatsQueries))
+                    .then(function (stats) {
+                        return stats.default.count;
+                    });
+            }
+
+            it("resolves a slow HTTP module on its first request", function (done) {
+                var target = "/esm/slow/leaf.mjs?k=direct&delayMs=7000";
+                import(origin + target).then(function (mod) {
+                    expect(mod.value).toBe(42);
+                    return statsCount(target);
+                }).then(function (count) {
+                    expect(count).toBe(1);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("resolves a slow HTTP re-export chain on one request per module", function (done) {
+                // The walk discovers the child only once the parent's 7 s
+                // response lands.
+                var parentTarget = "/esm/slow/parent.mjs?k=chain&delayMs=7000";
+                var childTarget = "/esm/slow/child.mjs?from=chain";
+                import(origin + parentTarget).then(function (mod) {
+                    expect(mod.value).toBe(42);
+                    expect(mod.parent).toBe("chain");
+                    return Promise.all([statsCount(parentTarget), statsCount(childTarget)]);
+                }).then(function (counts) {
+                    expect(counts).toEqual([1, 1]);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("waits for a slow HTTP leaf during a pumped require()", function (done) {
+                var leafTarget = "/esm/slow/req-leaf.mjs?k=req&delayMs=7000";
+                var nsModule = require("ns:module");
+                nsModule.configureLoader({
+                    importMap: {
+                        imports: { "ns-slow-leaf": origin + leafTarget },
+                    },
+                });
+                // Blocks the JS thread for the walk's 7 s fetch; the re-export
+                // at slow-mid.mjs keeps the leaf inside the pumped graph.
+                var req = nsModule.createRequire(appRoot + "/anything.js");
+                var mod = req("./esm/mixed/slow-entry.mjs");
+                expect(mod.leaf).toBe(42);
+                statsCount(leafTarget).then(function (count) {
+                    expect(count).toBe(1);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+        });
+
+        describe("worker teardown", function () {
+            var originalTimeout;
+            beforeEach(function () {
+                originalTimeout = jasmine.DEFAULT_TIMEOUT_INTERVAL;
+                jasmine.DEFAULT_TIMEOUT_INTERVAL = 30000;
+            });
+            afterEach(function () {
+                jasmine.DEFAULT_TIMEOUT_INTERVAL = originalTimeout;
+            });
+
+            it("survives HTTP module fetches that land after their worker terminated",
+               function (done) {
+                var workerDelayMs = 2000;
+                var workerCount = 5;
+                var remaining = workerCount;
+
+                // Delayed past every worker response, so by the time it
+                // settles all of them have arrived at their torn-down loaders.
+                function importOnMain() {
+                    import(origin + "/esm/slow/leaf.mjs?k=wt-main&delayMs=" + (workerDelayMs + 1000))
+                        .then(function (mod) {
+                            expect(mod.value).toBe(42);
+                            done();
+                        }).catch(function (error) {
+                            reportRejection(error, done);
+                        });
+                }
+
+                function settle(worker) {
+                    worker.terminate();
+                    if (--remaining === 0) {
+                        importOnMain();
+                    }
+                }
+
+                for (var i = 0; i < workerCount; i++) {
+                    (function (worker, k) {
+                        worker.onmessage = function () {
+                            settle(worker);
+                        };
+                        worker.onerror = function (error) {
+                            fail("worker " + k + " errored: " + formatError(error));
+                            settle(worker);
+                        };
+                        worker.postMessage(origin + "/esm/slow/leaf.mjs?k=" + k +
+                                           "&delayMs=" + workerDelayMs);
+                    })(new Worker("./httpImportTerminateWorker.js"), "wt" + i);
+                }
+            });
+        });
+
+        // Bodies of 32 KiB or more compile off the JS thread. Every module
+        // here comes from ModuleTestServer's /esm/big.mjs generator, has its
+        // own `k` (modules evaluate once per process) and asserts `bytes` so
+        // it is above that threshold by construction.
+        describe("large modules", function () {
+            var STREAMING_THRESHOLD = 32 * 1024;
+            var LINES = 1500;
+            var originalTimeout;
+            beforeEach(function () {
+                originalTimeout = jasmine.DEFAULT_TIMEOUT_INTERVAL;
+                jasmine.DEFAULT_TIMEOUT_INTERVAL = 30000;
+            });
+            afterEach(function () {
+                jasmine.DEFAULT_TIMEOUT_INTERVAL = originalTimeout;
+            });
+
+            function bigQuery(k, lines, extra) {
+                return "k=" + k + "&lines=" + lines + (extra || "");
+            }
+
+            // Process-wide counts of the paths large bodies took (debug builds).
+            function streamStats() {
+                return require("ns:module").streamedCompileStats();
+            }
+
+            function streamedSince(before) {
+                var now = streamStats();
+                return {
+                    finalized: now.finalized - before.finalized,
+                    discarded: now.discarded - before.discarded,
+                    fellBack: now.fellBack - before.fellBack,
+                    teardownWaits: now.teardownWaits - before.teardownWaits,
+                };
+            }
+
+            // `finalized` large bodies since `before`, all compiled off the JS
+            // thread.
+            function expectStreamed(before, finalized) {
+                var delta = streamedSince(before);
+                expect(delta.finalized).toBe(finalized);
+                expect(delta.discarded).toBe(0);
+                expect(delta.fellBack).toBe(0);
+            }
+
+            function requestCount(target) {
+                return import(origin + "/esm/request-stats.json?target=" +
+                              encodeURIComponent(target) + "&n=" + (++requestStatsQueries))
+                    .then(function (m) {
+                        return m.default.count;
+                    });
+            }
+
+            function bigUrl(k, lines, extra) {
+                return origin + "/esm/big.mjs?" + bigQuery(k, lines, extra);
+            }
+
+            function expectWholeBody(mod, k, lines) {
+                var total = 0;
+                for (var i = 0; i < lines; i++) {
+                    total += (i * 3 + i) % 1000;
+                }
+                expect(mod.id).toBe(k);
+                expect(mod.count).toBe(lines);
+                expect(mod.total).toBe(total);
+                expect(mod.bytes).toBeGreaterThan(STREAMING_THRESHOLD);
+                expect(globalThis.__nsBigModuleEvaluations[k]).toBe(1);
+            }
+
+            function rejectionOf(url) {
+                return import(url).then(function () {
+                    return "resolved";
+                }, function (error) {
+                    return formatError(error);
+                });
+            }
+
+            // The rejection names the module and the error position; strip the
+            // URL so a small and a large module's texts compare equal.
+            function withoutUrl(message, url) {
+                return message.split(url).join("<url>");
+            }
+
+            it("evaluates one loaded with import()", function (done) {
+                var before = streamStats();
+                import(bigUrl("big-dynamic", LINES)).then(function (mod) {
+                    expectWholeBody(mod, "big-dynamic", LINES);
+                    expectStreamed(before, 1);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("evaluates one reached through a static import", function (done) {
+                var before = streamStats();
+                var child = encodeURIComponent(bigQuery("big-static", LINES));
+                import(origin + "/esm/big-parent.mjs?k=big-static-parent&child=" + child)
+                    .then(function (mod) {
+                        expect(mod.parent).toBe("big-static-parent");
+                        expectWholeBody(mod.child, "big-static", LINES);
+                        expectStreamed(before, 1);
+                        done();
+                    }).catch(function (error) {
+                        reportRejection(error, done);
+                    });
+            });
+
+            it("evaluates one reached during a pumped require()", function () {
+                var nsModule = require("ns:module");
+                nsModule.configureLoader({
+                    importMap: {
+                        imports: { "ns-big-leaf": bigUrl("big-require", LINES) },
+                    },
+                });
+                try {
+                    var before = streamStats();
+                    var req = nsModule.createRequire(appRoot + "/anything.js");
+                    var mod = req("./esm/mixed/big-entry.mjs");
+                    expectWholeBody(mod.leaf, "big-require", LINES);
+                    expectStreamed(before, 1);
+                } finally {
+                    nsModule.configureLoader({ importMap: { imports: {} } });
+                }
+            });
+
+            it("evaluates non-ASCII string literals to the right values", function (done) {
+                var before = streamStats();
+                import(bigUrl("big-unicode", LINES, "&unicode=1")).then(function (mod) {
+                    expectWholeBody(mod, "big-unicode", LINES);
+                    expectStreamed(before, 1);
+                    var joinedLength = 0;
+                    for (var i = 0; i < LINES; i++) {
+                        joinedLength += ("café 日本語 😀 " + i).length;
+                    }
+                    expect(mod.first).toBe("café 日本語 😀 0");
+                    expect(mod.last).toBe("café 日本語 😀 " + (LINES - 1));
+                    expect(mod.joinedLength).toBe(joinedLength);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("rejects a syntax error with the text a small module produces", function (done) {
+                var smallUrl = bigUrl("small-syntax", 0, "&error=1");
+                var largeUrl = bigUrl("big-syntax", LINES, "&error=1");
+                var before = streamStats();
+                Promise.all([rejectionOf(smallUrl), rejectionOf(largeUrl)]).then(function (texts) {
+                    expectStreamed(before, 1);
+                    var position = /\(line (\d+):(\d+)\)/;
+                    var small = withoutUrl(texts[0], smallUrl);
+                    var large = withoutUrl(texts[1], largeUrl);
+                    expect(small).toContain("SyntaxError");
+                    // The error sits on the line after the filler declarations.
+                    expect(small.match(position)[1]).toBe("3");
+                    expect(large.match(position)[1]).toBe(String(LINES + 3));
+                    expect(large.replace(position, "")).toBe(small.replace(position, ""));
+                    expect(large.match(position)[2]).toBe(small.match(position)[2]);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("rejects pathologically deep nesting like a small module does", function (done) {
+                // 20 KB of brackets: below the threshold on its own, above it
+                // with the filler declarations.
+                var smallUrl = bigUrl("small-deep", 0, "&nest=10000");
+                var largeUrl = bigUrl("big-deep", 600, "&nest=10000");
+                var before = streamStats();
+                Promise.all([rejectionOf(smallUrl), rejectionOf(largeUrl)]).then(function (texts) {
+                    expectStreamed(before, 1);
+                    var position = /\s*\(line \d+:\d+\)/;
+                    var small = withoutUrl(texts[0], smallUrl).replace(position, "");
+                    var large = withoutUrl(texts[1], largeUrl).replace(position, "");
+                    expect(small).toContain("Maximum call stack size exceeded");
+                    expect(large).toBe(small);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("resolves one module for concurrent imports from several call sites",
+               function (done) {
+                var query = bigQuery("big-shared", LINES);
+                var url = origin + "/esm/big.mjs?" + query;
+                var parent = origin + "/esm/big-parent.mjs?child=" + encodeURIComponent(query) +
+                             "&k=";
+                var before = streamStats();
+                Promise.all([
+                    import(url),
+                    import(parent + "big-shared-a"),
+                    import(url),
+                    import(parent + "big-shared-b"),
+                ]).then(function (mods) {
+                    expectWholeBody(mods[0], "big-shared", LINES);
+                    expect(mods[2]).toBe(mods[0]);
+                    expect(mods[1].child).toBe(mods[0]);
+                    expect(mods[3].child).toBe(mods[0]);
+                    // Each walk that found the module unregistered fetched and
+                    // compiled it; the first to finish registered its result.
+                    var delta = streamedSince(before);
+                    expect(delta.finalized).toBe(1);
+                    expect(delta.discarded).toBeLessThan(3);
+                    expect(delta.fellBack).toBe(0);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("survives workers terminated while their large modules compile",
+               function (done) {
+                var MODULE_LINES = 40000;
+                // The sweep terminates its workers at evenly spaced points from
+                // 0 to LAST_POINT of a calibrated import's duration. The
+                // background compile occupies only part of that duration, and
+                // where it starts depends on the machine, so the points cover
+                // all of it. As many points as fit in SWEEP_BUDGET_MS, which
+                // leaves the calibration and the final import room under the
+                // spec's timeout.
+                var LAST_POINT = 1.1;
+                var MAX_STEPS = 23;
+                var SWEEP_BUDGET_MS = 25000;
+
+                function importOnMain() {
+                    var before = streamStats();
+                    import(bigUrl("big-after-workers", LINES)).then(function (mod) {
+                        expectWholeBody(mod, "big-after-workers", LINES);
+                        expectStreamed(before, 1);
+                        done();
+                    }).catch(function (error) {
+                        reportRejection(error, done);
+                    });
+                }
+
+                // Calls onFetching when the worker's import is issued and
+                // onSettled when it settles, each at most once (a worker that
+                // errors counts as settled), and onEnded once its thread has
+                // torn its runtime down.
+                function startWorker(k, onFetching, onSettled, onEnded) {
+                    var worker = new Worker("./httpImportSettleWorker.js");
+                    var fetching = false;
+                    var settled = false;
+                    function settle() {
+                        if (!settled) {
+                            settled = true;
+                            onSettled(worker);
+                        }
+                    }
+                    worker.addEventListener("nsworkerended", onEnded);
+                    worker.onmessage = function (msg) {
+                        if (msg.data === "fetching" && !fetching) {
+                            fetching = true;
+                            onFetching(worker);
+                        } else if (msg.data === "settled") {
+                            settle();
+                        }
+                    };
+                    worker.onerror = function (error) {
+                        fail("worker " + k + " errored: " + formatError(error));
+                        settle();
+                    };
+                    worker.postMessage(bigUrl(k, MODULE_LINES));
+                }
+
+                // One worker at a time, so each compile has the pool to itself
+                // as the calibration import did. A worker is terminated at its
+                // point or when it settles, whichever comes first, and the next
+                // one starts only once its thread has ended: a teardown that
+                // never finishes fails the spec by its timeout. Steps slower
+                // than calibrated end the sweep early.
+                function sweep(plan, step) {
+                    if (step === plan.steps || Date.now() - plan.startedAt > SWEEP_BUDGET_MS) {
+                        importOnMain();
+                        return;
+                    }
+                    var stopped = false;
+                    function stop(worker) {
+                        if (!stopped) {
+                            stopped = true;
+                            worker.terminate();
+                        }
+                    }
+                    startWorker("big-worker-" + step, function (worker) {
+                        setTimeout(function () {
+                            stop(worker);
+                        }, plan.durationMs * plan.spacing * step);
+                    }, stop, function () {
+                        sweep(plan, step + 1);
+                    });
+                }
+
+                var before = streamStats();
+                var createdAt = Date.now();
+                var fetchingAt = 0;
+                var settledAt = 0;
+                startWorker("big-worker-calibration", function () {
+                    fetchingAt = Date.now();
+                }, function (worker) {
+                    settledAt = Date.now();
+                    worker.terminate();
+                }, function () {
+                    if (fetchingAt === 0) {
+                        importOnMain();
+                        return;
+                    }
+                    expectStreamed(before, 1);
+                    var durationMs = settledAt - fetchingAt;
+                    // A terminated worker's teardown can wait out up to the
+                    // rest of its compile, so a step costs up to a whole
+                    // import on top of starting and ending a worker.
+                    var stepMs = (fetchingAt - createdAt) + (Date.now() - settledAt) + durationMs;
+                    var steps = Math.max(2, Math.min(MAX_STEPS,
+                                                     Math.floor(SWEEP_BUDGET_MS / stepMs)));
+                    sweep({
+                        durationMs: durationMs,
+                        steps: steps,
+                        spacing: LAST_POINT / (steps - 1),
+                        startedAt: Date.now(),
+                    }, 0);
+                });
+            }, 60000);
+
+            it("runs no JavaScript in a terminated worker's teardown while its compile finishes",
+               function (done) {
+                // Terminated mid-spin, the worker leaves a microtask pending
+                // and a small module's fetch completion queued; its teardown
+                // then waits for the large module's background compile and
+                // runs queued V8 tasks meanwhile. The microtask would import
+                // `probe`.
+                var stamp = Date.now();
+                var probeTarget = "/esm/query.mjs?drain-probe=" + stamp;
+                var before = streamStats();
+                var deadline = Date.now() + 20000;
+                var worker = new Worker("./httpImportDrainProbeWorker.js");
+                worker.addEventListener("nsworkerended", function () {
+                    expect(streamedSince(before).teardownWaits).toBe(1);
+                    // Time for a request the teardown issued to reach the server.
+                    setTimeout(function () {
+                        requestCount(probeTarget).then(function (count) {
+                            expect(count).toBe(0);
+                            done();
+                        }).catch(function (error) {
+                            reportRejection(error, done);
+                        });
+                    }, 1000);
+                });
+                worker.onerror = function (error) {
+                    fail("worker errored: " + formatError(error));
+                };
+                worker.onmessage = function (msg) {
+                    if (msg.data !== "spinning") {
+                        return;
+                    }
+                    (function terminateOnceCompiling() {
+                        if (streamStats().running > 0) {
+                            worker.terminate();
+                        } else if (Date.now() > deadline) {
+                            fail("the worker's large module never started compiling");
+                            worker.terminate();
+                        } else {
+                            setTimeout(terminateOnceCompiling, 1);
+                        }
+                    })();
+                };
+                worker.postMessage({
+                    small: origin + "/esm/query.mjs?drain-small=" + stamp,
+                    big: bigUrl("big-drain-probe", 100000),
+                    probe: origin + probeTarget,
+                });
+            }, 60000);
+        });
+
+        describe("connections and revalidation", function () {
+            useHttpTimeout();
+
+            var nsModule = require("ns:module");
+
+            // The revision route answers `Cache-Control: no-cache`, as a dev
+            // server does for source modules, and numbers each response, so a
+            // re-import answered without reaching the server would repeat
+            // revision 1.
+            it("re-imports the server's current body after invalidateModules", function (done) {
+                var url = origin + "/esm/revision.mjs?k=invalidate";
+                import(url).then(function (first) {
+                    nsModule.invalidateModules([url]);
+                    return import(url).then(function (second) {
+                        expect([first.revision, second.revision]).toEqual([1, 2]);
+                        done();
+                    });
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+        });
+
+        // package.json sets android.moduleFetchConcurrency to { "remote": 24 },
+        // so the loopback cap is the built-in default and the remote one is
+        // the app's override.
+        describe("fetch concurrency", function () {
+            useHttpTimeout();
+
+            var nsModule = require("ns:module");
+
+            it("classifies loopback hosts apart from every other host", function () {
+                [origin + "/esm/a.mjs", "http://localhost:5173/a.mjs",
+                 "http://[::1]:5173/a.mjs", "HTTP://LocalHost/a.mjs",
+                 "http://user@127.0.0.1:5173/a.mjs", "http://10.0.2.2:5173/a.mjs",
+                 "http://10.0.3.2:5173/a.mjs"].forEach(function (url) {
+                    expect(nsModule.httpFetchDiagnostics(url).hostClass).toBe("loopback");
+                });
+                ["http://10.0.2.3:5173/a.mjs", "http://192.168.1.20:5173/a.mjs",
+                 "https://esm.sh/a.mjs", "http://localhost.example.com/a.mjs",
+                 "http://127.0.0.1.example.com/a.mjs"].forEach(function (url) {
+                    expect(nsModule.httpFetchDiagnostics(url).hostClass).toBe("remote");
+                });
+            });
+
+            it("caps each host class at its default unless the app config overrides it", function () {
+                expect(nsModule.httpFetchDiagnostics(origin + "/esm/a.mjs").concurrency).toBe(6);
+                expect(nsModule.httpFetchDiagnostics("https://esm.sh/a.mjs").concurrency).toBe(24);
+            });
+
+            it("rejects a non-string URL", function () {
+                expect(function () {
+                    nsModule.httpFetchDiagnostics(42);
+                }).toThrowError(TypeError, "httpFetchDiagnostics expects a URL string");
+            });
+        });
+
+        // The test app ships OkHttp, so the loader fetches through it unless a
+        // spec forces the platform transport. Only OkHttp caches responses.
+        describe("transports", function () {
+            useHttpTimeout();
+
+            var nsModule = require("ns:module");
+            var server = com.tns.tests.ModuleTestServer;
+            var probeUrl = origin + "/esm/a.mjs";
+            // The OkHttp cache is on disk and outlives the run; the server's
+            // port usually changes per run, and this makes sure.
+            var runTag = Date.now().toString(36);
+            // Read from the APK rather than the loader, so a loader that stops
+            // detecting OkHttp fails these specs instead of skipping them.
+            var appShipsOkHttp = (function () {
+                try {
+                    java.lang.Class.forName("okhttp3.OkHttpClient");
+                    return true;
+                } catch (e) {
+                    return false;
+                }
+            })();
+            var defaultTransport = appShipsOkHttp ? "okhttp" : "platform";
+
+            function requireOkHttp() {
+                if (!appShipsOkHttp) {
+                    pending("the app does not ship OkHttp");
+                }
+            }
+
+            afterEach(function () {
+                nsModule.forcePlatformHttpTransport(false);
+            });
+
+            function requestCount(target) {
+                return import(origin + "/esm/request-stats.json?target=" +
+                              encodeURIComponent(target) + "&n=" + (++requestStatsQueries))
+                    .then(function (m) {
+                        return m.default.count;
+                    });
+            }
+
+            // Imports `target`, evicts it from the registry and imports it
+            // again; resolves to both revisions and the server's request count.
+            function importTwice(target) {
+                var url = origin + target;
+                return import(url).then(function (first) {
+                    nsModule.invalidateModules([url]);
+                    return import(url).then(function (second) {
+                        return requestCount(target).then(function (count) {
+                            return { revisions: [first.revision, second.revision], requests: count };
+                        });
+                    });
+                });
+            }
+
+            it("fetches through OkHttp exactly when the app ships it", function () {
+                expect(nsModule.httpFetchDiagnostics(probeUrl).transport).toBe(defaultTransport);
+            });
+
+            it("switches to the platform transport while forced", function () {
+                nsModule.forcePlatformHttpTransport(true);
+                expect(nsModule.httpFetchDiagnostics(probeUrl).transport).toBe("platform");
+                nsModule.forcePlatformHttpTransport(false);
+                expect(nsModule.httpFetchDiagnostics(probeUrl).transport).toBe(defaultTransport);
+            });
+
+            it("rejects a non-boolean force flag", function () {
+                expect(function () {
+                    nsModule.forcePlatformHttpTransport("yes");
+                }).toThrowError(TypeError, "forcePlatformHttpTransport expects a boolean");
+            });
+
+            ["okhttp", "platform"].forEach(function (transport) {
+                describe("over " + transport, function () {
+                    beforeEach(function () {
+                        nsModule.forcePlatformHttpTransport(transport === "platform");
+                    });
+
+                    it("fetches consecutive modules over persistent connections", function (done) {
+                        if (transport === "okhttp") {
+                            requireOkHttp();
+                        }
+                        expect(nsModule.httpFetchDiagnostics(probeUrl).transport).toBe(transport);
+                        var count = 6;
+                        var before = server.connectionCount();
+                        var chain = Promise.resolve();
+                        for (var i = 0; i < count; i++) {
+                            (function (url) {
+                                chain = chain.then(function () {
+                                    return import(url);
+                                });
+                            })(origin + "/esm/revision.mjs?k=reuse-" + transport + "-" + i);
+                        }
+                        chain.then(function () {
+                            expect(server.connectionCount() - before).not.toBeGreaterThan(1);
+                            done();
+                        }).catch(function (error) {
+                            reportRejection(error, done);
+                        });
+                    });
+
+                    it("never has more loopback fetches in flight than the loopback cap", function (done) {
+                        if (transport === "okhttp") {
+                            requireOkHttp();
+                        }
+                        expect(nsModule.httpFetchDiagnostics(probeUrl).transport).toBe(transport);
+                        var cap = nsModule.httpFetchDiagnostics(probeUrl).concurrency;
+                        var imports = [];
+                        server.resetPeakConcurrentRequests();
+                        for (var i = 0; i < cap * 2 + 2; i++) {
+                            imports.push(import(origin + "/esm/concurrency.mjs?k=cap-" + transport +
+                                                "-" + i + "&delayMs=300"));
+                        }
+                        Promise.all(imports).then(function () {
+                            var peak = server.peakConcurrentRequests();
+                            expect(peak).toBeGreaterThan(1);
+                            expect(peak).not.toBeGreaterThan(cap);
+                            done();
+                        }).catch(function (error) {
+                            reportRejection(error, done);
+                        });
+                    });
+                });
+            });
+
+            it("answers a fresh module from OkHttp's cache without a request", function (done) {
+                requireOkHttp();
+                importTwice("/esm/cached.mjs?k=okhttp-" + runTag).then(function (r) {
+                    expect(r.revisions).toEqual([1, 1]);
+                    expect(r.requests).toBe(1);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("revalidates a no-cache module with its ETag over OkHttp", function (done) {
+                requireOkHttp();
+                importTwice("/esm/etag.mjs?k=okhttp-" + runTag).then(function (r) {
+                    // The second request reached the server and got a 304, so
+                    // the stored first body was evaluated again.
+                    expect(r.revisions).toEqual([1, 1]);
+                    expect(r.requests).toBe(2);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("sends every platform-transport request to the origin, past an app's ResponseCache", function (done) {
+                nsModule.forcePlatformHttpTransport(true);
+                var appCache = android.net.http.HttpResponseCache.install(
+                    new java.io.File(java.lang.System.getProperty("java.io.tmpdir"),
+                                     "ns-spec-app-response-cache-" + runTag),
+                    1024 * 1024);
+                function uninstall() {
+                    try {
+                        appCache.delete();
+                    } catch (e) {
+                        // The spec's verdict stands either way.
+                    }
+                }
+                importTwice("/esm/cached.mjs?k=platform-" + runTag).then(function (fresh) {
+                    expect(fresh.revisions).toEqual([1, 2]);
+                    expect(fresh.requests).toBe(2);
+                    return importTwice("/esm/etag.mjs?k=platform-" + runTag);
+                }).then(function (validated) {
+                    expect(validated.revisions).toEqual([1, 2]);
+                    expect(validated.requests).toBe(2);
+                    expect(appCache.getRequestCount()).toBe(0);
+                    expect(appCache.getNetworkCount()).toBe(0);
+                    uninstall();
+                    done();
+                }).catch(function (error) {
+                    uninstall();
+                    reportRejection(error, done);
+                });
+            });
+        });
+
+        // Specs that flip the switch restore it: it is process-wide.
+        describe("HTTP cache controls", function () {
+            useHttpTimeout();
+
+            var nsModule = require("ns:module");
+            var runTag = Date.now().toString(36);
+            var appShipsOkHttp = (function () {
+                try {
+                    java.lang.Class.forName("okhttp3.OkHttpClient");
+                    return true;
+                } catch (e) {
+                    return false;
+                }
+            })();
+
+            function requireOkHttp() {
+                if (!appShipsOkHttp) {
+                    pending("the app does not ship OkHttp");
+                }
+            }
+
+            afterEach(function () {
+                nsModule.setHttpCacheEnabled(true);
+                nsModule.forcePlatformHttpTransport(false);
+            });
+
+            // The server's view of `target`: { count, cacheControl, pragma },
+            // the last two from the latest request (null when absent).
+            function requestStats(target) {
+                return import(origin + "/esm/request-stats.json?target=" +
+                              encodeURIComponent(target) + "&n=" + (++requestStatsQueries))
+                    .then(function (m) {
+                        return m.default;
+                    });
+            }
+
+            // Evicts `target` from the registry and imports it again; resolves
+            // to its revision.
+            function reimport(target) {
+                var url = origin + target;
+                nsModule.invalidateModules([url]);
+                return import(url).then(function (m) {
+                    return m.revision;
+                });
+            }
+
+            it("rejects a non-boolean switch", function () {
+                expect(function () {
+                    nsModule.setHttpCacheEnabled("no");
+                }).toThrowError(TypeError, "setHttpCacheEnabled expects a boolean");
+                expect(function () {
+                    nsModule.setHttpCacheEnabled();
+                }).toThrowError(TypeError, "setHttpCacheEnabled expects a boolean");
+            });
+
+            it("sends no cache directives while the cache is on", function (done) {
+                var target = "/esm/revision.mjs?k=directives-on-" + runTag;
+                import(origin + target).then(function () {
+                    return requestStats(target);
+                }).then(function (stats) {
+                    expect(stats.count).toBe(1);
+                    expect(stats.cacheControl).toBeNull();
+                    expect(stats.pragma).toBeNull();
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("makes the next import reach the origin after clearHttpCache()", function (done) {
+                requireOkHttp();
+                var target = "/esm/cached.mjs?k=clear-" + runTag;
+                var revisions = [];
+                import(origin + target).then(function (m) {
+                    revisions.push(m.revision);
+                    return reimport(target);
+                }).then(function (revision) {
+                    revisions.push(revision);
+                    nsModule.clearHttpCache();
+                    return reimport(target);
+                }).then(function (revision) {
+                    revisions.push(revision);
+                    // The cache still stores after a wipe.
+                    return reimport(target);
+                }).then(function (revision) {
+                    revisions.push(revision);
+                    return requestStats(target);
+                }).then(function (stats) {
+                    expect(revisions).toEqual([1, 1, 2, 2]);
+                    expect(stats.count).toBe(2);
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            it("reaches the origin every time and stores nothing while off", function (done) {
+                requireOkHttp();
+                var target = "/esm/cached.mjs?k=off-" + runTag;
+                var revisions = [];
+                nsModule.setHttpCacheEnabled(false);
+                import(origin + target).then(function (m) {
+                    revisions.push(m.revision);
+                    return reimport(target);
+                }).then(function (revision) {
+                    revisions.push(revision);
+                    return requestStats(target);
+                }).then(function (stats) {
+                    expect(stats.count).toBe(2);
+                    expect(stats.cacheControl).toBe("no-cache");
+                    expect(stats.pragma).toBe("no-cache");
+                    // Nothing was stored while off, so the next fetch with
+                    // the cache back on reaches the origin too.
+                    nsModule.setHttpCacheEnabled(true);
+                    return reimport(target);
+                }).then(function (revision) {
+                    revisions.push(revision);
+                    return requestStats(target);
+                }).then(function (stats) {
+                    expect(revisions).toEqual([1, 2, 3]);
+                    expect(stats.count).toBe(3);
+                    expect(stats.cacheControl).toBeNull();
+                    expect(stats.pragma).toBeNull();
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            // The platform transport has no cache; a cache on the way may.
+            it("sends no-cache directives while off, over the platform transport", function (done) {
+                nsModule.forcePlatformHttpTransport(true);
+                nsModule.setHttpCacheEnabled(false);
+                var target = "/esm/cached.mjs?k=off-platform-" + runTag;
+                import(origin + target).then(function () {
+                    return requestStats(target);
+                }).then(function (stats) {
+                    expect(stats.count).toBe(1);
+                    expect(stats.cacheControl).toBe("no-cache");
+                    expect(stats.pragma).toBe("no-cache");
+                    done();
+                }).catch(function (error) {
+                    reportRejection(error, done);
+                });
+            });
+
+            describe("Clear-Site-Data", function () {
+                var localhostOrigin = origin.replace("127.0.0.1", "localhost");
+
+                function reimportFrom(base, target) {
+                    var url = base + target;
+                    nsModule.invalidateModules([url]);
+                    return import(url);
+                }
+
+                // Caches `kept` from another origin and `cleared` from the
+                // carrier's, imports the carrier, then re-imports all three:
+                // only `cleared` and the carrier reach the server again.
+                function expectCarrierClearsItsOrigin(kept, cleared, carrier, done) {
+                    Promise.all([import(localhostOrigin + kept), import(origin + cleared)]).then(function () {
+                        return import(origin + carrier);
+                    }).then(function () {
+                        return reimportFrom(origin, cleared);
+                    }).then(function () {
+                        return reimportFrom(localhostOrigin, kept);
+                    }).then(function () {
+                        return reimportFrom(origin, carrier);
+                    }).then(function () {
+                        return Promise.all([requestStats(cleared), requestStats(kept),
+                                            requestStats(carrier)]);
+                    }).then(function (stats) {
+                        expect(stats[0].count).toBe(2);
+                        expect(stats[1].count).toBe(1);
+                        expect(stats[2].count).toBe(2);
+                        done();
+                    }).catch(function (error) {
+                        reportRejection(error, done);
+                    });
+                }
+
+                ['"cache"', '"*"'].forEach(function (types) {
+                    it("with " + types + " clears its origin's entries and its own", function (done) {
+                        requireOkHttp();
+                        var tag = runTag + "-" + (types === '"*"' ? "star" : "cache");
+                        expectCarrierClearsItsOrigin("/esm/cached.mjs?k=csd-other-origin-" + tag,
+                                                     "/esm/cached.mjs?k=csd-same-origin-" + tag,
+                                                     "/esm/clear-site-data.mjs?k=csd-" + tag +
+                                                     "&types=" + encodeURIComponent(types),
+                                                     done);
+                    });
+                });
+
+                // OkHttp keeps a raw | in a query, which java.net.URI rejects.
+                it("matches origins of URLs with a raw | in the query", function (done) {
+                    requireOkHttp();
+                    var tag = runTag + "-pipe";
+                    expectCarrierClearsItsOrigin("/esm/cached.mjs?k=csd-pipe-other-origin|" + tag,
+                                                 "/esm/cached.mjs?k=csd-pipe-same-origin|" + tag,
+                                                 "/esm/clear-site-data.mjs?k=csd-pipe|" + tag,
+                                                 done);
+                });
+
+                it("ignores an unquoted type", function (done) {
+                    requireOkHttp();
+                    var target = "/esm/cached.mjs?k=csd-unquoted-" + runTag;
+                    import(origin + target).then(function () {
+                        return import(origin + "/esm/clear-site-data.mjs?k=csd-unquoted-" + runTag +
+                                      "&types=cache");
+                    }).then(function () {
+                        return reimport(target);
+                    }).then(function () {
+                        return requestStats(target);
+                    }).then(function (stats) {
+                        expect(stats.count).toBe(1);
+                        done();
+                    }).catch(function (error) {
+                        reportRejection(error, done);
+                    });
+                });
+
+                it("is honoured on a platform-transport response", function (done) {
+                    requireOkHttp();
+                    var target = "/esm/cached.mjs?k=csd-platform-" + runTag;
+                    import(origin + target).then(function () {
+                        nsModule.forcePlatformHttpTransport(true);
+                        return import(origin + "/esm/clear-site-data.mjs?k=csd-platform-" + runTag);
+                    }).then(function () {
+                        nsModule.forcePlatformHttpTransport(false);
+                        return reimport(target);
+                    }).then(function () {
+                        return requestStats(target);
+                    }).then(function (stats) {
+                        expect(stats.count).toBe(2);
+                        done();
+                    }).catch(function (error) {
+                        reportRejection(error, done);
+                    });
+                });
+            });
+
+            describe("in workers", function () {
+                // Sends `request` (see httpCacheWorker.js) to a new worker and
+                // settles with its answer, terminating the worker.
+                function askWorker(request) {
+                    return new Promise(function (resolve, reject) {
+                        var worker = new Worker("./httpCacheWorker.js");
+                        worker.onmessage = function (msg) {
+                            worker.terminate();
+                            if (msg.data.ok) {
+                                resolve();
+                            } else {
+                                reject(new Error("in the worker: " + msg.data.error));
+                            }
+                        };
+                        worker.onerror = function (error) {
+                            worker.terminate();
+                            reject(error);
+                        };
+                        worker.postMessage(request);
+                    });
+                }
+
+                function importInWorker(url) {
+                    return askWorker({ import: url });
+                }
+
+                it("share the main isolate's cache", function (done) {
+                    requireOkHttp();
+                    var target = "/esm/cached.mjs?k=worker-shared-" + runTag;
+                    import(origin + target).then(function () {
+                        return importInWorker(origin + target);
+                    }).then(function () {
+                        return requestStats(target);
+                    }).then(function (stats) {
+                        expect(stats.count).toBe(1);
+                        done();
+                    }).catch(function (error) {
+                        reportRejection(error, done);
+                    });
+                });
+
+                it("turn the switch off for the main isolate too", function (done) {
+                    var target = "/esm/cached.mjs?k=worker-switch-" + runTag;
+                    import(origin + target).then(function () {
+                        return askWorker({ setHttpCacheEnabled: false });
+                    }).then(function () {
+                        return reimport(target);
+                    }).then(function () {
+                        return requestStats(target);
+                    }).then(function (stats) {
+                        expect(stats.count).toBe(2);
+                        expect(stats.cacheControl).toBe("no-cache");
+                        expect(stats.pragma).toBe("no-cache");
+                        done();
+                    }).catch(function (error) {
+                        reportRejection(error, done);
+                    });
+                });
+
+                it("see the switch the main isolate turned off", function (done) {
+                    var target = "/esm/cached.mjs?k=worker-off-" + runTag;
+                    import(origin + target).then(function () {
+                        nsModule.setHttpCacheEnabled(false);
+                        return importInWorker(origin + target);
+                    }).then(function () {
+                        return requestStats(target);
+                    }).then(function (stats) {
+                        expect(stats.count).toBe(2);
+                        expect(stats.cacheControl).toBe("no-cache");
+                        expect(stats.pragma).toBe("no-cache");
+                        done();
+                    }).catch(function (error) {
+                        reportRejection(error, done);
+                    });
+                });
+            });
+        });
+
         // Each present configureLoader section replaces its state wholesale, so
         // an empty array is explicit policy — "nothing is volatile any more" —
         // not a no-op.
@@ -345,6 +2066,53 @@ describe("HTTP ESM Loader", function () {
                 expect(function () {
                     setMap({ imports: { "pkg": 42 } });
                 }).toThrowError(TypeError, /must be a string/);
+            });
+
+            it("rejects a target containing U+0000 and keeps the previous map", function (done) {
+                setMap({ imports: { "ns-nul-prev": "~/esm/query-map/stripped.mjs" } });
+                expect(function () {
+                    setMap({
+                        imports: {
+                            "ns-nul-target": "~/esm/query-map/literal.mjs\u0000/../../x.mjs",
+                        },
+                    });
+                }).toThrowError(TypeError,
+                                "configureLoader: imports: the target for 'ns-nul-target' " +
+                                "must not contain U+0000");
+                import("ns-nul-prev").then(function (ns) {
+                    expect(ns.name).toBe("stripped");
+                    done();
+                }).catch(function (error) {
+                    expect("rejected: " + formatError(error)).toBe("resolved");
+                    done();
+                });
+            });
+
+            it("matches a specifier key containing U+0000 whole", function (done) {
+                setMap({ imports: { "ns-nul-key\u0000x": "~/esm/query-map/literal.mjs" } });
+                import("ns-nul-key").then(function () {
+                    expect("resolved").toBe("rejected");
+                    done();
+                }, function (error) {
+                    expect(String((error && error.message) || error)).toContain("Cannot find module");
+                    done();
+                });
+            });
+
+            it("rejects a key, target or scope key with a lone surrogate as not a string",
+               function () {
+                var scopes = {};
+                scopes["/a\uD800/"] = { "pkg": "~/esm/query-map/literal.mjs" };
+                expect(function () {
+                    setMap({ imports: { "pkg\uD800": "~/esm/query-map/literal.mjs" } });
+                }).toThrowError(TypeError, "configureLoader: imports: every key must be a string");
+                expect(function () {
+                    setMap({ imports: { "pkg": "~/esm/query-map/literal\uDC00.mjs" } });
+                }).toThrowError(TypeError,
+                                "configureLoader: imports: the target for 'pkg' must be a string");
+                expect(function () {
+                    setMap({ imports: {}, scopes: scopes });
+                }).toThrowError(TypeError, "configureLoader: scopes: every scope key must be a string");
             });
 
             it("rejects a non-object scope map", function () {
@@ -975,6 +2743,279 @@ describe("HTTP ESM Loader", function () {
                 .catch(function (error) {
                     reportRejection(error, done);
                 });
+        });
+    });
+
+    // The spelling of these URLs is what dev tooling compares module URLs
+    // against, so it must survive every route into the loader byte for byte.
+    describe("module URLs in the shapes dev tooling emits", function () {
+        useHttpTimeout();
+
+        var nsModule = require("ns:module");
+
+        afterEach(function () {
+            nsModule.configureLoader({ importMap: { imports: {} } });
+        });
+
+        // Each module reports the request target the server saw and its own
+        // import.meta.url.
+        function expectSpelledAsWritten(ns, url) {
+            var target = url.slice(url.indexOf("/", url.indexOf("://") + 3));
+            var q = target.indexOf("?");
+            expect(ns.url).toBe(url);
+            expect(ns.path).toBe(q < 0 ? target : target.slice(0, q));
+            expect(ns.query).toBe(q < 0 ? "" : target.slice(q + 1));
+            expect(nsModule.getLoadedModuleUrls()).toContain(url);
+        }
+
+        function expectEvicted(urls) {
+            nsModule.invalidateModules(urls);
+            var loaded = nsModule.getLoadedModuleUrls();
+            urls.forEach(function (url) {
+                expect(loaded).not.toContain(url);
+            });
+        }
+
+        it("keeps them as written when a file module imports them", function (done) {
+            var written = origin.replace("127.0.0.1", "LOCALHOST");
+            var base = origin + "/esm/resolve/tooling-direct";
+            var urls = [
+                base + "/ns/m/src/app.ts?v=abc",
+                base + "/ns/core/index.js",
+                base + "/ns/node/x",
+                base + "/ns/m/node_modules/pkg/index.js",
+                base + "/ns/asm?path=%2Fsrc%2FApp.vue&mode=inline",
+                base + "/ns/asm?path=/src/App.vue&mode=inline",
+                base + "/ns/sfc/src/App.vue?vue&type=script",
+                base + "/ns/m/q.js?b=2&a=1",
+                base + "/@ng/component?c=x&t=1",
+                base + "/@id/__x00__virtual:thing",
+                base + "/@fs/Users/me/proj/x.ts",
+                written + "/esm/resolve/tooling-direct/ns/m/upper.js?v=1",
+            ];
+            Promise.all(urls.map(function (url) {
+                return import(url);
+            })).then(function (namespaces) {
+                namespaces.forEach(function (ns, i) {
+                    expectSpelledAsWritten(ns, urls[i]);
+                });
+                expectEvicted(urls);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("keeps them as written when an import-map entry targets them", function (done) {
+            var written = origin.replace("127.0.0.1", "LOCALHOST");
+            var base = origin + "/esm/resolve/tooling-mapped";
+            var dynamicUrl = base + "/ns/m/src/dynamic.ts?v=abc";
+            var staticUrl = base + "/ns/asm?path=%2Fsrc%2FApp.vue&mode=inline";
+            var upperUrl = written + "/esm/resolve/tooling-mapped/ns/m/upper.js?b=2&a=1";
+            nsModule.configureLoader({
+                importMap: {
+                    imports: {
+                        "ns-tooling-url-dynamic": dynamicUrl,
+                        "ns-tooling-url-static": staticUrl,
+                        "ns-tooling-url-upper": upperUrl,
+                    },
+                },
+            });
+            Promise.all([
+                import("ns-tooling-url-dynamic"),
+                import("~/esm/tooling-url/static-importer.mjs"),
+                import("ns-tooling-url-upper"),
+            ]).then(function (namespaces) {
+                expectSpelledAsWritten(namespaces[0], dynamicUrl);
+                expectSpelledAsWritten(namespaces[1].dep, staticUrl);
+                expectSpelledAsWritten(namespaces[2], upperUrl);
+                expectEvicted([dynamicUrl, staticUrl, upperUrl]);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+    });
+
+    describe("absolute http(s) URLs from a file module", function () {
+        useHttpTimeout();
+
+        var nsModule = require("ns:module");
+
+        afterEach(function () {
+            nsModule.configureLoader({ importMap: { imports: {} } });
+        });
+
+        it("are spelled by the URL parser, keeping the authority as written", function (done) {
+            var hostport = origin.replace(/^http:\/\//, "");
+            var base = origin + "/esm/resolve/file-abs";
+            nsModule.configureLoader({
+                importMap: { imports: { "ns-file-abs-mapped": base + "/mapped/../mapped.mjs" } },
+            });
+            Promise.all([
+                import("HTTP://" + hostport + "/esm/resolve/file-abs/upper.mjs"),
+                import("http:/" + hostport + "/esm/resolve/file-abs/collapsed.mjs?k=1"),
+                import(base + "/sub/../dots.mjs"),
+                import(base + "/m\u00f6dule.mjs"),
+                import("ns-file-abs-mapped"),
+            ]).then(function (mods) {
+                expect(mods.map(function (m) { return m.url; })).toEqual([
+                    base + "/upper.mjs",
+                    base + "/collapsed.mjs?k=1",
+                    base + "/dots.mjs",
+                    base + "/m%C3%B6dule.mjs",
+                    base + "/mapped.mjs",
+                ]);
+                expect(mods.map(function (m) { return m.path + "?" + m.query; })).toEqual([
+                    "/esm/resolve/file-abs/upper.mjs?",
+                    "/esm/resolve/file-abs/collapsed.mjs?k=1",
+                    "/esm/resolve/file-abs/dots.mjs?",
+                    "/esm/resolve/file-abs/m%C3%B6dule.mjs?",
+                    "/esm/resolve/file-abs/mapped.mjs?",
+                ]);
+                nsModule.invalidateModules(["HTTP://" + hostport + "/esm/resolve/file-abs/upper.mjs"]);
+                expect(nsModule.getLoadedModuleUrls()).not.toContain(base + "/upper.mjs");
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("are not unwrapped from a file:// URL", function (done) {
+            var target = "/esm/resolve/file-abs/wrapped.mjs";
+            import("file://" + origin + target).then(function () {
+                expect("resolved").toBe("rejected");
+            }, function (error) {
+                expect(String((error && error.message) || error)).toContain("Cannot find module");
+            }).then(function () {
+                return import(origin + "/esm/request-stats.json?target=" +
+                              encodeURIComponent(target) + "&n=" + (++requestStatsQueries));
+            }).then(function (stats) {
+                expect(stats.default.count).toBe(0);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("are refused by require() whatever their scheme's case", function () {
+            ["http://h/x.js", "HTTP://h/x.js"].forEach(function (url) {
+                var message = "";
+                try {
+                    require(url);
+                } catch (e) {
+                    message = String((e && e.message) || e);
+                }
+                expect(message).toContain("require() of URL module is not supported: " + url);
+            });
+        });
+    });
+
+    // Path and URL APIs read a specifier as a C string, so everything after a
+    // U+0000 would be dropped and a different module loaded. A browser would
+    // percent-encode it against an http(s) base; the loader refuses it from
+    // every importer alike.
+    describe("module specifiers containing U+0000", function () {
+        useHttpTimeout();
+
+        var rule = "a module specifier must not contain U+0000";
+
+        function rejectionOf(promise) {
+            return promise.then(function () {
+                return null;
+            }, function (e) {
+                return e;
+            });
+        }
+
+        function ruleMessage(shown) {
+            return "Cannot resolve module specifier \"" + shown + "\": " + rule;
+        }
+
+        function expectRuleError(e, shown) {
+            expect(e instanceof Error).toBe(true);
+            expect(String((e && e.message) || e)).toBe(ruleMessage(shown));
+        }
+
+        // A static import that fails to link is reported inside the loader's
+        // instantiation-failure wrapper, which ends with the resolver's error.
+        function expectLinkRuleError(e, shown) {
+            expect(e instanceof Error).toBe(true);
+            var message = String((e && e.message) || e);
+            var expected = ruleMessage(shown);
+            expect(message.slice(-expected.length)).toBe(expected);
+        }
+
+        function requestCount(target) {
+            return import(origin + "/esm/request-stats.json?target=" +
+                          encodeURIComponent(target) + "&n=" + (++requestStatsQueries)).then(function (m) {
+                return m.default.count;
+            });
+        }
+
+        it("fail a static import from a file module, loading nothing", function (done) {
+            rejectionOf(import("~/esm/nul-specifier/static-importer.mjs")).then(function (e) {
+                expectLinkRuleError(e, "./decoy-static.mjs\\u0000junk");
+                expect(globalThis.__nsNulDecoyStaticEvaluated).toBeUndefined();
+                done();
+            });
+        });
+
+        it("reject an import() from a file module, loading nothing", function (done) {
+            import("~/esm/nul-specifier/dynamic-importer.mjs").then(function (mod) {
+                return Promise.all([
+                    rejectionOf(mod.load("./decoy-dynamic.mjs\u0000junk")),
+                    rejectionOf(mod.load("./decoy-dynamic.mjs?v=1\u0000junk")),
+                ]);
+            }).then(function (errors) {
+                expectRuleError(errors[0], "./decoy-dynamic.mjs\\u0000junk");
+                expectRuleError(errors[1], "./decoy-dynamic.mjs?v=1\\u0000junk");
+                expect(globalThis.__nsNulDecoyDynamicEvaluated).toBeUndefined();
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("names the specifier with U+0000 spelled as \\u0000", function (done) {
+            rejectionOf(import("ns-nul-named\u0000tail")).then(function (e) {
+                expectRuleError(e, "ns-nul-named\\u0000tail");
+                done();
+            });
+        });
+
+        it("rejects an import() from an HTTP module without fetching anything", function (done) {
+            withTimeout(import(origin + "/esm/resolve/nul-dynamic/importer.mjs").then(function (mod) {
+                return rejectionOf(mod.load("./target.mjs\u0000junk"));
+            }).then(function (e) {
+                expectRuleError(e, "./target.mjs\\u0000junk");
+                return Promise.all([
+                    requestCount("/esm/resolve/nul-dynamic/target.mjs"),
+                    requestCount("/esm/resolve/nul-dynamic/target.mjs%00junk"),
+                ]);
+            }), 10000, "nul-dynamic").then(function (counts) {
+                expect(counts).toEqual([0, 0]);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("fails a static import from an HTTP module without fetching anything", function (done) {
+            var spec = "./nul-static/target.mjs\u0000junk";
+            withTimeout(rejectionOf(import(origin + "/esm/resolve/static.mjs?spec=" +
+                                           encodeURIComponent(spec))).then(function (e) {
+                expectLinkRuleError(e, "./nul-static/target.mjs\\u0000junk");
+                return Promise.all([
+                    requestCount("/esm/resolve/nul-static/target.mjs"),
+                    requestCount("/esm/resolve/nul-static/target.mjs%00junk"),
+                ]);
+            }), 10000, "nul-static").then(function (counts) {
+                expect(counts).toEqual([0, 0]);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
         });
     });
 });

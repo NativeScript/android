@@ -26,6 +26,8 @@ struct JavaCallArgs {
     // Set once every argument has a JS value, so each object Java registered for this
     // call (FreshArg) has a wrapper and nothing is left to release if the call fails.
     mutable bool converted = false;
+    // ObjectManager::ReleaseCount() before any JS ran for this call.
+    mutable uint64_t releasesAtStart = 0;
 
     // Set in an object argument's packed value when Java registered the object for this
     // call; the low half is then its exact id and the next 31 bits its class index.
@@ -68,6 +70,17 @@ class ArgConverter {
         inline static v8::Local<v8::String> jcharToV8String(v8::Isolate* isolate, jchar value) {
                 auto v8String = ConvertToV8String(isolate, &value, 1);
                 return v8String;
+        }
+
+        // The Java char for a JS string: its first UTF-16 code unit, or U+0000 for an
+        // empty string. A character outside the BMP yields its high surrogate.
+        inline static jchar ToJavaChar(v8::Isolate* isolate, const v8::Local<v8::String>& value) {
+                if (value->Length() == 0) {
+                        return 0;
+                }
+                uint16_t unit;
+                value->WriteV2(isolate, 0, 1, &unit);
+                return static_cast<jchar>(unit);
         }
 
         // For property keys: an internalized key skips the string-table insert a
@@ -143,9 +156,8 @@ class ArgConverter {
 
     static std::u16string ConvertToUtf16String(const v8::Local<v8::String>& s);
 
-        inline static jstring ConvertToJavaString(const v8::Local<v8::Value>& jsValue) {
+        inline static jstring ConvertToJavaString(v8::Isolate* isolate, const v8::Local<v8::Value>& jsValue) {
                 JEnv env;
-                auto isolate = v8::Isolate::GetCurrent();
                 v8::Local<v8::String> str;
                 if (jsValue->IsString()) {
                         str = jsValue.As<v8::String>();

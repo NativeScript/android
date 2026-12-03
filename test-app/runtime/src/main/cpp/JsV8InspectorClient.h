@@ -29,7 +29,9 @@ class JsV8InspectorClient : V8InspectorClient, v8_inspector::V8Inspector::Channe
         void init();
         void connect(jobject connection);
         void scheduleBreak();
-        void disconnect();
+        // `closingSocket` null tears down whatever frontend is connected;
+        // otherwise only that websocket's, if it is still the connected one.
+        void disconnect(jobject closingSocket = nullptr);
         void dispatchMessage(const std::string& message);
 
         // Any thread. Rewrites source map urls and writes to the frontend
@@ -48,11 +50,18 @@ class JsV8InspectorClient : V8InspectorClient, v8_inspector::V8Inspector::Channe
         void UnregisterWorkerTarget(int workerId);
         void SchedulePauseInWorker(int workerId);
 
-        // Runs on the websocket read thread. Returns true when the message was
-        // handled there (response, possibly empty when replies were already
-        // sent or none is needed, goes back to the socket); false routes the
-        // message through the normal main-thread dispatch queue.
-        bool handleMessageOnSocketThread(const std::string& message, std::string& response);
+        // Runs on the websocket read thread of `socket`, the websocket the
+        // message arrived on. Returns true when the message was handled there
+        // (response, possibly empty when replies were already sent or none is
+        // needed, goes back to the socket); false routes the message through
+        // the normal main-thread dispatch queue.
+        bool handleMessageOnSocketThread(const std::string& message, jobject socket,
+                                         std::string& response);
+
+        // On `socket`'s read thread, once it closed or failed: ends what that
+        // frontend held. Takes only connectionMutex_, so it never waits for a
+        // paused or busy isolate.
+        void SocketClosed(jobject socket);
 
         void registerModules();
 
@@ -73,6 +82,12 @@ class JsV8InspectorClient : V8InspectorClient, v8_inspector::V8Inspector::Channe
 
         static bool inspectorIsConnected() {
             return JsV8InspectorClient::GetInstance()->isConnected_;
+        }
+
+        // As inspectorIsConnected, without creating the client.
+        static bool IsConnected() {
+            JsV8InspectorClient* client = GetInstanceIfCreated();
+            return client != nullptr && client->isConnected_;
         }
 
         static std::map<std::string, v8::Persistent<v8::Object>*> Domains;
@@ -114,6 +129,12 @@ class JsV8InspectorClient : V8InspectorClient, v8_inspector::V8Inspector::Channe
 
         void RouteToWorker(const std::string& sessionId, const std::string& method,
                            long long msgId, const std::string& message);
+
+        // The runtime's effect of Network.clearBrowserCache and
+        // Network.setCacheDisabled on the HTTP module cache (HttpLoader.h).
+        // Socket thread. The clear returns the error message when it failed.
+        std::optional<std::string> ClearModuleHttpCacheFromInspector();
+        void SetCacheDisabledBy(jobject socket, bool cacheDisabled);
         void AnnounceWorkerTargets();
 
         std::map<std::string, WorkerTarget> workerTargets_;
@@ -153,6 +174,12 @@ class JsV8InspectorClient : V8InspectorClient, v8_inspector::V8Inspector::Channe
         // memory location with the bitfields above, which the main thread
         // writes.
         std::atomic<bool> isConnected_;
+        // Global refs to the websockets whose frontend has the HTTP module cache
+        // disabled, each holding one AddModuleHttpCacheInspectorDisable count
+        // until it re-enables it or its socket closes. A replaced frontend's
+        // socket can outlive connection_, so this is not tied to it. Guarded by
+        // connectionMutex_.
+        std::vector<jobject> cacheDisabledBy_;
 
 
     // {N} specific helpers
@@ -160,7 +187,8 @@ class JsV8InspectorClient : V8InspectorClient, v8_inspector::V8Inspector::Channe
                                    v8::Local<v8::Function> domainMethodFunc,
                                    const v8::Local<v8::Object>& arg,
                                    v8::Local<v8::Object>& domainDebugger,
-                                   v8::Local<v8::Value>& result);
+                                   v8::Local<v8::Value>& result,
+                                   std::optional<std::string>& thrownMessage);
     std::string GetReturnMessageFromDomainHandlerResult(const v8::Local<v8::Value>& result, const v8::Local<v8::Value>& requestId);
 };
 }

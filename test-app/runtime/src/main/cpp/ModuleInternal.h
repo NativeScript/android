@@ -125,9 +125,12 @@ class ModuleInternal {
          * and the result is empty; a NativeScriptException is thrown instead when the
          * file does not exist, cannot be read, or the compile could not be set up.
          * This is the resolver's file loader: the resolver must only ever hand V8 a
-         * compiled module — evaluation order belongs to V8.
+         * compiled module — evaluation order belongs to V8. `query` is the module
+         * key's query: it is part of the reported URL (script origin,
+         * import.meta.url), never of the file read or of the code cache's name.
          */
-        static v8::MaybeLocal<v8::Module> CompileFileEsModule(v8::Isolate* isolate, const std::string& path);
+        static v8::MaybeLocal<v8::Module> CompileFileEsModule(v8::Isolate* isolate, const std::string& path,
+                                                              const std::string& query = std::string());
 
         /*
          * The entry module's still-pending evaluation promise, or empty when
@@ -216,10 +219,13 @@ class ModuleInternal {
          * The options ride along as trailing arguments to the require factory, so
          * nothing about them is ambient — and they are resolved once at mint time,
          * never per require() call.
+         *
+         * Empty when minting was interrupted - the isolate is terminating - in
+         * which case nothing is cached and the termination is left pending.
          */
-        v8::Local<v8::Function> GetRequireFunction(v8::Isolate* isolate,
-                                                   const std::string& dirName,
-                                                   const ModuleEvaluationOptions& options);
+        v8::MaybeLocal<v8::Function> GetRequireFunction(v8::Isolate* isolate,
+                                                        const std::string& dirName,
+                                                        const ModuleEvaluationOptions& options);
 
         ModulePathKind GetModulePathKind(const std::string& path);
 

@@ -386,6 +386,12 @@ task copyReadme(type: Copy) {
     into "$DIST_PATH"
 }
 
+task copyTypes(type: Copy) {
+    from "$rootDir/types"
+    include "*.d.ts"
+    into "$DIST_PATH/types"
+}
+
 task createNpmPackage(type: Exec) {
     doFirst {
         workingDir "$DIST_PATH"
@@ -422,7 +428,8 @@ copyProjectTemplate.dependsOn(verifyJsParserPackage)
 copyPackageJson.dependsOn(copyProjectTemplate)
 setPackageVersionInPackageJsonFile.dependsOn(copyPackageJson)
 copyReadme.dependsOn(setPackageVersionInPackageJsonFile)
-createNpmPackage.dependsOn(copyReadme)
+copyTypes.dependsOn(copyReadme)
+createNpmPackage.dependsOn(copyTypes)
 
 task createPackage {
     println "CCache version: " + getCCacheVersion()
@@ -454,6 +461,17 @@ task runSbgTests (type: Exec, dependsOn: 'runAstTests') {
     }
 }
 
+task runMetadataGeneratorTests (type: Exec) {
+    doFirst {
+        workingDir "$TEST_APP_PATH"
+        if (isWinOs) {
+            commandLine "cmd", "/c", "gradlew", ":android-metadata-generator:test", "--warning-mode", "all"
+        } else {
+            commandLine "./gradlew", ":android-metadata-generator:test", "--warning-mode", "all"
+        }
+    }
+}
+
 def getRunTestsBuildArguments = { taskName ->
     def arguments = []
     if (isWinOs) {
@@ -480,6 +498,15 @@ def getRunTestsBuildArguments = { taskName ->
     }
     if (selectedAbis != null) {
         arguments.add("-Pabis=${selectedAbis}")
+    }
+    if (project.hasProperty("narrowMetadataFields")) {
+        arguments.add("-PnarrowMetadataFields")
+    }
+    if (project.hasProperty("useContentBindings")) {
+        arguments.add("-PuseContentBindings=${project.property('useContentBindings')}")
+    }
+    if (project.hasProperty("skipSbgAppClasses")) {
+        arguments.add("-PskipSbgAppClasses=${project.property('skipSbgAppClasses')}")
     }
     arguments += ["--warning-mode", "all"]
     return arguments

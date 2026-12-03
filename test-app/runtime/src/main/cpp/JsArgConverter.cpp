@@ -89,25 +89,33 @@ namespace {
     }
 }
 
+void JsArgConverter::SetTokens(const string &methodSignature, MetadataEntry *entry,
+                               const std::vector<std::string> *parsedSignature) {
+    if (parsedSignature != nullptr) {
+        m_tokens = parsedSignature;
+    } else if ((entry != nullptr) && (entry->getIsResolved())) {
+        if (entry->parsedSig.empty()) {
+            JniSignatureParser parser(methodSignature);
+            entry->parsedSig = parser.Parse();
+        }
+        m_tokens = &entry->parsedSig;
+    } else {
+        JniSignatureParser parser(methodSignature);
+        m_ownedTokens = parser.Parse();
+    }
+}
+
 JsArgConverter::JsArgConverter(const Local<Object> &caller,
                                const v8::FunctionCallbackInfo<Value> &args,
-                               const string &methodSignature, MetadataEntry *entry)
+                               const string &methodSignature, MetadataEntry *entry,
+                               const std::vector<std::string> *parsedSignature)
         : m_isolate(args.GetIsolate()), m_isValid(true),
           m_error(Error()) {
     int v8ProvidedArgumentsLength = args.Length();
     m_argsLen = 1 + v8ProvidedArgumentsLength;
 
     if (m_argsLen > 0) {
-        if ((entry != nullptr) && (entry->getIsResolved())) {
-            if (entry->parsedSig.empty()) {
-                JniSignatureParser parser(methodSignature);
-                entry->parsedSig = parser.Parse();
-            }
-            m_tokens = &entry->parsedSig;
-        } else {
-            JniSignatureParser parser(methodSignature);
-            m_ownedTokens = parser.Parse();
-        }
+        SetTokens(methodSignature, entry, parsedSignature);
 
         m_isValid = ConvertArg(caller, 0);
 
@@ -127,22 +135,14 @@ JsArgConverter::JsArgConverter(const Local<Object> &caller,
 
 JsArgConverter::JsArgConverter(const v8::FunctionCallbackInfo<Value> &args,
                                bool hasImplementationObject, const string &methodSignature,
-                               MetadataEntry *entry)
+                               MetadataEntry *entry,
+                               const std::vector<std::string> *parsedSignature)
         : m_isolate(args.GetIsolate()), m_isValid(true),
           m_error(Error()) {
     m_argsLen = !hasImplementationObject ? args.Length() : args.Length() - 1;
 
     if (m_argsLen > 0) {
-        if ((entry != nullptr) && (entry->getIsResolved())) {
-            if (entry->parsedSig.empty()) {
-                JniSignatureParser parser(methodSignature);
-                entry->parsedSig = parser.Parse();
-            }
-            m_tokens = &entry->parsedSig;
-        } else {
-            JniSignatureParser parser(methodSignature);
-            m_ownedTokens = parser.Parse();
-        }
+        SetTokens(methodSignature, entry, parsedSignature);
 
         for (int i = 0; i < m_argsLen; i++) {
             m_isValid = ConvertArg(args[i], i);
@@ -155,15 +155,10 @@ JsArgConverter::JsArgConverter(const v8::FunctionCallbackInfo<Value> &args,
 }
 
 JsArgConverter::JsArgConverter(const v8::FunctionCallbackInfo<Value> &args,
-                               const string &methodSignature)
+                               const std::vector<std::string> &parsedSignature)
         : m_isolate(args.GetIsolate()), m_isValid(true),
-          m_error(Error()) {
+          m_tokens(&parsedSignature), m_error(Error()) {
     m_argsLen = args.Length();
-
-    if (m_argsLen > 0) {
-        JniSignatureParser parser(methodSignature);
-        m_ownedTokens = parser.Parse();
-    }
 
     for (int i = 0; i < m_argsLen; i++) {
         m_isValid = ConvertArg(args[i], i);
@@ -246,7 +241,8 @@ JniLocalRef JsArgConverter::GetOrLinkJavaBuffer(ObjectManager *objectManager, co
 bool JsArgConverter::ConvertArg(const Local<Value> &jsArg, int index) {
     bool success = false;
 
-    char buff[1024] = "";
+    char buff[1024];
+    buff[0] = '\0';
 
     const auto &typeSignature = m_tokens->at(index);
 
@@ -320,29 +316,25 @@ bool JsArgConverter::ConvertArg(const Local<Value> &jsArg, int index) {
         auto context = m_isolate->GetCurrentContext();
         auto jsObject = arg->ToObject(context).ToLocalChecked();
 
-        auto castType = NumericCasts::GetCastType(m_isolate, jsObject);
+        // Cast markers and the null sentinel are only put on plain objects, never on a
+        // Java wrapper (an object with the runtime's internal fields).
+        bool isWrapper = ObjectManager::HasMetadataField(jsObject);
+        auto castType = isWrapper ? CastType::None : NumericCasts::GetCastType(m_isolate, jsObject);
 
         Local<Value> castValue;
         JniLocalRef obj;
 
-        auto runtime = Runtime::GetRuntime(m_isolate);
-        auto objectManager = runtime->GetObjectManager();
-
-        JEnv env;
-
         switch (castType) {
             case CastType::Char:
-                castValue = NumericCasts::GetCastValue(jsObject);
+                castValue = NumericCasts::GetCastValue(m_isolate, jsObject);
                 if (castValue->IsString()) {
-                    string value = ArgConverter::ConvertToString(
-                            castValue->ToString(context).ToLocalChecked());
-                    m_args[index].c = (jchar) value[0];
+                    m_args[index].c = ArgConverter::ToJavaChar(m_isolate, castValue.As<String>());
                     success = true;
                 }
                 break;
 
             case CastType::Byte:
-                castValue = NumericCasts::GetCastValue(jsObject);
+                castValue = NumericCasts::GetCastValue(m_isolate, jsObject);
                 if (castValue->IsString()) {
                     string strValue = ArgConverter::ConvertToString(
                             castValue->ToString(context).ToLocalChecked());
@@ -357,7 +349,7 @@ bool JsArgConverter::ConvertArg(const Local<Value> &jsArg, int index) {
                 break;
 
             case CastType::Short:
-                castValue = NumericCasts::GetCastValue(jsObject);
+                castValue = NumericCasts::GetCastValue(m_isolate, jsObject);
                 if (castValue->IsString()) {
                     string strValue = ArgConverter::ConvertToString(
                             castValue->ToString(context).ToLocalChecked());
@@ -372,7 +364,7 @@ bool JsArgConverter::ConvertArg(const Local<Value> &jsArg, int index) {
                 break;
 
             case CastType::Long:
-                castValue = NumericCasts::GetCastValue(jsObject);
+                castValue = NumericCasts::GetCastValue(m_isolate, jsObject);
                 if (castValue->IsString()) {
                     string strValue = ArgConverter::ConvertToString(
                             castValue->ToString(context).ToLocalChecked());
@@ -387,7 +379,7 @@ bool JsArgConverter::ConvertArg(const Local<Value> &jsArg, int index) {
                 break;
 
             case CastType::Float:
-                castValue = NumericCasts::GetCastValue(jsObject);
+                castValue = NumericCasts::GetCastValue(m_isolate, jsObject);
                 if (castValue->IsNumber()) {
                     double floatArg = castValue->ToNumber(context).ToLocalChecked()->NumberValue(
                             context).ToChecked();
@@ -397,7 +389,7 @@ bool JsArgConverter::ConvertArg(const Local<Value> &jsArg, int index) {
                 break;
 
             case CastType::Double:
-                castValue = NumericCasts::GetCastValue(jsObject);
+                castValue = NumericCasts::GetCastValue(m_isolate, jsObject);
                 if (castValue->IsNumber()) {
                     double doubleArg = castValue->ToNumber(context).ToLocalChecked()->NumberValue(
                             context).ToChecked();
@@ -418,12 +410,17 @@ bool JsArgConverter::ConvertArg(const Local<Value> &jsArg, int index) {
                     break;
                 }
 
+                if (m_objectManager == nullptr) {
+                    m_objectManager = Runtime::GetRuntime(m_isolate)->GetObjectManager();
+                }
                 obj = IsArrayBufferLike(jsObject)
-                      ? GetOrLinkJavaBuffer(objectManager, jsObject)
-                      : objectManager->GetJavaObjectByJsObject(jsObject);
+                      ? GetOrLinkJavaBuffer(m_objectManager, jsObject)
+                      : m_objectManager->GetJavaObjectByJsObject(jsObject);
 
-                V8GetPrivateValue(m_isolate, jsObject, V8StringConstants::GetNullNodePrivate(m_isolate),
-                                  castValue);
+                if (!isWrapper) {
+                    V8GetPrivateValue(m_isolate, jsObject, V8StringConstants::GetNullNodePrivate(m_isolate),
+                                      castValue);
+                }
 
                 if (!castValue.IsEmpty()) {
                     SetConvertedObject(index, nullptr);
@@ -559,7 +556,15 @@ bool JsArgConverter::ConvertJavaScriptBoolean(const Local<Value> &jsValue, int i
 }
 
 bool JsArgConverter::ConvertJavaScriptString(const Local<Value> &jsValue, int index) {
-    jstring stringObject = ArgConverter::ConvertToJavaString(jsValue);
+    if (m_tokens->at(index) == "C") {
+        Local<String> str = jsValue->IsStringObject()
+                ? jsValue.As<StringObject>()->ValueOf()
+                : jsValue.As<String>();
+        m_args[index].c = ArgConverter::ToJavaChar(m_isolate, str);
+        return true;
+    }
+
+    jstring stringObject = ArgConverter::ConvertToJavaString(m_isolate, jsValue);
     SetConvertedObject(index, stringObject);
 
     return true;
@@ -627,11 +632,7 @@ bool JsArgConverter::ConvertJavaScriptArray(const Local<Object> &source, size_t 
                 if (!elementAt(i, element) || !element->ToString(context).ToLocal(&str)) {
                     return false;
                 }
-                String::Utf8Value utf8(m_isolate, str);
-                JniLocalRef s(env.NewString((jchar *) *utf8, 1));
-                const char *singleChar = env.GetStringUTFChars(s, nullptr);
-                chars[i] = *singleChar;
-                env.ReleaseStringUTFChars(s, singleChar);
+                chars[i] = ArgConverter::ToJavaChar(m_isolate, str);
             }
             arr = env.NewCharArray(arrLength);
             env.SetCharArrayRegion((jcharArray) arr, 0, arrLength, chars.data());
@@ -708,7 +709,7 @@ bool JsArgConverter::ConvertJavaScriptArray(const Local<Object> &source, size_t 
                 if (!elementAt(i, element)) {
                     return false;
                 }
-                JsArgToArrayConverter c(context, element, false, (int) Type::Null);
+                JsArgToArrayConverter c(m_isolate, context, element, false, (int) Type::Null);
                 env.SetObjectArrayElement((jobjectArray) objects, i, c.GetConvertedArg());
             }
             arr = (jarray) objects.Move();
@@ -896,7 +897,7 @@ JsArgConverter::Error JsArgConverter::GetError() const {
 }
 
 JsArgConverter::~JsArgConverter() {
-    if (m_argsLen > 0) {
+    if (m_args_refs_size > 0) {
         JEnv env;
         for (int i = 0; i < m_args_refs_size; i++) {
             int index = m_args_refs[i];

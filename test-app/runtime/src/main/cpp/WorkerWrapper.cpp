@@ -1,4 +1,5 @@
 #include "WorkerWrapper.h"
+#include "RuntimeGates.h"
 
 #include <android/looper.h>
 #include <pthread.h>
@@ -14,6 +15,7 @@
 #include "JEnv.h"
 #include "JniLocalRef.h"
 #include "ModuleInternal.h"
+#include "ModuleUrl.h"
 #include "NativeScriptAssert.h"
 #include "NativeScriptException.h"
 #include "NativeScriptPlatform.h"
@@ -231,8 +233,7 @@ void WorkerWrapper::PostMessageToParent(std::shared_ptr<worker::Message> message
 }
 
 void WorkerWrapper::Terminate() {
-    if (isClosing_ || isDisposed_) {
-        // The worker is already shutting down on its own; nothing to do.
+    if (isDisposed_) {
         return;
     }
 
@@ -241,16 +242,23 @@ void WorkerWrapper::Terminate() {
         return;
     }
 
-    Isolate* isolate = workerIsolate_.load();
-    if (isolate != nullptr) {
-        // The only v8 call that is legal from another thread - interrupts any
-        // JS currently running on the worker (e.g. a busy loop).
-        isolate->TerminateExecution();
-        // A pump parked with nothing queued runs no JS, so the interrupt
-        // above never materializes for it - the loop's own flag ends it.
-        auto loop = NativeScriptPlatform::Instance()->LookupEventLoop(isolate);
-        if (loop != nullptr) {
-            loop->NoteTerminationRequested();
+    {
+        // Held across the use, not just the read: the worker thread withdraws
+        // the isolate under the same mutex before disposing it, so a terminate
+        // that already read it finishes with it first, and a later one finds
+        // null.
+        std::lock_guard<std::mutex> lock(workerIsolateMutex_);
+        Isolate* isolate = workerIsolate_.load();
+        if (isolate != nullptr) {
+            // Legal from any thread: interrupts any JS currently running on the
+            // worker (e.g. a busy loop, including one that follows close()).
+            isolate->TerminateExecution();
+            // A pump parked with nothing queued runs no JS, so the interrupt
+            // above never materializes for it - the loop's own flag ends it.
+            auto loop = NativeScriptPlatform::Instance()->LookupEventLoop(isolate);
+            if (loop != nullptr) {
+                loop->NoteTerminationRequested();
+            }
         }
     }
 
@@ -259,7 +267,7 @@ void WorkerWrapper::Terminate() {
         // A worker paused at a breakpoint sits in the inspector's nested pause
         // loop, not in Looper.loop() - kick it loose so TerminateExecution and
         // the looper quit below can take effect.
-        std::lock_guard<std::mutex> lock(inspectorMutex_);
+        std::lock_guard<std::recursive_mutex> lock(inspectorMutex_);
         if (inspector_ != nullptr) {
             inspector_->NotifyTerminating();
         }
@@ -700,6 +708,30 @@ void WorkerWrapper::BackgroundLooper(std::shared_ptr<WorkerWrapper> self) {
 
     isTerminating_ = true;
 
+    // A bootstrap that failed in Java after the native runtime was built (an
+    // exception from internal/ts_helpers.js, or from the logger once the
+    // runtime is up) never handed it back: initWorkerRuntime threw before
+    // returning its id. It is still this thread's current runtime, so it is
+    // torn down below like any other, and detached from Java by its own id.
+    if (runtime_ == nullptr) {
+        runtime_ = Runtime::GetCurrentRuntime();
+        if (runtime_ != nullptr) {
+            runtimeId = runtime_->GetId();
+        }
+    }
+
+    // No Locker is held here, as the gate requires.
+    {
+        std::lock_guard<std::mutex> lock(gate_->mutex);
+        gate_->open = false;
+    }
+    // Waits out a main-thread callback that already owned the Locker when the
+    // gate closed: the teardown below (inspector, Java detach) must not run
+    // beside it, and none can start once the gate is closed.
+    if (runtime_ != nullptr) {
+        v8::Locker locker(runtime_->GetIsolate());
+    }
+
     // Terminate any workers this worker created (nested workers). Their
     // Worker object persistents live in this isolate, so they must be
     // released before the isolate is disposed below. Each child cascades to
@@ -739,7 +771,11 @@ void WorkerWrapper::BackgroundLooper(std::shared_ptr<WorkerWrapper> self) {
         // bootstrap failed between initWorkerRuntime and the workerIsolate_
         // publish (e.g. a JNI error while resolving the looper), the atomic is
         // still null while the isolate very much needs disposing.
-        workerIsolate_.store(nullptr);
+        {
+            // Waits out a Terminate() on another thread that is still using it.
+            std::lock_guard<std::mutex> lock(workerIsolateMutex_);
+            workerIsolate_.store(nullptr);
+        }
         Isolate* isolate = runtime_->GetIsolate();
         {
             v8::Locker locker(isolate);
@@ -750,6 +786,9 @@ void WorkerWrapper::BackgroundLooper(std::shared_ptr<WorkerWrapper> self) {
             isolate->RemoveNearHeapLimitCallback(WorkerWrapper::OnNearHeapLimit, 0);
             runtime_->DestroyRuntime();
         }
+        // Without the Locker: a thread pinned in a Java->JS call may be
+        // waiting for it, and lets go once it finds the runtime unregistered.
+        RuntimeGates::WaitUntilUnpinnedAndRetire(runtime_->GetId());
         isolate->Dispose();
         // Dispose freed the isolate's memory, so its address can be reused by
         // a concurrent Isolate::New - drop the platform's loop entry now, not
@@ -922,15 +961,12 @@ void WorkerWrapper::CreateInspector(Isolate* isolate) {
         return;
     }
 
-    // Same url the module loader reports in Debugger.scriptParsed: an http(s)
-    // entry already IS that url, only a filesystem path needs the scheme.
-    std::string url = ModuleInternal::IsHttpModulePath(workerPath_)
-                              ? workerPath_
-                              : "file://" + workerPath_;
+    // Same url the module loader reports in Debugger.scriptParsed.
+    std::string url = ReportedModuleUrl(workerPath_);
 
     auto* client = new WorkerInspectorClient(workerId_, isolate, ALooper_forThread(), url);
     {
-        std::lock_guard<std::mutex> lock(inspectorMutex_);
+        std::lock_guard<std::recursive_mutex> lock(inspectorMutex_);
         inspector_ = client;
     }
 
@@ -942,7 +978,7 @@ void WorkerWrapper::CreateInspector(Isolate* isolate) {
 void WorkerWrapper::DestroyInspector() {
     WorkerInspectorClient* client = nullptr;
     {
-        std::lock_guard<std::mutex> lock(inspectorMutex_);
+        std::lock_guard<std::recursive_mutex> lock(inspectorMutex_);
         client = inspector_;
         inspector_ = nullptr;
     }
@@ -963,7 +999,7 @@ void WorkerWrapper::DestroyInspector() {
 
 void WorkerWrapper::ConsoleLog(v8_inspector::ConsoleAPIType method,
                                const std::vector<Local<Value>>& args) {
-    std::lock_guard<std::mutex> lock(inspectorMutex_);
+    std::lock_guard<std::recursive_mutex> lock(inspectorMutex_);
     if (inspector_ != nullptr) {
         inspector_->consoleLog(method, args);
     }

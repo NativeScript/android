@@ -9,6 +9,7 @@
 #include "ModuleInternalCallbacks.h"
 #include "BuiltinLoader.h"
 #include "HttpLoader.h"
+#include "ModuleUrl.h"
 #include "JniLocalRef.h"
 #include "ArgConverter.h"
 #include "NativeScriptAssert.h"
@@ -39,8 +40,7 @@ using namespace std;
 using namespace tns;
 
 bool ModuleInternal::IsHttpModulePath(const std::string& path) {
-    const std::string normalized = NormalizeHttpModuleUrl(path);
-    return normalized.rfind("http://", 0) == 0 || normalized.rfind("https://", 0) == 0;
+    return !NormalizeHttpModuleUrl(path).empty();
 }
 
 // What a rejected evaluation promise says about itself.
@@ -200,16 +200,14 @@ void ModuleInternal::Init(Isolate* isolate, const string& baseDir) {
     global->Set(context, ArgConverter::ConvertToV8String(isolate, "__nativeRequire"),
                 publicRequireTemplate->GetFunction(context).ToLocalChecked());
 
+    // terminate() cannot reach this isolate yet - a worker's is published to its
+    // parent only once the runtime is up - so this mint is checked as hard as
+    // the factory's own load above.
     Local<Function> globalRequire;
-
-    if (!baseDir.empty()) {
-        globalRequire = GetRequireFunction(isolate, baseDir, RequireEvaluationOptions(
-                ModuleEvaluationPolicy::kSyncStrict));
-    } else {
-        globalRequire = GetRequireFunction(isolate, AppFiles::AppRootPrefix(),
-                                           RequireEvaluationOptions(
-                                                   ModuleEvaluationPolicy::kSyncStrict));
-    }
+    const bool minted = GetRequireFunction(
+            isolate, baseDir.empty() ? AppFiles::AppRootPrefix() : baseDir,
+            RequireEvaluationOptions(ModuleEvaluationPolicy::kSyncStrict)).ToLocal(&globalRequire);
+    NS_CHECK(minted);
     global->Set(context, ArgConverter::ConvertToV8String(isolate, "require"), globalRequire);
 }
 
@@ -266,8 +264,8 @@ static std::string RequireCacheKey(const std::string& dirName,
     return key;
 }
 
-Local<Function> ModuleInternal::GetRequireFunction(Isolate* isolate, const string& dirName,
-                                                   const ModuleEvaluationOptions& options) {
+MaybeLocal<Function> ModuleInternal::GetRequireFunction(Isolate* isolate, const string& dirName,
+                                                        const ModuleEvaluationOptions& options) {
     TNSPERF();
     Local<Function> requireFunc;
 
@@ -294,9 +292,14 @@ Local<Function> ModuleInternal::GetRequireFunction(Isolate* isolate, const strin
         };
         Local<Value> result;
         auto thiz = Object::New(isolate);
-        auto success = requireFuncFactory->Call(context, thiz, 6, args).ToLocal(&result);
+        // The factory cannot throw, but entering it is an interrupt check: a
+        // terminate() that reached this isolate since its last one surfaces
+        // here and stays pending for the caller to unwind with.
+        if (!requireFuncFactory->Call(context, thiz, 6, args).ToLocal(&result)) {
+            return MaybeLocal<Function>();
+        }
 
-        NS_CHECK(success && !result.IsEmpty() && result->IsFunction());
+        NS_CHECK(result->IsFunction());
 
         requireFunc = result.As<Function>();
 
@@ -348,7 +351,10 @@ void ModuleInternal::CreateRequireCallback(const v8::FunctionCallbackInfo<v8::Va
         options.pumpRunLoop = args[4]->BooleanValue(isolate);
     }
 
-    args.GetReturnValue().Set(moduleInternal->GetRequireFunction(isolate, dirName, options));
+    Local<Function> require;
+    if (moduleInternal->GetRequireFunction(isolate, dirName, options).ToLocal(&require)) {
+        args.GetReturnValue().Set(require);
+    }
 }
 
 bool ModuleInternal::InstallCreateRequireBinding(Local<Context> context, Local<Object> binding) {
@@ -505,7 +511,7 @@ void ModuleInternal::RequireCallbackImpl(const v8::FunctionCallbackInfo<v8::Valu
     }
 
     // URL-based modules must be loaded via dynamic import().
-    if (moduleName.rfind("http://", 0) == 0 || moduleName.rfind("https://", 0) == 0) {
+    if (!NormalizeHttpModuleUrl(moduleName).empty()) {
         throw NativeScriptException("NativeScript: require() of URL module is not supported: " +
                                     moduleName + ". Use dynamic import() instead.");
     }
@@ -933,7 +939,10 @@ Local<Object> ModuleInternal::LoadModule(Isolate* isolate, const string& moduleP
     auto dirName = ArgConverter::ConvertToV8String(isolate, strDirName);
     // A module's own require inherits the options it was loaded under, so a
     // pumping require's whole dependency tree keeps pumping.
-    auto require = GetRequireFunction(isolate, strDirName, options);
+    Local<Function> require;
+    if (!GetRequireFunction(isolate, strDirName, options).ToLocal(&require)) {
+        throw NativeScriptException(tc, "Cannot create the require function for " + modulePath);
+    }
     Local<Value> requireArgs[5] {
         moduleObj, exportsObj, require, fileName, dirName
     };
@@ -982,7 +991,7 @@ Local<Script> ModuleInternal::LoadScript(Isolate* isolate, const string& path, c
     // for the `rejected` read below and is freed with the Source.
     auto cacheData = cache.Load();
 
-    auto fullRequiredModulePathWithSchema = ArgConverter::ConvertToV8String(isolate, "file://" + path);
+    auto fullRequiredModulePathWithSchema = ArgConverter::ConvertToV8String(isolate, ReportedModuleUrl(path));
     ScriptOrigin origin(fullRequiredModulePathWithSchema);
     ScriptCompiler::Source source(ArgConverter::ConvertToV8String(isolate, scriptText), origin,
                                   cacheData);
@@ -1051,7 +1060,8 @@ Local<Object> ModuleInternal::LoadData(Isolate* isolate, const string& path) {
     return json;
 }
 
-MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const std::string& path) {
+MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const std::string& path,
+                                                       const std::string& query) {
     // The resolver only ever hands over a path it already probed, but the ENTRY
     // routes (app main, worker main) reach here straight from the caller's
     // specifier — so the existence check has to live here, or a missing entry
@@ -1060,7 +1070,7 @@ MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const s
         throw NativeScriptException("Cannot find module " + path);
     }
 
-    string url = "file://" + path;
+    string url = ReportedModuleUrl(path + query);
     // An exists-but-unreadable file, or one deleted between the stat above and
     // the open, reads as "" — which compiles into a perfectly valid empty
     // module unless the failure is told apart from an empty file here.
@@ -1439,12 +1449,14 @@ EntryEvaluationState ModuleInternal::PollEntryEvaluation(Isolate* isolate, const
 Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& path,
                                           const ModuleEvaluationOptions& options) {
     auto context = isolate->GetCurrentContext();
-    const bool isHttpModule = IsHttpModulePath(path);
+    const std::string httpUrl = NormalizeHttpModuleUrl(path);
+    const bool isHttpModule = !httpUrl.empty();
     // The key the resolver would derive for this same module as someone's
     // dependency. Keying the root by anything else mints a second identity for
     // one file, so a cycle back to the root would not terminate on its entry.
-    const std::string canonicalPath = CanonicalizeRegistryKey(path);
-    const std::string requestPath = isHttpModule ? NormalizeHttpModuleUrl(path) : canonicalPath;
+    const std::string canonicalPath = isHttpModule ? CanonicalizeNormalizedHttpUrlKey(httpUrl)
+                                                   : CanonicalizeRegistryKey(path);
+    const std::string requestPath = isHttpModule ? httpUrl : canonicalPath;
 
     auto logPhase = [&canonicalPath](const char* phase, const char* status,
                                      const char* classification = "", const char* extra = "") {

@@ -49,12 +49,12 @@ means deliberately unsupported.
 | `markAsUncloneable(obj)` | real | Brands `obj` so serializing it at all is a `DataCloneError`, in `structuredClone` and every `postMessage` alike. |
 | `setEnvironmentData(key, value)` | real, deviates | Clones and stores process-wide. No per-thread snapshot — see below. Passing `undefined` (or omitting the value) deletes the key. |
 | `getEnvironmentData(key)` | real, deviates | Deserializes a fresh copy per read, on any isolate. |
-| `resourceLimits` | shim | Always `{}`; the runtime imposes no per-worker limits and reports none. |
+| `resourceLimits` | shim | Always `{}`. The export reports nothing; the `resourceLimits` constructor option is real — see [Worker options](#worker-options). |
 | `SHARE_ENV` | shim | Exported so the spelling resolves, but inert — see below. |
 | `threadName` | shim | Always `undefined`. |
 | `workerData` | shim | Always `null` — see below. |
 | `parentPort` | shim | `null` on the main isolate. Inside a worker, a `MessagePort`-shaped `EventTarget` over the worker's existing parent channel: `postMessage` forwards to the global `postMessage`, `message`/`messageerror` are re-dispatched from the worker global scope, `start()` and `close()` are no-ops. It is **not** a real port: not transferable, no queue of its own. |
-| `Worker` | shim | A class over the runtime's global `Worker` with a small Node-style emitter (`on`/`once`/`off`/`removeListener`) for `message`, `messageerror`, `error`, `online` and `exit`. An `error` listener receives the worker's error rebuilt as an `Error` (see below). `postMessage(value, transfer)` and `terminate()` forward. `online` is emitted off a microtask after construction, not from the thread. `exit` (always code `0`) fires exactly once, when the thread has ended, whether the worker was terminated or ended by its own `close()`; `terminate()` resolves at the same point. Unsupported options throw a `TypeError` naming the option: `workerData`, `env`, `eval`, `transferList`, and `stdin`/`stdout`/`stderr` when explicitly truthy. The runtime's own `Worker` options (`androidPriority`) ride along untouched — the native constructor ignores keys it does not know. |
+| `Worker` | shim | A class over the runtime's `Worker` (the one [`ns:worker_threads`](ns-builtin-modules.md#nsworker_threads) exports) with a small Node-style emitter (`on`/`once`/`off`/`removeListener`) for `message`, `messageerror`, `error`, `online` and `exit`. An `error` listener receives the worker's error rebuilt as an `Error` (see below). `postMessage(value, transfer)` and `terminate()` forward. `online` is emitted off a microtask after construction, not from the thread. `exit` (always code `0`) fires exactly once, when the thread has ended, whether the worker was terminated or ended by its own `close()`; `terminate()` resolves at the same point. Unsupported options throw a `TypeError` naming the option: `workerData`, `env`, `eval`, `transferList`, and `stdin`/`stdout`/`stderr` when explicitly truthy. The runtime's own `Worker` options (`android`, `resourceLimits` and the deprecated `androidPriority`) ride along untouched — the native constructor ignores keys it does not know. |
 | `postMessageToThread` | throws | `Error: postMessageToThread is not supported in this runtime`. |
 | `moveMessagePortToContext` | throws | `Error: moveMessagePortToContext is not supported in this runtime`. |
 | `locks` | absent | Web Locks are not implemented; the property does not exist. |
@@ -270,6 +270,48 @@ it has no way out: a `message` event hands it over in `event.ports`, while
 `structuredClone` and `receiveMessageOnPort` return only the value. Those two
 close such a port as soon as it arrives, so its sibling learns the channel is
 gone instead of queueing into a port nothing can ever read.
+
+## Worker options
+
+The runtime's `Worker` constructor takes two options of its own, and the
+`node:worker_threads` shim passes both through unchanged. Unknown keys inside
+either object are ignored, so a later runtime can add more without breaking an
+older one, and cross-platform code can pass the iOS runtime's `ios` object
+alongside `android`. `null` for either object means the same as leaving it
+out. The constructor is also exported by the
+[`ns:worker_threads`](ns-builtin-modules.md#nsworker_threads) builtin, whose
+type declarations describe both options and merge them into the global
+`WorkerOptions`.
+
+### `android.priority`
+
+The worker thread's `android.os.Process` priority: one of the
+`THREAD_PRIORITY_*` constants by camelCase name (`lowest`, `background`,
+`lessFavorable`, `default`, `moreFavorable`, `foreground`, `display`,
+`urgentDisplay`, `video`, `audio`, `urgentAudio`) or a nice value. A number
+outside -20..19 is clamped into it; `NaN`, any other type and an unknown name
+throw a `TypeError`, as does an `android` that is not an object. Omitted, the
+thread runs at `background` (nice 10). Lowering a nice value below 0 may need
+a privilege the app does not hold.
+
+The top-level `androidPriority` is the deprecated spelling: it takes the same
+values (a `NaN` there means `default`), logs a deprecation warning once per
+process, and loses to `android.priority` when both are given.
+
+### `resourceLimits`
+
+Node's shape, in megabytes:
+
+| key | effect |
+|---|---|
+| `maxOldGenerationSizeMb` | Caps the worker isolate's old generation. |
+| `maxYoungGenerationSizeMb` | Caps the worker isolate's young generation. |
+| `jsDispatchTableSizeMb` | NativeScript extension: the isolate's JS dispatch table reservation, a whole number from 1 to 256. Worker isolates reserve 64 MB when it is omitted; the main isolate keeps V8's default. With a V8 build that cannot size the table, passing it throws an `Error`. |
+
+A value that is not a number throws a `TypeError`; a non-finite one, one worth
+less than a byte or one too large to hold in bytes throws a `RangeError`.
+Node's `stackSizeMb` and `codeRangeSizeMb` are ignored, like any other key the
+runtime does not know.
 
 ## Worker messages
 

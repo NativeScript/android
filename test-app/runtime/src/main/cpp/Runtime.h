@@ -60,7 +60,9 @@ class Runtime {
         enum IsolateData {
             RUNTIME = 0,
             CONSTANTS = 1,
-            WORKER_WRAPPER = 2
+            WORKER_WRAPPER = 2,
+            // The isolate's ObjectManager, for the canary write handlers.
+            OBJECT_MANAGER = 3
         };
 
         /*
@@ -84,11 +86,28 @@ class Runtime {
          */
         static void SetPendingIsolateSetup(PendingIsolateSetup setup);
 
-        static Runtime* GetRuntime(int runtimeId);
+        static Runtime* GetRuntime(int runtimeId) {
+            // A runtime is only destroyed on its own thread, which is busy in
+            // this call, so the calling thread's own runtime needs neither the
+            // lock nor the map.
+            auto& current = s_current;
+            if (runtimeId == current.id) [[likely]] {
+                return current.runtime;
+            }
+            return GetRuntimeSlow(runtimeId);
+        }
 
-        static Runtime* GetRuntime(v8::Isolate* isolate);
-
-        static Runtime* GetRuntimeFromIsolateData(v8::Isolate* isolate);
+        /*
+         * Hot path, called from V8 callbacks on the isolate's own thread. The
+         * slot is written once in PrepareV8Runtime before the isolate runs any
+         * JS, so reading it requires no lock.
+         */
+        static Runtime* GetRuntime(v8::Isolate* isolate) {
+            if (auto* runtime = TryGetRuntime(isolate)) [[likely]] {
+                return runtime;
+            }
+            return GetRuntimeSlow(isolate);
+        }
 
         /*
          * The runtime for this isolate, or null. Unlike the accessors above it
@@ -140,6 +159,9 @@ class Runtime {
             std::string profilerOutputDir;
             bool discardUncaughtJsExceptions;
             std::string uncaughtErrorPolicy;
+            std::string wrapperLifetimeMode;
+            std::string wrapperLifetimeScope;
+            bool multithreadedJavascript;
         };
 
         static void Init(JNIEnv* _env, jobject obj, int runtimeId, jstring filesPath, jstring nativeLibsDir, jboolean verboseLoggingEnabled, jboolean isDebuggable, jstring packageName, const StartupOptions& options, jstring callingDir, int maxLogcatObjectSize,
@@ -167,6 +189,21 @@ class Runtime {
         jobject GetJavaRuntime() const;
 
         ObjectManager* GetObjectManager() const;
+
+        /*
+         * Scratch for MethodCache's signature keys, so a cache hit allocates
+         * nothing. Only for the thread holding the isolate, and not across a
+         * call that can re-enter JS.
+         */
+        std::string& GetSignatureKeyScratch() {
+            return m_signatureKeyScratch;
+        }
+
+        // Each default-overriding class's defaultOverrides__ns field, or null
+        // when the class has none. Only for the thread holding the isolate.
+        robin_hood::unordered_map<jclass, jfieldID>& GetDefaultOverridesFields() {
+            return m_defaultOverridesFields;
+        }
 
         AdmissionGate& GetAdmissionGate() {
             return m_admissionGate;
@@ -207,6 +244,10 @@ class Runtime {
          */
         jboolean PassExceptionToJsNative(JNIEnv* env, jobject obj, jthrowable exception, jstring message, jstring fullStackTrace, jstring jsStackTrace, jboolean isDiscarded);
         void DestroyRuntime();
+
+        // Read under the isolate's Locker, which DestroyRuntime holds when it
+        // sets it.
+        bool IsDestroyed() const { return m_destroyed; }
 
         void Lock();
         void Unlock();
@@ -343,6 +384,14 @@ class Runtime {
         }
 
     private:
+        // Another thread's runtime, looked up under the lock; throws when the
+        // id names no live runtime.
+        static Runtime* GetRuntimeSlow(int runtimeId);
+
+        // Covers the window during isolate setup before the data slot is set;
+        // throws when the isolate has no runtime.
+        static Runtime* GetRuntimeSlow(v8::Isolate* isolate);
+
         Runtime(JNIEnv* env, jobject runtime, int id);
 
         int m_id;
@@ -393,6 +442,11 @@ class Runtime {
 
         // Decided by ElectMainRuntime, before anything can read it.
         bool m_isMainThread = false;
+        bool m_destroyed = false;
+
+        std::string m_signatureKeyScratch;
+
+        robin_hood::unordered_map<jclass, jfieldID> m_defaultOverridesFields;
 
         // This isolate's performance time origin, captured at isolate
         // creation: the monotonic clock reading now() is relative to, and the
@@ -465,13 +519,35 @@ class Runtime {
             Runtime* runtime = nullptr;
             int id = -1;
         };
-        static thread_local CurrentRuntime s_current;
+        // constinit lets other translation units read it without first
+        // calling its thread-local initialization hook.
+        static constinit thread_local CurrentRuntime s_current;
         static thread_local PendingIsolateSetup s_pendingIsolateSetup;
 
 #ifdef APPLICATION_IN_DEBUG
         std::mutex m_fileWriteMutex;
 #endif
 };
+
+inline v8::Isolate* Runtime::GetIsolate() const {
+    return m_isolate;
+}
+
+inline jobject Runtime::GetJavaRuntime() const {
+    return m_runtime;
+}
+
+inline ObjectManager* Runtime::GetObjectManager() const {
+    return m_objectManager;
+}
+
+inline int Runtime::GetId() {
+    return m_id;
+}
+
+inline v8::Local<v8::Context> Runtime::GetContext() {
+    return m_context->Get(m_isolate);
+}
 }
 
 #endif /*#ifndef RUNTIME_H_*/

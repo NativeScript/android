@@ -13,6 +13,8 @@
 #include "Util.h"
 #include "V8GlobalHelpers.h"
 #include "V8StringConstants.h"
+#include "WrapperLifetimeCanary.h"
+#include "include/v8-fast-api-calls.h"
 #include "include/v8.h"
 
 using namespace v8;
@@ -59,6 +61,10 @@ void ObjectManager::InitializeJNI() {
       runtimeClass, "getOrCreateJavaObjectIDAndClass", "(Ljava/lang/Object;)J");
   NS_CHECK(GET_OR_CREATE_JAVA_OBJECT_ID_AND_CLASS_METHOD_ID != nullptr);
 
+  GET_CLASS_INDEX_METHOD_ID = env.GetMethodID(
+      runtimeClass, "getClassIndex", "(Ljava/lang/Object;)I");
+  NS_CHECK(GET_CLASS_INDEX_METHOD_ID != nullptr);
+
   FIND_JAVA_OBJECT_ID_METHOD_ID = env.GetMethodID(
       runtimeClass, "findJavaObjectID", "(Ljava/lang/Object;)I");
   NS_CHECK(FIND_JAVA_OBJECT_ID_METHOD_ID != nullptr);
@@ -78,6 +84,14 @@ void ObjectManager::InitializeJNI() {
   RELEASE_IF_COLLECTED_METHOD_ID =
       env.GetMethodID(runtimeClass, "releaseIfCollected", "(I)Z");
   NS_CHECK(RELEASE_IF_COLLECTED_METHOD_ID != nullptr);
+
+  PROCESS_CANARY_BATCH_METHOD_ID =
+      env.GetMethodID(runtimeClass, "processCanaryBatch", "([II[II)V");
+  NS_CHECK(PROCESS_CANARY_BATCH_METHOD_ID != nullptr);
+
+  STRENGTHEN_INSTANCE_METHOD_ID =
+      env.GetMethodID(runtimeClass, "strengthenInstance", "(I)Z");
+  NS_CHECK(STRENGTHEN_INSTANCE_METHOD_ID != nullptr);
 
   JAVA_LANG_CLASS = env.FindClass("java/lang/Class");
   NS_CHECK(JAVA_LANG_CLASS != nullptr);
@@ -101,35 +115,54 @@ void ObjectManager::Init(Isolate* isolate) {
       jsWrapperFuncTemplate->GetFunction(context).ToLocalChecked();
   m_poJsWrapperFunc = new Persistent<Function>(isolate, jsWrapperFunc);
   m_jsWrapperTemplate.Reset(isolate, jsWrapperFuncTemplate->InstanceTemplate());
+
+  if (WrapperLifetimeCanary::Enabled()) {
+    m_instanceFieldTableKey.Reset(isolate, Private::New(isolate));
+    m_keyOfReleased.Reset(isolate, Private::New(isolate));
+    m_objectOfKey.Reset(isolate, Private::New(isolate));
+    m_releasedOfKey.Reset(isolate, Private::New(isolate));
+    isolate->AddGCEpilogueCallback(CanaryGCEpilogue, this);
+    m_canaryEpilogueAdded = true;
+  }
 }
 
 JniLocalRef ObjectManager::GetJavaObjectByJsObject(
     const Local<Object>& object) {
   JSInstanceInfo* jsInstanceInfo = GetJSInstanceInfo(object);
-
-  if (jsInstanceInfo != nullptr) {
-    jweak existingObject;
-    try {
-      existingObject = GetJavaObjectByID(jsInstanceInfo->javaObjectID);
-    } catch (const NativeScriptException& e) {
-      // this captures usually the error
-      auto className = GetClassName(jsInstanceInfo->objectClazz);
-      throw NativeScriptException("Failed to get Java object by ID. id=" +
-                                  std::to_string(jsInstanceInfo->javaObjectID) +
-                                  ", class=" + className + ". " +
-                                  e.GetErrorMessage());
+  if (jsInstanceInfo == nullptr) {
+    if (IsReleasedWrapper(object)) {
+      m_lifetimeStats.releasedAccesses++;
     }
-    if (m_useGlobalRefs) {
-      JniLocalRef javaObject(existingObject, true);
-      return javaObject;
-    } else {
-      JEnv env;
-      JniLocalRef javaObject(env.NewLocalRef(existingObject));
-      return javaObject;
-    }
+    return JniLocalRef();
   }
+  try {
+    return JavaObjectOf(jsInstanceInfo);
+  } catch (const NativeScriptException&) {
+    m_lifetimeStats.releasedAccesses++;
+    throw;
+  }
+}
 
-  return JniLocalRef();
+JniLocalRef ObjectManager::JavaObjectOf(JSInstanceInfo* jsInstanceInfo) {
+  jweak existingObject;
+  try {
+    existingObject = GetJavaObjectByID(jsInstanceInfo->javaObjectID,
+                                       jsInstanceInfo->javaWeakened);
+  } catch (const NativeScriptException& e) {
+    // this captures usually the error
+    auto className = GetClassName(jsInstanceInfo->objectClazz);
+    throw NativeScriptException("Failed to get Java object by ID. id=" +
+                                std::to_string(jsInstanceInfo->javaObjectID) +
+                                ", class=" + className + ". " +
+                                e.GetErrorMessage());
+  }
+  if (m_useGlobalRefs) {
+    JniLocalRef javaObject(existingObject, true);
+    return javaObject;
+  }
+  JEnv env;
+  JniLocalRef javaObject(env.NewLocalRef(existingObject));
+  return javaObject;
 }
 
 JniLocalRef ObjectManager::GetLiveJavaObjectByJsObject(
@@ -144,7 +177,7 @@ JniLocalRef ObjectManager::GetLiveJavaObjectByJsObject(
   // leave it pointing at memory nothing keeps alive any more.
   JniLocalRef javaObject;
   try {
-    javaObject = GetJavaObjectByJsObject(object);
+    javaObject = JavaObjectOf(jsInstanceInfo);
   } catch (const NativeScriptException&) {
     if (!ReleaseIfCollected(javaObjectID)) {
       throw;
@@ -286,10 +319,27 @@ bool ObjectManager::IsJsRuntimeObject(const v8::Local<v8::Object>& object) {
          internalFieldCount == V8_ARRAY_BUFFER_INTERNAL_FIELD_COUNT;
 }
 
-jweak ObjectManager::GetJavaObjectByID(uint32_t javaObjectID) {
-  jweak obj = m_cache(javaObjectID);
+void ObjectManager::MarkLinkReleased(const Local<Object>& object) {
+  object->SetInternalField(static_cast<int>(MetadataNodeKeys::JsInfo), Null(m_isolate));
+}
 
-  return obj;
+bool ObjectManager::IsReleasedWrapper(const Local<Object>& object) {
+  auto target = UnwrapProxy(object);
+  if (!target->IsObject() || !HasMetadataField(target.As<Object>())) {
+    return false;
+  }
+  auto jsInfoIdx = static_cast<int>(MetadataNodeKeys::JsInfo);
+  auto field = target.As<Object>()->GetInternalField(jsInfoIdx).As<Value>();
+  if (!field->IsUndefined()) {
+    return field->IsNull();
+  }
+  auto prototype = target.As<Object>()->GetPrototype();
+  return prototype->IsObject() && HasMetadataField(prototype.As<Object>()) &&
+         prototype.As<Object>()->GetInternalField(jsInfoIdx).As<Value>()->IsNull();
+}
+
+jweak ObjectManager::GetJavaObjectByID(uint32_t javaObjectID, bool validate) {
+  return m_cache(javaObjectID, validate);
 }
 
 jobject ObjectManager::GetJavaObjectByIDImpl(uint32_t javaObjectID) {
@@ -308,14 +358,15 @@ jclass ObjectManager::GetJavaClass(const Local<Object>& instance) {
   DEBUG_WRITE("GetClass called");
 
   JSInstanceInfo* jsInfo = GetJSInstanceInfo(instance);
-  jclass clazz = jsInfo->objectClazz;
-
-  return clazz;
+  return jsInfo != nullptr ? jsInfo->objectClazz : nullptr;
 }
 
 void ObjectManager::SetJavaClass(const Local<Object>& instance, jclass clazz) {
   JSInstanceInfo* jsInfo = GetJSInstanceInfo(instance);
   jsInfo->objectClazz = clazz;
+  if (ObjectWeakCallbackState* state = m_idToObject.Find(jsInfo->javaObjectID)) {
+    state->objectClazz = clazz;
+  }
 }
 
 int ObjectManager::GetOrCreateObjectId(jobject object) {
@@ -341,14 +392,27 @@ void ObjectManager::RegisterStrong(jobject object, int javaObjectID) {
                      object, javaObjectID);
 }
 
-Local<Object> ObjectManager::GetJsObjectByJavaObject(int javaObjectID) {
+Local<Object> ObjectManager::GetJsObjectByJavaObject(
+    int javaObjectID, DispatchOverrides** dispatchOverrides) {
   auto isolate = m_isolate;
   EscapableHandleScope handleScope(isolate);
 
   auto state = m_idToObject.Find(javaObjectID);
   if (state == nullptr) {
-    return handleScope.Escape(Local<Object>());
+    auto canary = RebuildCanary(javaObjectID);
+#ifdef APPLICATION_IN_DEBUG
+    // A rebuilt canary is linked under javaObjectID.
+    if (dispatchOverrides != nullptr && !canary.IsEmpty()) {
+      *dispatchOverrides = m_idToObject.Find(javaObjectID)->dispatchOverrides;
+    }
+#endif
+    return handleScope.Escape(canary);
   }
+#ifdef APPLICATION_IN_DEBUG
+  if (dispatchOverrides != nullptr) {
+    *dispatchOverrides = state->dispatchOverrides;
+  }
+#endif
 
   return handleScope.Escape(JsObjectFor(state));
 }
@@ -380,7 +444,9 @@ void ObjectManager::ReleaseUnwrappedArgs(const JavaCallArgs& args) {
       continue;
     }
     auto javaObjectID = static_cast<jint>(values[i]);
-    if (HasJsObject(javaObjectID)) {
+    // A canary record means JS wrapped the id meanwhile (another thread, or
+    // the method lookup); its settle owns the Java entry, which may hold state.
+    if (HasJsObject(javaObjectID) || FindCanaryRecord(javaObjectID) != nullptr) {
       continue;
     }
     raw->CallVoidMethod(m_javaRuntimeObject, RELEASE_NATIVE_INSTANCE_METHOD_ID,
@@ -396,11 +462,26 @@ void ObjectManager::ReleaseUnwrappedArgs(const JavaCallArgs& args) {
   }
 }
 
-Local<Object> ObjectManager::GetLinkedJsObjectByJavaObject(int javaObjectID) {
+Local<Object> ObjectManager::GetLinkedJsObjectByJavaObject(
+    int javaObjectID, DispatchOverrides** dispatchOverrides) {
   auto state = m_idToObject.Find(javaObjectID);
-  if (state == nullptr || !state->linked) {
+  if (state == nullptr) {
+    auto canary = RebuildCanary(javaObjectID);
+#ifdef APPLICATION_IN_DEBUG
+    if (dispatchOverrides != nullptr && !canary.IsEmpty()) {
+      *dispatchOverrides = m_idToObject.Find(javaObjectID)->dispatchOverrides;
+    }
+#endif
+    return canary;
+  }
+  if (!state->linked) {
     return Local<Object>();
   }
+#ifdef APPLICATION_IN_DEBUG
+  if (dispatchOverrides != nullptr) {
+    *dispatchOverrides = state->dispatchOverrides;
+  }
+#endif
   return JsObjectFor(state);
 }
 
@@ -415,12 +496,16 @@ Local<Object> ObjectManager::GetOrCreateJSWrapper(jobject object) {
   jlong packed = env.CallLongMethod(
       m_javaRuntimeObject, GET_OR_CREATE_JAVA_OBJECT_ID_AND_CLASS_METHOD_ID,
       object);
-  auto javaObjectID = static_cast<jint>(packed);
-  auto wrapper = GetJsObjectByJavaObject(javaObjectID);
-  if (!wrapper.IsEmpty()) {
-    return wrapper;
+  return GetOrCreateJSWrapper(static_cast<jint>(packed), static_cast<int>(packed >> 32), object);
+}
+
+Local<Object> ObjectManager::GetOrCreateJSWrapper(jint javaObjectID, int classIndex,
+                                                  jobject instance) {
+  // As GetJsObjectByJavaObject, then CreateJSWrapper, which rebuilds a canary itself.
+  if (auto state = m_idToObject.Find(javaObjectID)) {
+    return JsObjectFor(state);
   }
-  return CreateJSWrapper(javaObjectID, static_cast<int>(packed >> 32), object);
+  return CreateJSWrapper(javaObjectID, classIndex, instance);
 }
 
 Local<Object> ObjectManager::CreateJSWrapper(jint javaObjectID, int classIndex,
@@ -437,6 +522,13 @@ const std::string& ObjectManager::WrapperClassFor(int classIndex,
                                                   jclass& clazz,
                                                   std::string& scratch,
                                                   MetadataNode*& node) {
+  if (classIndex <= 0 && instance != nullptr) {
+    // getOrCreateJavaObjectIDAndClass leaves the index out for an id Java
+    // already knew, such as a dead canary's object's. One call for it is
+    // cheaper than looking the class up by name.
+    JEnv env;
+    classIndex = env.CallIntMethod(m_javaRuntimeObject, GET_CLASS_INDEX_METHOD_ID, instance);
+  }
   if (classIndex > 0 &&
       static_cast<size_t>(classIndex) < m_wrapperClasses.size() &&
       m_wrapperClasses[classIndex] != nullptr) {
@@ -477,6 +569,18 @@ Local<Object> ObjectManager::CreateJSWrapperHelper(jint javaObjectID,
                                                    MetadataNode* node) {
   auto isolate = m_isolate;
 
+  // Nothing from here to the link runs JS or settles canaries, so the record
+  // stays valid.
+  CanaryRecord* record = FindCanaryRecord(javaObjectID);
+  if (record != nullptr && record->cls != nullptr) {
+    // A JS-extended instance's canary starts from its record, not from its class.
+    auto rebuilt = RebuildCanary(javaObjectID, record);
+    if (!rebuilt.IsEmpty()) {
+      return rebuilt;
+    }
+    record = FindCanaryRecord(javaObjectID);
+  }
+
   if (node == nullptr) {
     node = MetadataNode::GetOrCreate(className);
   }
@@ -488,7 +592,7 @@ Local<Object> ObjectManager::CreateJSWrapperHelper(jint javaObjectID,
       JEnv env;
       clazz = env.FindClass(className);
     }
-    Link(jsWrapper, javaObjectID, clazz);
+    Link(jsWrapper, javaObjectID, clazz, LinkKind::kPlain, nullptr, nullptr, record);
   }
   return jsWrapper;
 }
@@ -497,7 +601,16 @@ Local<Object> ObjectManager::CreateJSWrapperHelper(jint javaObjectID,
  * Link the JavaScript object and it's java counterpart with an ID
  */
 void ObjectManager::Link(const Local<Object>& object, uint32_t javaObjectID,
-                         jclass clazz) {
+                         jclass clazz, LinkKind kind,
+                         const Persistent<ObjectTemplate>* instanceTemplate,
+                         DispatchOverrides* dispatchOverrides) {
+  Link(object, javaObjectID, clazz, kind, instanceTemplate, dispatchOverrides, std::nullopt);
+}
+
+void ObjectManager::Link(const Local<Object>& object, uint32_t javaObjectID, jclass clazz,
+                         LinkKind kind, const Persistent<ObjectTemplate>* instanceTemplate,
+                         DispatchOverrides* dispatchOverrides,
+                         std::optional<CanaryRecord*> record, bool hydrate) {
   if (!IsJsRuntimeObject(object)) {
     string errMsg("Trying to link invalid 'this' to a Java object");
     throw NativeScriptException(errMsg);
@@ -509,10 +622,21 @@ void ObjectManager::Link(const Local<Object>& object, uint32_t javaObjectID,
               object->GetIdentityHash(), javaObjectID);
 
   auto state = new ObjectWeakCallbackState(this, javaObjectID, clazz, isolate, object);
+#ifdef APPLICATION_IN_DEBUG
+  state->dispatchOverrides = dispatchOverrides;
+#endif
 
-  // subscribe for JS GC event
-  state->target->SetWeak(state, JSObjectFinalizerStatic,
-                         WeakCallbackType::kFinalizer);
+  // Array buffers carry no Metadata field and cannot hold the canary handlers.
+  state->canary = WrapperLifetimeCanary::Enabled() && HasMetadataField(object);
+  state->keepsState =
+      state->canary && WrapperLifetimeCanary::InScope(kind == LinkKind::kExtended);
+  if (state->canary) {
+    state->target->SetWeak(state, CanaryDiedStatic, WeakCallbackType::kParameter);
+  } else {
+    // subscribe for JS GC event
+    state->target->SetWeak(state, JSObjectFinalizerStatic,
+                           WeakCallbackType::kFinalizer);
+  }
 
   SetJsInfo(object, javaObjectID);
 
@@ -521,6 +645,1037 @@ void ObjectManager::Link(const Local<Object>& object, uint32_t javaObjectID,
   // wrapper's Java object.
   NS_DCHECK(inserted);
   (void) inserted;
+
+  if (state->canary) {
+    state->record = AdoptCanary(object, javaObjectID, kind, instanceTemplate, dispatchOverrides,
+                                record.has_value() ? *record : FindCanaryRecord(javaObjectID),
+                                hydrate);
+    if (state->record != nullptr && !state->record->key.IsEmpty()) {
+      MarkRekeyPending(state);
+    }
+  }
+}
+
+ObjectManager::CanaryRecord* ObjectManager::AdoptCanary(
+    const Local<Object>& object, uint32_t javaObjectID, LinkKind kind,
+    const Persistent<ObjectTemplate>* instanceTemplate, DispatchOverrides* dispatchOverrides,
+    CanaryRecord* record, bool hydrate) {
+  if (record == nullptr) {
+    if (kind != LinkKind::kExtended) {
+      return nullptr;
+    }
+    // Java calls into JS through this object for as long as it lives, so the
+    // record is made now, not at the first write: a canary built later needs
+    // the prototype and fields this one was registered with.
+    NS_DCHECK(instanceTemplate != nullptr);
+    auto isolate = m_isolate;
+    Local<Value> implementationObject;
+    if (!V8GetPrivateValue(isolate, object, V8StringConstants::GetImplementationObject(isolate),
+                           implementationObject)) {
+      implementationObject = Local<Value>();
+    }
+    CanaryClass* cls = CanaryClassFor(
+        instanceTemplate, object->GetPrototype(),
+        object->GetInternalField(static_cast<int>(MetadataNodeKeys::CallSuper)).As<Value>(),
+        object->GetInternalField(static_cast<int>(MetadataNodeKeys::Metadata)).As<Value>(),
+        implementationObject, dispatchOverrides);
+    record = NewCanaryRecord(javaObjectID);
+    record->cls = cls;
+    cls->records++;
+    return record;
+  }
+  if (!EnsureJavaStrong(javaObjectID, record)) {
+    return nullptr;
+  }
+  // Out of scope, a record never holds JS properties for the canary.
+  if (hydrate && !record->state.IsEmpty() &&
+      WrapperLifetimeCanary::InScope(kind == LinkKind::kExtended)) {
+    auto context = m_isolate->GetCurrentContext();
+    if (context.IsEmpty()) {
+      context = Runtime::GetRuntime(m_isolate)->GetContext();
+    }
+    WrapperLifetimeCanary::CopyOwnProperties(this, context, record->state.Get(m_isolate), object,
+                                             !record->stateNotPlain);
+  }
+  return record;
+}
+
+ObjectManager::CanaryRecord::~CanaryRecord() {
+  if (cls != nullptr && --cls->records == 0) {
+    if (cls->slot != nullptr && *cls->slot == cls) {
+      *cls->slot = nullptr;
+    }
+    delete cls;
+  }
+}
+
+ObjectManager::CanaryClass* ObjectManager::CanaryClassFor(
+    const Persistent<ObjectTemplate>* instanceTemplate, const Local<Value>& prototype,
+    const Local<Value>& callSuper, const Local<Value>& metadata,
+    const Local<Value>& implementationObject, DispatchOverrides* dispatchOverrides) {
+  auto address = reinterpret_cast<uintptr_t>(instanceTemplate);
+  CanaryClass*& slot = m_canaryClasses[((address >> 4) ^ (address >> 9)) % kCanaryClassSlots];
+  // Global == Local compares the objects, and an empty handle equals only an empty one.
+  if (slot != nullptr && slot->instanceTemplate == instanceTemplate &&
+      slot->prototype == prototype && slot->callSuper == callSuper &&
+      slot->metadata == metadata && slot->implementationObject == implementationObject &&
+      slot->dispatchOverrides == dispatchOverrides) {
+    return slot;
+  }
+  auto isolate = m_isolate;
+  auto cls = new CanaryClass();
+  cls->instanceTemplate = instanceTemplate;
+  cls->dispatchOverrides = dispatchOverrides;
+  cls->prototype.Reset(isolate, prototype);
+  cls->callSuper.Reset(isolate, callSuper);
+  cls->metadata.Reset(isolate, metadata);
+  if (!implementationObject.IsEmpty()) {
+    cls->implementationObject.Reset(isolate, implementationObject);
+  }
+  if (slot != nullptr) {
+    slot->slot = nullptr;
+  }
+  slot = cls;
+  cls->slot = &slot;
+  return cls;
+}
+
+ObjectManager::CanaryRecord* ObjectManager::FindCanaryRecord(int javaObjectID) {
+  return m_canaryRecordCount == 0 ? nullptr : m_canaryRecords.Find(javaObjectID);
+}
+
+ObjectManager::CanaryRecord* ObjectManager::NewCanaryRecord(int javaObjectID) {
+  auto record = new CanaryRecord();
+  record->id = javaObjectID;
+  if (!m_canaryRecords.Insert(javaObjectID, record)) {
+    NS_DCHECK(false);
+    delete record;
+    return m_canaryRecords.Find(javaObjectID);
+  }
+  m_canaryRecordCount++;
+  return record;
+}
+
+void ObjectManager::EraseCanaryRecord(int javaObjectID) {
+  if (auto live = m_idToObject.Find(javaObjectID)) {
+    live->record = nullptr;
+  }
+  if (CanaryRecord* record = FindCanaryRecord(javaObjectID)) {
+    ForgetStateNames(record);
+    m_canaryRecords.Erase(javaObjectID);
+    m_canaryRecordCount--;
+    delete record;
+  }
+}
+
+void ObjectManager::CacheStateName(CanaryHandle* canary, const Local<Name>& property) {
+  CanaryRecord* record = canary->record;
+  if (record == nullptr || record->stateNotPlain || record->state.IsEmpty()) {
+    return;
+  }
+  size_t index = StateNameSet(record);
+  StateName* set = m_stateNames[index];
+  for (size_t way = 0; way < kStateNameWays; way++) {
+    if (set[way].record == record && set[way].name == property) {
+      return;
+    }
+  }
+  StateName& entry = set[m_stateNameVictims[index]];
+  m_stateNameVictims[index] = (m_stateNameVictims[index] + 1) % kStateNameWays;
+  entry.record = record;
+  entry.name.Reset(m_isolate, property);
+}
+
+void ObjectManager::ForgetStateName(CanaryHandle* canary, const Local<Name>& property) {
+  CanaryRecord* record = canary->record;
+  if (record == nullptr) {
+    return;
+  }
+  StateName* set = m_stateNames[StateNameSet(record)];
+  for (size_t way = 0; way < kStateNameWays; way++) {
+    if (set[way].record == record && set[way].name == property) {
+      set[way].record = nullptr;
+      set[way].name.Reset();
+    }
+  }
+}
+
+void ObjectManager::ForgetStateNames(CanaryRecord* record) {
+  StateName* set = m_stateNames[StateNameSet(record)];
+  for (size_t way = 0; way < kStateNameWays; way++) {
+    if (set[way].record == record) {
+      set[way].record = nullptr;
+      set[way].name.Reset();
+    }
+  }
+}
+
+FieldCallbackData* ObjectManager::CheckedInstanceField(CanaryHandle* canary,
+                                                       const Local<Object>& holder,
+                                                       const Local<Name>& property,
+                                                       uint32_t tag) {
+  Local<Value> prototype = holder->GetPrototype();
+  if (!prototype->IsObject()) {
+    return nullptr;
+  }
+  const FieldWrite* set = m_fieldWrites[FieldWriteSet(tag, prototype)];
+  for (size_t way = 0; way < kFieldWriteWays; way++) {
+    const FieldWrite& entry = set[way];
+    if (entry.name != property || entry.prototype != prototype) {
+      continue;
+    }
+    Local<Context> context = m_isolate->GetCurrentContext();
+    // The state has every own property of the canary.
+    CanaryRecord* record = canary->record;
+    if (record != nullptr && !record->state.IsEmpty() &&
+        record->state.Get(m_isolate)->HasRealNamedProperty(context, property).FromMaybe(true)) {
+      return nullptr;
+    }
+    Local<Value> object = prototype;
+    for (int i = 0; i < entry.depth; i++) {
+      Local<Object> below = object.As<Object>();
+      if (below->HasRealNamedProperty(context, property).FromMaybe(true)) {
+        return nullptr;
+      }
+      object = below->GetPrototype();
+      if (!object->IsObject()) {
+        return nullptr;
+      }
+    }
+    if (entry.depth > 0 && entry.owner != object) {
+      return nullptr;
+    }
+    // Every own property of a canary is in its state, so none can shadow the field.
+    NS_DCHECK(!holder->HasRealNamedProperty(context, property).FromMaybe(false));
+    m_lifetimeStats.canaryCachedFieldWrites++;
+    return entry.field;
+  }
+  return nullptr;
+}
+
+void ObjectManager::CacheInstanceField(const Local<Object>& holder, const Local<Object>& owner,
+                                       int depth, const Local<Name>& property,
+                                       FieldCallbackData* field) {
+  Local<Value> prototype = holder->GetPrototype();
+  if (!prototype->IsObject() || depth < 0) {
+    return;
+  }
+  uint32_t tag = FieldNameTag(property);
+  size_t nameIndex = FieldNameSet(tag);
+  uint32_t* tags = m_fieldNameTags[nameIndex];
+  if (std::find(tags, tags + kFieldNameWays, tag) == tags + kFieldNameWays) {
+    uint32_t* empty = std::find(tags, tags + kFieldNameWays, 0u);
+    if (empty == tags + kFieldNameWays) {
+      empty = &tags[m_fieldNameVictims[nameIndex]];
+      m_fieldNameVictims[nameIndex] = (m_fieldNameVictims[nameIndex] + 1) % kFieldNameWays;
+    }
+    *empty = tag;
+  }
+  size_t index = FieldWriteSet(tag, prototype);
+  FieldWrite* set = m_fieldWrites[index];
+  FieldWrite* entry = nullptr;
+  for (size_t way = 0; way < kFieldWriteWays && entry == nullptr; way++) {
+    if (set[way].name == property && set[way].prototype == prototype) {
+      entry = &set[way];
+    }
+  }
+  for (size_t way = 0; way < kFieldWriteWays && entry == nullptr; way++) {
+    if (set[way].prototype.IsEmpty()) {
+      entry = &set[way];
+    }
+  }
+  if (entry == nullptr) {
+    entry = &set[m_fieldWriteVictims[index]];
+    m_fieldWriteVictims[index] = (m_fieldWriteVictims[index] + 1) % kFieldWriteWays;
+  }
+  entry->name.Reset(m_isolate, property);
+  entry->prototype.Reset(m_isolate, prototype.As<Object>());
+  entry->prototype.SetWeak();
+  if (depth > 0) {
+    entry->owner.Reset(m_isolate, owner);
+    entry->owner.SetWeak();
+  } else {
+    entry->owner.Reset();
+  }
+  entry->field = field;
+  entry->depth = depth;
+}
+
+bool ObjectManager::EnsureJavaStrong(int javaObjectID, CanaryRecord* record) {
+  if (!record->javaWeak) {
+    return true;
+  }
+  JEnv env;
+  AssertIsolateLocked();
+  bool alive = env.CallBooleanMethod(m_javaRuntimeObject, STRENGTHEN_INSTANCE_METHOD_ID,
+                                     javaObjectID) == JNI_TRUE;
+  if (!alive) {
+    // Collected; the watcher's report has not arrived yet.
+    EraseCanaryRecord(javaObjectID);
+    return false;
+  }
+  record->javaWeak = false;
+  return true;
+}
+
+Local<Object> ObjectManager::RebuildCanary(int javaObjectID) {
+  return RebuildCanary(javaObjectID, FindCanaryRecord(javaObjectID));
+}
+
+Local<Object> ObjectManager::RebuildCanary(int javaObjectID, CanaryRecord* record) {
+  if (record == nullptr || record->cls == nullptr) {
+    return Local<Object>();
+  }
+  auto isolate = m_isolate;
+  EscapableHandleScope handleScope(isolate);
+  if (!EnsureJavaStrong(javaObjectID, record)) {
+    return handleScope.Escape(Local<Object>());
+  }
+  if (!record->shell.IsEmpty()) {
+    Local<Object> canary = record->shell.Get(isolate)->Clone(isolate);
+    m_lifetimeStats.canaryRebuilds++;
+    Link(canary, javaObjectID, record->clazz, LinkKind::kExtended, nullptr,
+         record->cls->dispatchOverrides, record, false);
+    return handleScope.Escape(canary);
+  }
+
+  const CanaryClass* cls = record->cls;
+  NS_DCHECK(cls->instanceTemplate != nullptr);
+  if (cls->instanceTemplate == nullptr) {
+    return handleScope.Escape(Local<Object>());
+  }
+  auto context = isolate->GetCurrentContext();
+  Local<Object> canary;
+  if (!cls->instanceTemplate->Get(isolate)->NewInstance(context).ToLocal(&canary)) {
+    return handleScope.Escape(Local<Object>());
+  }
+  Local<Value> prototype = cls->prototype.Get(isolate);
+  if (!prototype.IsEmpty() && (prototype->IsObject() || prototype->IsNull()) &&
+      !prototype->StrictEquals(canary->GetPrototype())) {
+    (void) canary->SetPrototype(context, prototype);
+  }
+  canary->SetInternalField(static_cast<int>(MetadataNodeKeys::CallSuper),
+                           cls->callSuper.Get(isolate));
+  canary->SetInternalField(static_cast<int>(MetadataNodeKeys::Metadata),
+                           cls->metadata.Get(isolate));
+  if (!cls->implementationObject.IsEmpty()) {
+    V8SetPrivateValue(isolate, canary, V8StringConstants::GetImplementationObject(isolate),
+                      cls->implementationObject.Get(isolate));
+  }
+  m_lifetimeStats.canaryRebuilds++;
+  Link(canary, javaObjectID, record->clazz, LinkKind::kExtended, nullptr, cls->dispatchOverrides,
+       record);
+  // Taken before JS can reach the canary, so it holds nothing JS adds later
+  // (#private brands, weak-collection keys); Link sets each clone's JsInfo.
+  Local<Object> shell = canary->Clone(isolate);
+  shell->SetInternalField(static_cast<int>(MetadataNodeKeys::JsInfo), Undefined(isolate));
+  record->shell.Reset(isolate, shell);
+  return handleScope.Escape(canary);
+}
+
+ObjectManager::ObjectWeakCallbackState* ObjectManager::CanaryOf(const Local<Object>& holder) {
+  if (!HasMetadataField(holder)) {
+    return nullptr;
+  }
+  int id = LinkedIdOf(holder);
+  if (id == -1) {
+    return nullptr;
+  }
+  auto state = m_idToObject.Find(id);
+  // A `super` object shares its owner's id but is not the canary.
+  if (state == nullptr || !state->canary || !state->linked || *state->target != holder) {
+    return nullptr;
+  }
+  return state;
+}
+
+bool ObjectManager::IsCanary(const Local<Object>& holder) {
+  auto state = CanaryOf(holder);
+  return state != nullptr && state->keepsState;
+}
+
+bool ObjectManager::ExistingCanaryState(const Local<Object>& holder, Local<Object>* out) {
+  auto state = CanaryOf(holder);
+  if (state == nullptr || !state->keepsState) {
+    return false;
+  }
+  CanaryRecord* record = FindCanaryRecord(state->javaObjectID);
+  if (record == nullptr || record->state.IsEmpty()) {
+    return false;
+  }
+  *out = record->state.Get(m_isolate);
+  return true;
+}
+
+bool ObjectManager::CanaryStateForWrite(const Local<Object>& holder, Local<Object>* out) {
+  if (ExistingCanaryState(holder, out)) {
+    return true;
+  }
+  auto state = CanaryOf(holder);
+  if (state == nullptr || !state->keepsState) {
+    return false;
+  }
+  *out = AttachState(state, NewEmptyState());
+  return true;
+}
+
+Local<Object> ObjectManager::AttachState(CanaryHandle* canary, const Local<Object>& fresh) {
+  CanaryRecord* record = RecordForWrite(canary);
+  record->state.Reset(m_isolate, fresh);
+  m_lifetimeStats.canaryStates++;
+  return fresh;
+}
+
+Local<Object> ObjectManager::NewStateWith(CanaryHandle* canary, Local<Name> property,
+                                          Local<Value> value) {
+  // JS the write handler ran after it found no state (a Proxy trap on the
+  // prototype chain) may have made one for the canary since.
+  Local<Object> existing = StateOf(canary);
+  if (!existing.IsEmpty()) {
+    (void)existing->CreateDataProperty(m_isolate->GetCurrentContext(), property, value);
+    return existing;
+  }
+  Local<Object> fresh = NewEmptyState();
+  (void)fresh->CreateDataProperty(m_isolate->GetCurrentContext(), property, value);
+  return AttachState(canary, fresh);
+}
+
+// A fast-mode object with a null prototype: states made from one copy share
+// its map, so states that get the same names in the same order share their
+// maps' transitions. Object::New with a null prototype makes a dictionary.
+Local<Object> ObjectManager::NewEmptyState() {
+  if (m_emptyState.IsEmpty()) {
+    Local<Object> empty = Object::New(m_isolate);
+    (void)empty->SetPrototype(m_isolate->GetCurrentContext(), Null(m_isolate));
+    m_emptyState.Reset(m_isolate, empty);
+  }
+  return m_emptyState.Get(m_isolate)->Clone(m_isolate);
+}
+
+ObjectManager::CanaryRecord* ObjectManager::RecordForWrite(ObjectWeakCallbackState* canary) {
+  CanaryRecord* record = canary->record;
+  if (record == nullptr) {
+    record = FindCanaryRecord(canary->javaObjectID);
+  }
+  if (record == nullptr) {
+    record = NewCanaryRecord(canary->javaObjectID);
+  }
+  canary->record = record;
+  return record;
+}
+
+Local<Object> ObjectManager::StateOf(CanaryHandle* canary) {
+  CanaryRecord* record = canary->record;
+  return record != nullptr && !record->state.IsEmpty() ? record->state.Get(m_isolate)
+                                                       : Local<Object>();
+}
+
+bool ObjectManager::StateIsPlain(CanaryHandle* canary) {
+  return canary->record == nullptr || !canary->record->stateNotPlain;
+}
+
+void ObjectManager::SetStateNotPlain(CanaryHandle* canary) {
+  if (canary->record != nullptr) {
+    canary->record->stateNotPlain = true;
+  }
+}
+
+Local<Object> ObjectManager::StateForWrite(CanaryHandle* canary) {
+  Local<Object> existing = StateOf(canary);
+  if (!existing.IsEmpty()) {
+    return existing;
+  }
+  return AttachState(canary, NewEmptyState());
+}
+
+void ObjectManager::CanaryDiedStatic(
+    const WeakCallbackInfo<ObjectWeakCallbackState>& data) {
+  ObjectWeakCallbackState* state = data.GetParameter();
+  ObjectManager* thisPtr = state->thisPtr;
+  state->handle.Reset();
+  uint32_t id = state->javaObjectID;
+  if (thisPtr->m_idToObject.Find(id) == state) {
+    thisPtr->m_idToObject.Erase(id);
+  }
+  if (state->linked) {
+    if (CanaryRecord* record = thisPtr->FindCanaryRecord(id)) {
+      if (state->objectClazz != nullptr) {
+        record->clazz = state->objectClazz;
+      }
+    }
+    thisPtr->m_pendingCanaryDeaths.push_back(static_cast<jint>(id));
+  }
+  thisPtr->DropRekeyPending(state);
+  delete state;
+}
+
+void ObjectManager::CanaryGCEpilogue(Isolate* isolate, GCType type, GCCallbackFlags flags,
+                                     void* data) {
+  auto thisPtr = static_cast<ObjectManager*>(data);
+  if (!thisPtr->m_pendingCanaryDeaths.empty()) {
+    // Same as the finalizers': the next JS<->Java crossing flushes; this task
+    // covers a thread that goes idle first.
+    constexpr double kIdleFlushDelayMs = 4;
+    thisPtr->ScheduleFinalizedBatchFlush(kIdleFlushDelayMs);
+  }
+}
+
+bool ObjectManager::FlushCanaryDeaths() {
+  ReleaseCollectedCanaryStates();
+  if (m_pendingCanaryDeaths.empty()) {
+    return true;
+  }
+  if (!m_deathInboxOpen) {
+    auto runtime = Runtime::GetRuntime(m_isolate);
+    m_deathInboxRuntimeId = runtime->GetId();
+    WrapperLifetimeCanary::OpenDeathInbox(m_deathInboxRuntimeId, runtime->GetEventLoop());
+    m_deathInboxOpen = true;
+  }
+  auto deaths = std::move(m_pendingCanaryDeaths);
+  m_pendingCanaryDeaths.clear();
+  std::sort(deaths.begin(), deaths.end());
+  deaths.erase(std::unique(deaths.begin(), deaths.end()), deaths.end());
+
+  std::vector<jint> weaken;
+  std::vector<jint> release;
+  for (jint id : deaths) {
+    if (m_idToObject.Find(id) != nullptr) {
+      // A new canary was built since: the Java side stays strong.
+      continue;
+    }
+    // Weakening is idempotent: an id a failed batch already weakened is sent again.
+    if (FindCanaryRecord(id) == nullptr) {
+      release.push_back(id);
+    } else {
+      weaken.push_back(id);
+    }
+  }
+  if (weaken.empty() && release.empty()) {
+    return true;
+  }
+
+  JEnv env;
+  JNIEnv* raw = env;
+  auto toJava = [raw](const std::vector<jint>& ids) -> jintArray {
+    if (ids.empty()) {
+      return nullptr;
+    }
+    auto count = static_cast<jsize>(ids.size());
+    jintArray array = raw->NewIntArray(count);
+    if (array != nullptr) {
+      raw->SetIntArrayRegion(array, 0, count, ids.data());
+    }
+    return array;
+  };
+  JniLocalRef weakenArray(toJava(weaken));
+  JniLocalRef releaseArray(toJava(release));
+  bool failed = (!weaken.empty() && weakenArray.IsNull()) ||
+                (!release.empty() && releaseArray.IsNull());
+  if (!release.empty()) {
+    m_releaseCount++;
+  }
+  if (!failed) {
+    AssertIsolateLocked();
+    raw->CallVoidMethod(m_javaRuntimeObject, PROCESS_CANARY_BATCH_METHOD_ID,
+                        (jintArray) weakenArray, static_cast<jint>(weaken.size()),
+                        (jintArray) releaseArray, static_cast<jint>(release.size()));
+    failed = raw->ExceptionCheck();
+  }
+  if (failed) {
+    if (raw->ExceptionCheck()) {
+      raw->ExceptionDescribe();
+      raw->ExceptionClear();
+    }
+    // Java may have weakened some of them before failing: a canary rebuilt
+    // meanwhile must make its object strong again.
+    for (jint id : weaken) {
+      if (CanaryRecord* record = FindCanaryRecord(id)) {
+        record->javaWeak = true;
+      }
+    }
+    m_pendingCanaryDeaths.insert(m_pendingCanaryDeaths.end(), deaths.begin(), deaths.end());
+    return false;
+  }
+
+  m_lifetimeStats.collected += release.size();
+  if (!weaken.empty()) {
+    std::vector<jint> results(weaken.size());
+    raw->GetIntArrayRegion((jintArray) weakenArray, 0, static_cast<jsize>(weaken.size()),
+                           results.data());
+    for (size_t i = 0; i < weaken.size(); i++) {
+      if (results[i] < 0) {
+        // Never registered (a failed construction), or already collected.
+        EraseCanaryRecord(weaken[i]);
+        continue;
+      }
+      if (CanaryRecord* record = FindCanaryRecord(weaken[i])) {
+        record->javaWeak = true;
+        m_lifetimeStats.weakened++;
+      }
+    }
+  }
+  return true;
+}
+
+std::map<std::string, ObjectManager::ClassCounts> ObjectManager::GetWrapperClassCounts() {
+  std::map<std::string, ClassCounts> counts;
+  std::unordered_map<jclass, std::string> names;
+  auto nameOf = [&names](jclass clazz) -> const std::string& {
+    auto it = names.find(clazz);
+    if (it != names.end()) {
+      return it->second;
+    }
+    std::string name = clazz != nullptr ? GetClassName(clazz) : std::string("<unknown>");
+    std::replace(name.begin(), name.end(), '/', '.');
+    return names.emplace(clazz, std::move(name)).first->second;
+  };
+  m_idToObject.ForEach([&](ObjectWeakCallbackState* state) {
+    if (!state->linked) {
+      return;
+    }
+    ClassCounts& entry = counts[nameOf(state->objectClazz)];
+    entry.wrappers++;
+    if (state->canary) {
+      entry.canaries++;
+    }
+  });
+  m_canaryRecords.ForEach([&](CanaryRecord* record) {
+    if (record->state.IsEmpty()) {
+      return;
+    }
+    jclass clazz = record->clazz;
+    if (auto live = m_idToObject.Find(record->id)) {
+      clazz = live->objectClazz;
+    }
+    counts[nameOf(clazz)].states++;
+  });
+  return counts;
+}
+
+namespace {
+// Only an object with a Metadata field can be a canary, released ones included;
+// a Proxy is a key of its own.
+bool MaybeCanary(Local<Value> value) {
+  return value->IsObject() && !value->IsProxy() &&
+         ObjectManager::HasMetadataField(value.As<Object>());
+}
+
+void MaybeCanaryCallback(const FunctionCallbackInfo<Value>& info) {
+  info.GetReturnValue().Set(MaybeCanary(info[0]));
+}
+
+#if NATIVESCRIPT_ENABLE_FAST_API
+bool FastMaybeCanary(Local<Value> receiver, Local<Value> value) {
+  return MaybeCanary(value);
+}
+
+const CFunction kFastMaybeCanary = CFunction::Make(FastMaybeCanary);
+#endif
+}  // namespace
+
+bool ObjectManager::AddWeakCollectionFunctions(Local<Context> context, Local<Object> binding) {
+#if NATIVESCRIPT_ENABLE_FAST_API
+  tns::SetFastMethodNoSideEffect(context, binding, "maybeCanary", MaybeCanaryCallback,
+                                 &kFastMaybeCanary);
+#else
+  tns::SetMethodNoSideEffect(context, binding, "maybeCanary", MaybeCanaryCallback);
+#endif
+  auto isolate = m_isolate;
+  Local<Function> unwrap;
+  Local<Function> wrap;
+  Local<Function> takeRekeys;
+  std::shared_ptr<BackingStore> store =
+      ArrayBuffer::NewBackingStore(isolate, sizeof(int32_t));
+  m_rekeyPendingCount = static_cast<int32_t*>(store->Data());
+  *m_rekeyPendingCount = 0;
+  Local<Int32Array> pendingRekeys = Int32Array::New(ArrayBuffer::New(isolate, store), 0, 1);
+  m_rekeyPendingArray.Reset(isolate, pendingRekeys);
+  return Function::New(context, UnwrapForWeakCollection).ToLocal(&unwrap) &&
+         Function::New(context, WrapForWeakCollection).ToLocal(&wrap) &&
+         Function::New(context, TakeRekeysForWeakCollection).ToLocal(&takeRekeys) &&
+         binding->Set(context, ArgConverter::ConvertToV8String(isolate, "unwrap"), unwrap)
+             .FromMaybe(false) &&
+         binding->Set(context, ArgConverter::ConvertToV8String(isolate, "wrap"), wrap)
+             .FromMaybe(false) &&
+         binding->Set(context, ArgConverter::ConvertToV8String(isolate, "takeRekeys"), takeRekeys)
+             .FromMaybe(false) &&
+         binding->Set(context, ArgConverter::ConvertToV8String(isolate, "pendingRekeys"),
+                      pendingRekeys)
+             .FromMaybe(false);
+}
+
+// unwrap(value, create): the weak collections' key for a canary's Java object,
+// a frozen, null-prototype object that lives as long as the object's record,
+// that is, until Java collects the object. Lookups pass `create` false and never
+// make one: with no key yet, no entry can be keyed by it. The value itself for
+// anything that is not a canary, a Proxy included (it is a key of its own).
+namespace {
+// Null rather than a throw while the isolate has no runtime.
+ObjectManager* WeakCollectionManagerOf(Isolate* isolate) {
+  Runtime* runtime = Runtime::TryGetRuntime(isolate);
+  return runtime != nullptr ? runtime->GetObjectManager() : nullptr;
+}
+
+void RethrowToV8(const char* what) {
+  NativeScriptException nsEx(std::string("Error: c++ exception: ") + what);
+  nsEx.ReThrowToV8();
+}
+}  // namespace
+
+void ObjectManager::UnwrapForWeakCollection(const FunctionCallbackInfo<Value>& info) {
+  try {
+    Isolate* isolate = info.GetIsolate();
+    Local<Value> value = info[0];
+    bool create = info[1]->IsTrue();
+    info.GetReturnValue().Set(value);
+    // Canaries, released ones included, are runtime objects with a Metadata field.
+    if (!value->IsObject() || value->IsProxy() || !HasMetadataField(value.As<Object>())) {
+      return;
+    }
+    ObjectManager* thisPtr = WeakCollectionManagerOf(isolate);
+    if (thisPtr == nullptr) {
+      return;
+    }
+    thisPtr->m_lifetimeStats.weakCollectionNativeCalls++;
+    Local<Object> holder = value.As<Object>();
+    Local<Context> context = isolate->GetCurrentContext();
+    ObjectWeakCallbackState* live = thisPtr->CanaryOf(holder);
+    CanaryRecord* record = live != nullptr ? thisPtr->FindCanaryRecord(live->javaObjectID) : nullptr;
+    if (record != nullptr && !record->key.IsEmpty()) {
+      info.GetReturnValue().Set(record->key.Get(isolate));
+      return;
+    }
+    if (live == nullptr) {
+      // A canary whose link was released keeps its key itself.
+      Local<Value> key;
+      if (holder->GetPrivate(context, thisPtr->m_keyOfReleased.Get(isolate)).ToLocal(&key) &&
+          key->IsObject()) {
+        info.GetReturnValue().Set(key);
+      }
+      return;
+    }
+    if (!create) {
+      return;
+    }
+    Local<Object> newKey = Object::New(isolate, Null(isolate), nullptr, nullptr, 0);
+    if (!newKey
+             ->SetPrivate(context, thisPtr->m_objectOfKey.Get(isolate),
+                          Integer::NewFromUnsigned(isolate, live->javaObjectID))
+             .FromMaybe(false) ||
+        !newKey->SetIntegrityLevel(context, IntegrityLevel::kFrozen).FromMaybe(false)) {
+      return;
+    }
+    thisPtr->RecordForWrite(live)->key.Reset(isolate, newKey);
+    info.GetReturnValue().Set(newKey);
+  } catch (NativeScriptException& e) {
+    e.ReThrowToV8();
+  } catch (std::exception& e) {
+    RethrowToV8(e.what());
+  } catch (...) {
+    RethrowToV8("unknown");
+  }
+}
+
+// wrap(key): the Java object a key stands for, as its live canary or a new one
+// (with its state, when it keeps one), or undefined once Java collected it.
+// Anything that is not a key passes through.
+void ObjectManager::WrapForWeakCollection(const FunctionCallbackInfo<Value>& info) {
+  try {
+    Isolate* isolate = info.GetIsolate();
+    Local<Value> value = info[0];
+    info.GetReturnValue().Set(value);
+    if (!value->IsObject()) {
+      return;
+    }
+    ObjectManager* thisPtr = WeakCollectionManagerOf(isolate);
+    if (thisPtr == nullptr) {
+      return;
+    }
+    thisPtr->m_lifetimeStats.weakCollectionNativeCalls++;
+    Local<Context> context = isolate->GetCurrentContext();
+    Local<Object> key = value.As<Object>();
+    Local<Value> idValue;
+    if (!key->GetPrivate(context, thisPtr->m_objectOfKey.Get(isolate)).ToLocal(&idValue) ||
+        !idValue->IsUint32()) {
+      return;
+    }
+    // The key of a released canary lives exactly as long as the canary.
+    Local<Value> released;
+    if (key->GetPrivate(context, thisPtr->m_releasedOfKey.Get(isolate)).ToLocal(&released) &&
+        released->IsObject()) {
+      info.GetReturnValue().Set(released);
+      return;
+    }
+    info.GetReturnValue().SetUndefined();
+    int id = static_cast<int>(idValue.As<Uint32>()->Value());
+    CanaryRecord* record = thisPtr->FindCanaryRecord(id);
+    if (record == nullptr || record->key.IsEmpty() || record->key.Get(isolate) != key) {
+      return;
+    }
+    if (auto live = thisPtr->m_idToObject.Find(id)) {
+      info.GetReturnValue().Set(thisPtr->JsObjectFor(live));
+      return;
+    }
+    Local<Object> result = thisPtr->RebuildCanary(id);
+    if (result.IsEmpty() && thisPtr->FindCanaryRecord(id) != nullptr) {
+      // A plain object: a wrapper made from it the usual way links to its record,
+      // and gets its state back in scope.
+      JniLocalRef javaObject(thisPtr->JavaObjectOrNull(id));
+      if (!javaObject.IsNull()) {
+        result = thisPtr->GetOrCreateJSWrapper(javaObject);
+      }
+    }
+    if (!result.IsEmpty()) {
+      info.GetReturnValue().Set(result);
+    }
+  } catch (NativeScriptException& e) {
+    e.ReThrowToV8();
+  } catch (std::exception& e) {
+    RethrowToV8(e.what());
+  } catch (...) {
+    RethrowToV8("unknown");
+  }
+}
+
+void ObjectManager::MarkRekeyPending(ObjectWeakCallbackState* state) {
+  if (m_rekeyPendingCount == nullptr || state->rekeyPending) {
+    return;
+  }
+  // Stale ids pile up only while JS makes no lookup that misses; prune them
+  // once they outnumber the live ones. An id is queued once per canary built
+  // for it, and every copy looks live while its latest canary is pending, so
+  // keep one copy of each; takeRekeys does not depend on their order.
+  if (m_rekeyPendingIds.size() >= 64 &&
+      m_rekeyPendingIds.size() > 2 * static_cast<size_t>(*m_rekeyPendingCount)) {
+    m_rekeyPendingIds.erase(
+        std::remove_if(m_rekeyPendingIds.begin(), m_rekeyPendingIds.end(),
+                       [this](uint32_t id) {
+                         auto live = m_idToObject.Find(id);
+                         return live == nullptr || !live->rekeyPending;
+                       }),
+        m_rekeyPendingIds.end());
+    std::sort(m_rekeyPendingIds.begin(), m_rekeyPendingIds.end());
+    m_rekeyPendingIds.erase(std::unique(m_rekeyPendingIds.begin(), m_rekeyPendingIds.end()),
+                            m_rekeyPendingIds.end());
+  }
+  state->rekeyPending = true;
+  m_rekeyPendingIds.push_back(state->javaObjectID);
+  ++*m_rekeyPendingCount;
+}
+
+// takeRekeys(): [canary, key, canary, key, ...] for every live canary of a
+// keyed object built since the last call. A canary whose link was released
+// since holds its key itself.
+void ObjectManager::TakeRekeysForWeakCollection(const FunctionCallbackInfo<Value>& info) {
+  try {
+    Isolate* isolate = info.GetIsolate();
+    ObjectManager* thisPtr = WeakCollectionManagerOf(isolate);
+    if (thisPtr == nullptr) {
+      info.GetReturnValue().Set(Array::New(isolate, 0));
+      return;
+    }
+    thisPtr->m_lifetimeStats.weakCollectionNativeCalls++;
+    std::vector<uint32_t>& ids = thisPtr->m_rekeyTakenIds;
+    ids.swap(thisPtr->m_rekeyPendingIds);
+    if (thisPtr->m_rekeyPendingCount != nullptr) {
+      *thisPtr->m_rekeyPendingCount = 0;
+    }
+    // Handles only until every pair is taken: an allocation could start a
+    // collection, whose weak callbacks free registrations.
+    constexpr size_t kInlinePairs = 8;
+    Local<Value> inlinePairs[2 * kInlinePairs];
+    LocalVector<Value> morePairs(isolate);
+    size_t count = 0;
+    bool released = false;
+    auto add = [&](Local<Value> canary, Local<Value> key) {
+      if (count < kInlinePairs) {
+        inlinePairs[2 * count] = canary;
+        inlinePairs[2 * count + 1] = key;
+      } else {
+        if (morePairs.empty()) {
+          morePairs.insert(morePairs.end(), inlinePairs, inlinePairs + 2 * kInlinePairs);
+        }
+        morePairs.push_back(canary);
+        morePairs.push_back(key);
+      }
+      count++;
+    };
+    for (uint32_t id : ids) {
+      auto live = thisPtr->m_idToObject.Find(id);
+      if (live == nullptr || !live->rekeyPending) {
+        continue;
+      }
+      live->rekeyPending = false;
+      Local<Object> canary = Local<Object>::New(isolate, *live->target);
+      if (live->record != nullptr && !live->record->key.IsEmpty()) {
+        add(canary, live->record->key.Get(isolate));
+      } else {
+        add(canary, Local<Value>());
+        released = true;
+      }
+    }
+    ids.clear();
+    Local<Value>* pairs = count <= kInlinePairs ? inlinePairs : morePairs.data();
+    if (released) {
+      Local<Context> context = isolate->GetCurrentContext();
+      Local<Private> keyOfReleased = thisPtr->m_keyOfReleased.Get(isolate);
+      size_t kept = 0;
+      for (size_t i = 0; i < count; i++) {
+        Local<Value> canary = pairs[2 * i];
+        Local<Value> key = pairs[2 * i + 1];
+        if (key.IsEmpty() &&
+            (!canary.As<Object>()->GetPrivate(context, keyOfReleased).ToLocal(&key) ||
+             !key->IsObject())) {
+          continue;
+        }
+        pairs[2 * kept] = canary;
+        pairs[2 * kept + 1] = key;
+        kept++;
+      }
+      count = kept;
+    }
+    info.GetReturnValue().Set(Array::New(isolate, pairs, 2 * count));
+  } catch (NativeScriptException& e) {
+    e.ReThrowToV8();
+  } catch (std::exception& e) {
+    RethrowToV8(e.what());
+  } catch (...) {
+    RethrowToV8("unknown");
+  }
+}
+
+void ObjectManager::KeepWeakCollectionKey(int javaObjectID) {
+  CanaryRecord* record = FindCanaryRecord(javaObjectID);
+  auto live = m_idToObject.Find(javaObjectID);
+  if (record == nullptr || record->key.IsEmpty() || live == nullptr || !live->canary ||
+      m_keyOfReleased.IsEmpty()) {
+    return;
+  }
+  Local<Context> context = m_isolate->GetCurrentContext();
+  Local<Object> key = record->key.Get(m_isolate);
+  // Private symbols bypass the canary's write handler, and V8 lets them be
+  // added to the frozen key.
+  Local<Object> canary = Local<Object>::New(m_isolate, *live->target);
+  (void)canary->SetPrivate(context, m_keyOfReleased.Get(m_isolate), key);
+  (void)key->SetPrivate(context, m_releasedOfKey.Get(m_isolate), canary);
+}
+
+jobject ObjectManager::JavaObjectOrNull(int javaObjectID) {
+  JEnv env;
+  JNIEnv* raw = env;
+  AssertIsolateLocked();
+  // getJavaObjectByID throws for an id whose object was collected.
+  jobject object = raw->CallObjectMethod(m_javaRuntimeObject, GET_JAVAOBJECT_BY_ID_METHOD_ID,
+                                         javaObjectID);
+  if (raw->ExceptionCheck()) {
+    raw->ExceptionClear();
+    return nullptr;
+  }
+  return object;
+}
+
+#ifdef APPLICATION_IN_DEBUG
+std::vector<ObjectManager::LeakProbeEntry> ObjectManager::GetLeakProbeEntries() {
+  auto isolate = m_isolate;
+  std::unordered_map<jclass, std::string> names;
+  auto nameOf = [&names](jclass clazz) -> std::string {
+    auto it = names.find(clazz);
+    if (it != names.end()) {
+      return it->second;
+    }
+    std::string name = clazz != nullptr ? GetClassName(clazz) : std::string("<unknown>");
+    std::replace(name.begin(), name.end(), '/', '.');
+    names.emplace(clazz, name);
+    return name;
+  };
+  std::unordered_map<int, size_t> byId;
+  std::vector<LeakProbeEntry> entries;
+  m_idToObject.ForEach([&](ObjectWeakCallbackState* state) {
+    if (!state->linked || state->target->IsEmpty()) {
+      return;
+    }
+    LeakProbeEntry entry;
+    entry.id = static_cast<int>(state->javaObjectID);
+    entry.className = nameOf(state->objectClazz);
+    entry.wrapper = state->target->Get(isolate);
+    // A resurrecting wrapper's object turns weak once its wrapper was first collected;
+    // one still queued from its first collection is garbage the next flush settles.
+    entry.wrapperHoldsJava = state->canary || (!state->javaWeakened && !state->queued);
+    entry.javaKeepsWrapper = !state->canary && state->javaWeakened;
+    byId.emplace(entry.id, entries.size());
+    entries.push_back(std::move(entry));
+  });
+  m_canaryRecords.ForEach([&](CanaryRecord* record) {
+    int id = record->id;
+    auto it = byId.find(id);
+    if (it == byId.end()) {
+      LeakProbeEntry entry;
+      entry.id = id;
+      entry.className = nameOf(record->clazz);
+      it = byId.emplace(id, entries.size()).first;
+      entries.push_back(std::move(entry));
+    }
+    LeakProbeEntry& entry = entries[it->second];
+    if (const CanaryClass* cls = record->cls) {
+      const Global<Value>* kept[] = {&cls->prototype, &cls->callSuper, &cls->metadata,
+                                     &cls->implementationObject};
+      for (const Global<Value>* value : kept) {
+        if (!value->IsEmpty()) {
+          entry.recordValues.push_back(value->Get(isolate));
+        }
+      }
+    }
+    if (!record->shell.IsEmpty()) {
+      entry.recordValues.push_back(record->shell.Get(isolate));
+    }
+    if (!record->state.IsEmpty()) {
+      entry.recordValues.push_back(record->state.Get(isolate));
+    }
+    if (!record->key.IsEmpty()) {
+      entry.recordValues.push_back(record->key.Get(isolate));
+    }
+  });
+  return entries;
+}
+
+jobjectArray ObjectManager::LeakProbeObjects(const std::vector<LeakProbeEntry>& entries) {
+  JEnv env;
+  JNIEnv* raw = env;
+  jclass objectClass = env.FindClass("java/lang/Object");
+  jobjectArray array =
+      objectClass != nullptr
+          ? raw->NewObjectArray(static_cast<jsize>(entries.size()), objectClass, nullptr)
+          : nullptr;
+  if (array == nullptr) {
+    raw->ExceptionClear();
+    return nullptr;
+  }
+  for (size_t i = 0; i < entries.size(); i++) {
+    // Released at once: a local reference to an element would root it in the dump.
+    JniLocalRef object(JavaObjectOrNull(entries[i].id));
+    if (!object.IsNull()) {
+      raw->SetObjectArrayElement(array, static_cast<jsize>(i), object);
+    }
+  }
+  return array;
+}
+#endif
+
+void ObjectManager::ReleaseCollectedCanaryStates() {
+  if (!m_deathInboxOpen) {
+    return;
+  }
+  for (int id : WrapperLifetimeCanary::TakeCollected(m_deathInboxRuntimeId)) {
+    // A live canary keeps its object strongly held, so Java cannot have
+    // collected an object that has one.
+    if (m_idToObject.Find(id) != nullptr) {
+      continue;
+    }
+    if (FindCanaryRecord(id) != nullptr) {
+      EraseCanaryRecord(id);
+      m_lifetimeStats.canaryNativeDeaths++;
+    }
+  }
 }
 
 bool ObjectManager::CloneLink(const Local<Object>& src,
@@ -589,6 +1744,7 @@ void ObjectManager::JSObjectFinalizer(Isolate* isolate,
   // Kept alive until the batch has asked the Java side whether it may die.
   po->SetWeak(callbackState, JSObjectFinalizerStatic,
               WeakCallbackType::kFinalizer);
+  m_lifetimeStats.resurrections++;
 
   if (callbackState->queued) {
     // Collected again before the flush, so whatever handed it back has let go.
@@ -642,7 +1798,8 @@ bool ObjectManager::ScheduleFinalizedBatchFlush(double delayMs) {
 void ObjectManager::FlushFinalizedBatch() {
   m_flushScheduled = false;
   m_flushBackingOff = false;
-  if (m_pendingWeaken.empty() && m_pendingCheck.empty()) {
+  if (m_pendingWeaken.empty() && m_pendingCheck.empty() &&
+      m_pendingCanaryDeaths.empty() && !m_deathInboxOpen) {
     return;
   }
   // A failed Java->JS call returns with its exception pending: JNI may not be used until it
@@ -652,6 +1809,15 @@ void ObjectManager::FlushFinalizedBatch() {
     return;
   }
   HandleScope handleScope(m_isolate);
+
+  if (!FlushCanaryDeaths()) {
+    constexpr double kRetryDelayMs = 100;
+    m_flushBackingOff = ScheduleFinalizedBatchFlush(kRetryDelayMs);
+    return;
+  }
+  if (m_pendingWeaken.empty() && m_pendingCheck.empty()) {
+    return;
+  }
 
   auto weaken = std::move(m_pendingWeaken);
   auto check = std::move(m_pendingCheck);
@@ -680,6 +1846,11 @@ void ObjectManager::FlushFinalizedBatch() {
   keepCollected(check);
   if (weaken.empty() && check.empty()) {
     return;
+  }
+
+  // Before the call: one that fails part way may already have weakened some of them.
+  for (jint id : weaken) {
+    m_idToObject.Find(id)->javaWeakened = true;
   }
 
   JEnv env;
@@ -745,7 +1916,7 @@ void ObjectManager::FlushFinalizedBatch() {
       }
       state->queued = false;
       if (weakened) {
-        state->javaWeakened = true;
+        m_lifetimeStats.weakened++;
       }
     }
   };
@@ -758,10 +1929,10 @@ void ObjectManager::ReleaseCollectedWrapper(int javaObjectID) {
   if (state == nullptr) {
     return;
   }
+  m_lifetimeStats.collected++;
   Persistent<Object>* po = state->target;
   if (state->linked) {
-    auto object = po->Get(m_isolate);
-    object->SetInternalField(static_cast<int>(MetadataNodeKeys::JsInfo), Undefined(m_isolate));
+    MarkLinkReleased(po->Get(m_isolate));
   }
   m_idToObject.Erase(javaObjectID);
   po->Reset();
@@ -780,6 +1951,44 @@ void ObjectManager::ReleaseAllRegistered() {
 
   m_pendingWeaken.clear();
   m_pendingCheck.clear();
+  m_pendingCanaryDeaths.clear();
+  if (m_canaryEpilogueAdded) {
+    m_isolate->RemoveGCEpilogueCallback(CanaryGCEpilogue, this);
+    m_canaryEpilogueAdded = false;
+  }
+  if (WrapperLifetimeCanary::Enabled()) {
+    if (m_deathInboxOpen) {
+      WrapperLifetimeCanary::CloseDeathInbox(m_deathInboxRuntimeId);
+      m_deathInboxOpen = false;
+    }
+  }
+  m_idToObject.ForEach([](ObjectWeakCallbackState* state) { state->record = nullptr; });
+  for (auto& set : m_stateNames) {
+    for (StateName& entry : set) {
+      entry.record = nullptr;
+      entry.name.Reset();
+    }
+  }
+  for (auto& set : m_fieldWrites) {
+    for (FieldWrite& entry : set) {
+      entry.name.Reset();
+      entry.prototype.Reset();
+      entry.owner.Reset();
+      entry.field = nullptr;
+    }
+  }
+  std::fill(&m_fieldNameTags[0][0], &m_fieldNameTags[0][0] + kFieldNameSets * kFieldNameWays, 0u);
+  m_canaryRecords.DrainAll([](CanaryRecord* record) { delete record; });
+  m_canaryRecordCount = 0;
+  m_instanceFieldTableKey.Reset();
+  m_keyOfReleased.Reset();
+  m_emptyState.Reset();
+  m_rekeyPendingIds.clear();
+  m_rekeyTakenIds.clear();
+  m_rekeyPendingCount = nullptr;
+  m_rekeyPendingArray.Reset();
+  m_objectOfKey.Reset();
+  m_releasedOfKey.Reset();
 
   auto jsInfoIdx = static_cast<int>(MetadataNodeKeys::JsInfo);
 
@@ -894,13 +2103,19 @@ void ObjectManager::ReleaseNativeCounterpart(v8::Local<v8::Object>& object) {
     throw NativeScriptException("Trying to release a non native object!");
   }
 
-  auto jsInfoIdx = static_cast<int>(MetadataNodeKeys::JsInfo);
   auto javaObjectID = LinkedIdOf(owner);
 
   JEnv env;
   AssertIsolateLocked();
   env.CallVoidMethod(m_javaRuntimeObject, RELEASE_NATIVE_INSTANCE_METHOD_ID,
                      javaObjectID);
+  m_releaseCount++;
+  m_lifetimeStats.releasedExplicitly++;
+  // What weak collections keyed on the object stays keyed on the released
+  // canary, now a plain JS object, for as long as it lives.
+  KeepWeakCollectionKey(javaObjectID);
+  // Java no longer knows the id, so nothing could rebuild a canary from it.
+  EraseCanaryRecord(javaObjectID);
 
   // The registration outlives the link: it is dropped by the finalizer once
   // the wrapper is collected.
@@ -909,7 +2124,7 @@ void ObjectManager::ReleaseNativeCounterpart(v8::Local<v8::Object>& object) {
     state->linked = false;
   }
 
-  owner->SetInternalField(jsInfoIdx, Undefined(m_isolate));
+  MarkLinkReleased(owner);
 
   // Every alias of the link is cleared with it.
   Local<Value> aliasesValue;
@@ -921,7 +2136,7 @@ void ObjectManager::ReleaseNativeCounterpart(v8::Local<v8::Object>& object) {
       Local<Value> alias;
       if (aliases->Get(context, i).ToLocal(&alias) && alias->IsObject() &&
           IsJsRuntimeObject(alias.As<Object>())) {
-        alias.As<Object>()->SetInternalField(jsInfoIdx, Undefined(m_isolate));
+        MarkLinkReleased(alias.As<Object>());
       }
     }
   }
@@ -931,6 +2146,8 @@ jclass ObjectManager::JAVA_LANG_CLASS = nullptr;
 jmethodID ObjectManager::GET_NAME_METHOD_ID = nullptr;
 jmethodID ObjectManager::GET_JAVAOBJECT_BY_ID_METHOD_ID = nullptr;
 jmethodID ObjectManager::GET_OR_CREATE_JAVA_OBJECT_ID_METHOD_ID = nullptr;
+jmethodID ObjectManager::GET_CLASS_INDEX_METHOD_ID = nullptr;
+
 jmethodID ObjectManager::GET_OR_CREATE_JAVA_OBJECT_ID_AND_CLASS_METHOD_ID =
     nullptr;
 jmethodID ObjectManager::FIND_JAVA_OBJECT_ID_METHOD_ID = nullptr;
@@ -938,3 +2155,5 @@ jmethodID ObjectManager::MAKE_INSTANCE_STRONG_METHOD_ID = nullptr;
 jmethodID ObjectManager::PROCESS_FINALIZED_BATCH_METHOD_ID = nullptr;
 jmethodID ObjectManager::RELEASE_NATIVE_INSTANCE_METHOD_ID = nullptr;
 jmethodID ObjectManager::RELEASE_IF_COLLECTED_METHOD_ID = nullptr;
+jmethodID ObjectManager::PROCESS_CANARY_BATCH_METHOD_ID = nullptr;
+jmethodID ObjectManager::STRENGTHEN_INSTANCE_METHOD_ID = nullptr;

@@ -68,8 +68,9 @@ module.exports = somethingTheCallSiteNeeds;
 - `ns-module.js` is the `ns:module` loader-control surface and `ns-runtime.js`
   is the `ns:runtime` live config surface (`setConfig`/`getConfig`).
 - `node-module.js` re-exports `ns:module`'s `createRequire` as the `node:module`
-  shim, and `node-url.js` is the `node:url` shim (`fileURLToPath` /
-  `pathToFileURL`), the one shim with no `ns:` counterpart to adapt.
+  shim, and `node-url.js` re-exports `ns-url.js`'s `ns:url` (the runtime's
+  `URL` / `URLSearchParams` plus `fileURLToPath` / `pathToFileURL`) as the
+  `node:url` shim.
 - `ns-interop.js` is `ns:interop` (empty on Android) and `ns-interop-android.js`
   is `ns:interop/android` (the numeric casts and `newArray`). The legacy
   globals they back — `interop`, `long`…`double`, `Array.create` — are
@@ -101,9 +102,10 @@ join by adding a row to `kLazyGlobals`.
 Two neighbours of that set are deliberately not in it. `worker-events.js` is
 **eager**: it defines the handler attributes on `Worker.prototype` and the
 worker global scope, which have to exist before app code assigns one.
-`node-worker-threads.js` is a **public builtin module** (`node:worker_threads`)
-rather than a lazy global — it is reached by specifier, so nothing places a
-name for it.
+`node-worker-threads.js` (`node:worker_threads`) and `ns-worker-threads.js`
+(`ns:worker_threads`, the runtime's own `Worker`, which the shim wraps) are
+**public builtin modules** rather than lazy globals — they are reached by
+specifier, so nothing places a name for them.
 
 An **eager** file can also feed the tier: `events.js` (eager, `Events::Init`)
 exports `CustomEvent`, and the `CustomEvent` row reads it through the same

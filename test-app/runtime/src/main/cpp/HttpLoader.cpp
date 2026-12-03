@@ -15,15 +15,15 @@
 #include <vector>
 
 #include "ArgConverter.h"
+#include "ExactUtf8.h"
 #include "JEnv.h"
-// The transport carries canonical keys rather than computing them, but
-// CanonicalizeHttpUrlKey itself reads the calling isolate's canonicalization
-// vocabulary — the one loader dependency left here.
+// CanonicalizeHttpUrlKey reads the calling isolate's canonicalization
+// vocabulary — the one loader dependency here.
 #include "ModuleInternalCallbacks.h"
+#include "ModuleUrl.h"
 #include "NativeScriptException.h"
 #include "Runtime.h"
 #include "TraceLog.h"
-#include "robin_hood.h"
 
 namespace tns {
 
@@ -37,7 +37,7 @@ static inline bool StartsWith(const std::string& s, const char* prefix) {
 
 static std::once_flag s_securityConfigInitFlag;
 static bool s_allowRemoteModules = false;
-static std::vector<std::string> s_remoteModuleAllowlist;
+static RemoteModuleAllowlist s_remoteModuleAllowlist;
 static bool s_isDebuggable = false;
 
 static bool RemoteUrlMatchesAllowlistEntry(const std::string& url, const std::string& entry) {
@@ -50,8 +50,43 @@ static bool RemoteUrlMatchesAllowlistEntry(const std::string& url, const std::st
     return next == '/' || next == '?' || next == '#';
 }
 
+static std::string NormalizeRemoteModuleAllowlistEntry(const std::string& entry) {
+    const std::string url = NormalizeHttpModuleUrl(entry);
+    return url.empty() ? entry : url;
+}
+
+RemoteModuleAllowlist RemoteModuleAllowlistFromConfig(
+        const std::optional<std::vector<std::optional<std::string>>>& items) {
+    RemoteModuleAllowlist allowlist;
+    if (!items.has_value() || items->empty()) {
+        return allowlist;
+    }
+    allowlist.inForce = true;
+    for (const std::optional<std::string>& item : *items) {
+        if (item.has_value() && !item->empty()) {
+            allowlist.entries.push_back(NormalizeRemoteModuleAllowlistEntry(*item));
+        }
+    }
+    return allowlist;
+}
+
+bool RemoteUrlAllowedByAllowlist(const std::string& url, const RemoteModuleAllowlist& allowlist) {
+    if (!allowlist.inForce) {
+        return true;
+    }
+    for (const std::string& entry : allowlist.entries) {
+        if (RemoteUrlMatchesAllowlistEntry(url, entry)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void InitializeSecurityConfig() {
     std::call_once(s_securityConfigInitFlag, []() {
+        // Remote modules are enabled only after the allowlist was read in
+        // full: a failure part way keeps them disabled rather than enabling
+        // them with a list cut short.
         try {
             JEnv env;
             jclass runtimeClass = env.FindClass("com/tns/Runtime");
@@ -70,35 +105,40 @@ static void InitializeSecurityConfig() {
                 return;
             }
 
+            bool allowRemoteModules = false;
             jmethodID allowRemoteMid =
                     env.GetStaticMethodID(runtimeClass, "isRemoteModulesAllowed", "()Z");
             if (allowRemoteMid != nullptr) {
-                s_allowRemoteModules =
+                allowRemoteModules =
                         env.CallStaticBooleanMethod(runtimeClass, allowRemoteMid) == JNI_TRUE;
             }
 
+            // Null when the list is not in force; a null element stands for an
+            // item that is not a string.
+            std::optional<std::vector<std::optional<std::string>>> items;
             jmethodID getAllowlistMid = env.GetStaticMethodID(
                     runtimeClass, "getRemoteModuleAllowlist", "()[Ljava/lang/String;");
-            if (getAllowlistMid != nullptr) {
-                jobjectArray allowlistArray = static_cast<jobjectArray>(
-                        env.CallStaticObjectMethod(runtimeClass, getAllowlistMid));
-                if (allowlistArray != nullptr) {
-                    jsize len = env.GetArrayLength(allowlistArray);
-                    for (jsize i = 0; i < len; i++) {
-                        jstring jstr =
-                                static_cast<jstring>(env.GetObjectArrayElement(allowlistArray, i));
-                        if (jstr != nullptr) {
-                            const char* str = env.GetStringUTFChars(jstr, nullptr);
-                            if (str != nullptr) {
-                                s_remoteModuleAllowlist.emplace_back(str);
-                                env.ReleaseStringUTFChars(jstr, str);
-                            }
-                            env.DeleteLocalRef(jstr);
-                        }
-                    }
-                    env.DeleteLocalRef(allowlistArray);
-                }
+            if (getAllowlistMid == nullptr) {
+                return;
             }
+            jobjectArray allowlistArray = static_cast<jobjectArray>(
+                    env.CallStaticObjectMethod(runtimeClass, getAllowlistMid));
+            if (allowlistArray != nullptr) {
+                items.emplace();
+                jsize len = env.GetArrayLength(allowlistArray);
+                for (jsize i = 0; i < len; i++) {
+                    jstring jstr =
+                            static_cast<jstring>(env.GetObjectArrayElement(allowlistArray, i));
+                    items->push_back(ToExactUtf8(env, jstr));
+                    if (jstr != nullptr) {
+                        env.DeleteLocalRef(jstr);
+                    }
+                }
+                env.DeleteLocalRef(allowlistArray);
+            }
+
+            s_remoteModuleAllowlist = RemoteModuleAllowlistFromConfig(items);
+            s_allowRemoteModules = allowRemoteModules;
         } catch (...) {
             // Keep defaults (remote modules disabled)
         }
@@ -128,51 +168,18 @@ bool IsRemoteUrlAllowed(const std::string& url) {
         return false;
     }
 
-    if (s_remoteModuleAllowlist.empty()) {
-        return true;
-    }
-
-    for (const std::string& entry : s_remoteModuleAllowlist) {
-        if (RemoteUrlMatchesAllowlistEntry(url, entry)) {
-            return true;
-        }
-    }
-
-    return false;
+    return RemoteUrlAllowedByAllowlist(url, s_remoteModuleAllowlist);
 }
 
 // ─────────────────────────────────────────────────────────────
 // Canonical module keys
 
-std::string NormalizeHttpModuleUrl(const std::string& path) {
-    if (path.empty()) {
-        return path;
-    }
-
-    std::string normalized = path;
-    if (StartsWith(normalized, "file://http://") || StartsWith(normalized, "file://https://")) {
-        normalized = normalized.substr(strlen("file://"));
-    }
-
-    // A path normalizer that collapses `//` into `/` (Java's, or a URL that
-    // travelled through one) leaves the scheme separator one slash short.
-    if (normalized.rfind("http:/", 0) == 0 && normalized.rfind("http://", 0) != 0) {
-        normalized.insert(5, "/");
-    } else if (normalized.rfind("https:/", 0) == 0 && normalized.rfind("https://", 0) != 0) {
-        normalized.insert(6, "/");
-    }
-
-    return normalized;
+std::string CanonicalizeHttpUrlKey(const std::string& url) {
+    const std::string normalizedUrl = NormalizeHttpModuleUrl(url);
+    return normalizedUrl.empty() ? url : CanonicalizeNormalizedHttpUrlKey(normalizedUrl);
 }
 
-std::string CanonicalizeHttpUrlKey(const std::string& url) {
-    std::string normalizedUrl = url;
-    if (StartsWith(normalizedUrl, "file://http://") || StartsWith(normalizedUrl, "file://https://")) {
-        normalizedUrl = normalizedUrl.substr(strlen("file://"));
-    }
-    if (!(StartsWith(normalizedUrl, "http://") || StartsWith(normalizedUrl, "https://"))) {
-        return normalizedUrl;
-    }
+std::string CanonicalizeNormalizedHttpUrlKey(const std::string& normalizedUrl) {
     size_t hashPos = normalizedUrl.find('#');
     std::string noHash =
             (hashPos == std::string::npos) ? normalizedUrl : normalizedUrl.substr(0, hashPos);
@@ -257,44 +264,6 @@ std::string CanonicalizeHttpUrlKey(const std::string& url) {
 }
 
 // ─────────────────────────────────────────────────────────────
-// Eviction-driven fetch cache-bust
-//
-// Process-global because it belongs to the transport, not to any isolate: the
-// HTTP cache layers it defeats are shared by the whole process. The set is
-// keyed by canonical keys the callers compute on their own isolate's thread
-// and pass in by value, so nothing here canonicalizes.
-
-static std::mutex g_bustNextFetchMutex;
-static robin_hood::unordered_set<std::string> g_bustNextFetchKeys;
-
-void MarkKeysForCacheBust(const std::vector<std::string>& canonicalKeys) {
-    if (canonicalKeys.empty()) return;
-    std::lock_guard<std::mutex> lock(g_bustNextFetchMutex);
-    for (const auto& key : canonicalKeys) {
-        if (key.empty()) continue;
-        if (!(StartsWith(key, "http://") || StartsWith(key, "https://"))) continue;
-        g_bustNextFetchKeys.insert(key);
-    }
-}
-
-static bool IsUrlMarkedForCacheBust(const std::string& canonicalKey) {
-    std::lock_guard<std::mutex> lock(g_bustNextFetchMutex);
-    if (g_bustNextFetchKeys.empty()) return false;
-    return g_bustNextFetchKeys.find(canonicalKey) != g_bustNextFetchKeys.end();
-}
-
-static void ClearCacheBustForUrl(const std::string& canonicalKey) {
-    std::lock_guard<std::mutex> lock(g_bustNextFetchMutex);
-    if (g_bustNextFetchKeys.empty()) return;
-    g_bustNextFetchKeys.erase(canonicalKey);
-}
-
-static void ClearAllCacheBustMarks() {
-    std::lock_guard<std::mutex> lock(g_bustNextFetchMutex);
-    g_bustNextFetchKeys.clear();
-}
-
-// ─────────────────────────────────────────────────────────────
 // JNI fetch diagnostics + request builder
 
 // Describes and clears a pending Java exception. The introspection calls go
@@ -335,30 +304,73 @@ static bool DrainPendingJniException(JEnv& env, std::string& outClassName, std::
     return true;
 }
 
-static bool PerformHttpFetchOnceSync(const std::string& url, const std::string& canonicalKey,
-                                     std::string& out, std::string& contentType, int& status,
-                                     bool& bustApplied);
+static bool PerformHttpFetchOnceSync(const std::string& url, int timeoutMs, bool useCache,
+                                     std::string& out, std::string& contentType, int& status);
 
-static std::string ApplyCacheBustNonce(const std::string& url, const std::string& canonicalKey,
-                                       bool* outBustRequested) {
-    std::string fetchUrl = url;
-    const bool bustRequested = IsUrlMarkedForCacheBust(canonicalKey);
-    if (outBustRequested) *outBustRequested = bustRequested;
-    if (bustRequested) {
-        static std::atomic<uint64_t> s_fetchSeq{0};
-        const uint64_t seq = s_fetchSeq.fetch_add(1, std::memory_order_relaxed);
-        const uint64_t nowMs = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::system_clock::now().time_since_epoch())
-                        .count());
-        fetchUrl += (url.find('?') == std::string::npos) ? '?' : '&';
-        fetchUrl += "__ns_dev_nonce=";
-        fetchUrl += std::to_string(nowMs);
-        fetchUrl += "-";
-        fetchUrl += std::to_string(seq);
-    }
-    return fetchUrl;
+// ── The HTTP module cache switch ─────────────────────────────
+
+static std::once_flag s_moduleHttpCacheInitFlag;
+static std::atomic<bool> s_moduleHttpCacheSetting{true};
+static std::atomic<int> s_moduleHttpCacheInspectorDisables{0};
+
+// The app config's and launch options' answer, read once. Every writer of the
+// setting runs this first, so a later first read cannot overwrite a setter.
+static void InitializeModuleHttpCacheSetting() {
+    std::call_once(s_moduleHttpCacheInitFlag, []() {
+        try {
+            JEnv env;
+            jclass cls = env.FindClass("com/tns/ModuleHttpCache");
+            if (cls == nullptr) {
+                env.ExceptionClear();
+                return;
+            }
+            jmethodID mid = env.GetStaticMethodID(cls, "isEnabledAtStartup", "()Z");
+            if (mid == nullptr) {
+                env.ExceptionClear();
+                return;
+            }
+            s_moduleHttpCacheSetting.store(env.CallStaticBooleanMethod(cls, mid) == JNI_TRUE);
+        } catch (...) {
+            // Enabled.
+        }
+    });
 }
+
+bool ModuleHttpCacheEnabled() {
+    InitializeModuleHttpCacheSetting();
+    return s_moduleHttpCacheSetting.load() && s_moduleHttpCacheInspectorDisables.load() == 0;
+}
+
+void SetModuleHttpCacheEnabled(bool enabled) {
+    InitializeModuleHttpCacheSetting();
+    s_moduleHttpCacheSetting.store(enabled);
+}
+
+void AddModuleHttpCacheInspectorDisable(int delta) {
+    InitializeModuleHttpCacheSetting();
+    s_moduleHttpCacheInspectorDisables.fetch_add(delta);
+}
+
+void ClearModuleHttpCache() {
+    JEnv env;
+    jclass cls = env.FindClass("com/tns/ModuleHttpCache");
+    if (cls == nullptr) {
+        // Takes the ClassNotFoundException FindClass left pending.
+        throw NativeScriptException(env);
+    }
+    jmethodID mid = env.GetStaticMethodID(cls, "clear", "()V");
+    env.CallStaticVoidMethod(cls, mid);
+}
+
+// Each module-fetch attempt's connect timeout and read timeout, for both
+// transports, matching iOS. Debug builds talk to dev servers that transform
+// cold modules on demand (measured at 5-9 s); release builds fetch remote
+// modules that should fail fast.
+static int ModuleFetchTimeoutMs() {
+    return IsDebuggable() ? 30000 : 5000;
+}
+
+static constexpr std::chrono::milliseconds kModuleFetchRetryDelay{120};
 
 // A blocking network call on the JS thread is exactly what StrictMode is meant
 // to flag, so the fetch relaxes the thread policy — but the policy belongs to
@@ -564,8 +576,7 @@ static void ClassifyModuleResponse(const std::string& url, bool transportOk, int
     result.body = std::move(body);
 }
 
-bool HttpFetchModule(const std::string& url, const std::string& canonicalKey,
-                     ModuleFetchResult& result) {
+bool HttpFetchModule(const std::string& url, ModuleFetchResult& result) {
     result = ModuleFetchResult();
 
     // Security gate: the single point of enforcement for all HTTP module
@@ -585,27 +596,20 @@ bool HttpFetchModule(const std::string& url, const std::string& canonicalKey,
     std::string body;
     std::string contentType;
     int status = 0;
-    bool bustApplied = false;
+    const int timeoutMs = ModuleFetchTimeoutMs();
+    const bool useCache = ModuleHttpCacheEnabled();
     bool transportOk =
-            PerformHttpFetchOnceSync(url, canonicalKey, body, contentType, status, bustApplied);
+            PerformHttpFetchOnceSync(url, timeoutMs, useCache, body, contentType, status);
     if (!transportOk) {
         // One retry, and only for a transport error: an HTTP status is an
         // answer, not a failure to communicate, so asking again would just
         // repeat it.
         TNS_DEBUG(Esm, "[http-loader] retrying %s after initial fetch error", url.c_str());
-        usleep(120 * 1000);
-        transportOk =
-                PerformHttpFetchOnceSync(url, canonicalKey, body, contentType, status, bustApplied);
+        std::this_thread::sleep_for(kModuleFetchRetryDelay);
+        transportOk = PerformHttpFetchOnceSync(url, timeoutMs, useCache, body, contentType, status);
     }
 
     ClassifyModuleResponse(url, transportOk, status, contentType, body, result);
-
-    // A cache-bust mark is only satisfied by a response the loader can actually
-    // use: a 404, or a 200 that classified as something other than a module,
-    // leaves it armed for the next attempt.
-    if (result.ok && bustApplied) {
-        ClearCacheBustForUrl(canonicalKey);
-    }
 
     if (!result.ok) {
         TNS_DEBUG(Esm, "[http-loader][fetch-sync][reject] %s", result.failureReason.c_str());
@@ -626,9 +630,139 @@ bool HttpFetchModule(const std::string& url, const std::string& canonicalKey,
     return true;
 }
 
+// ── OkHttp transport (see ActiveModuleTransportName) ─────────
+
+struct OkHttpBridge {
+    jclass fetcher = nullptr;
+    jmethodID fetch = nullptr;
+    jfieldID status = nullptr;
+    jfieldID contentType = nullptr;
+    jfieldID body = nullptr;
+};
+
+static std::atomic<bool> s_forcePlatformTransport{false};
+static std::atomic<bool> s_okHttpIncompatible{false};
+
+// Null when the app does not ship OkHttp. isAvailable() is the first call into
+// the bridge: nothing else there may run without okhttp3.
+static const OkHttpBridge* OkHttpBridgeIfAvailable() {
+    static std::once_flag once;
+    static OkHttpBridge bridge;
+    static bool available = false;
+    std::call_once(once, [] {
+        try {
+            JEnv env;
+            JNIEnv* raw = env;
+            jclass fetcher = env.FindClass("com/tns/OkHttpModuleFetcher");
+            jclass result = fetcher ? env.FindClass("com/tns/OkHttpModuleFetcher$Result") : nullptr;
+            if (!fetcher || !result) {
+                raw->ExceptionClear();
+                return;
+            }
+            jmethodID isAvailable = raw->GetStaticMethodID(fetcher, "isAvailable", "()Z");
+            if (!isAvailable) {
+                raw->ExceptionClear();
+                return;
+            }
+            const jboolean okhttp = raw->CallStaticBooleanMethod(fetcher, isAvailable);
+            if (raw->ExceptionCheck() || okhttp != JNI_TRUE) {
+                raw->ExceptionClear();
+                return;
+            }
+            bridge.fetch = raw->GetStaticMethodID(
+                    fetcher, "fetch", "(Ljava/lang/String;IIIZ)Lcom/tns/OkHttpModuleFetcher$Result;");
+            bridge.status = bridge.fetch ? raw->GetFieldID(result, "status", "I") : nullptr;
+            bridge.contentType = bridge.status ? raw->GetFieldID(result, "contentType",
+                                                                 "Ljava/lang/String;")
+                                               : nullptr;
+            bridge.body = bridge.contentType ? raw->GetFieldID(result, "body", "[B") : nullptr;
+            if (!bridge.body) {
+                raw->ExceptionClear();
+                return;
+            }
+            bridge.fetcher = fetcher;
+            available = true;
+        } catch (...) {
+            // Platform transport.
+        }
+    });
+    return available ? &bridge : nullptr;
+}
+
+static const OkHttpBridge* ActiveOkHttpBridge() {
+    if (s_forcePlatformTransport.load(std::memory_order_relaxed) ||
+        s_okHttpIncompatible.load(std::memory_order_relaxed)) {
+        return nullptr;
+    }
+    return OkHttpBridgeIfAvailable();
+}
+
+const char* ActiveModuleTransportName() {
+    return ActiveOkHttpBridge() != nullptr ? "okhttp" : "platform";
+}
+
+void SetForcePlatformModuleTransport(bool force) {
+    s_forcePlatformTransport.store(force, std::memory_order_relaxed);
+}
+
+// The OkHttp counterpart of the HttpURLConnection exchange in
+// PerformHttpFetchOnceSync, with the same contract: false for a transport
+// failure, true once a status arrived. A failed body read only fails the
+// transport when the status is 2xx, since otherwise the status alone decides.
+// Empty when the app's OkHttp turned out to lack a call the bridge makes; the
+// caller then fetches through HttpURLConnection.
+template <typename OnFailure>
+static std::optional<bool> PerformOkHttpFetch(JEnv& env, const OkHttpBridge& bridge,
+                                              const std::string& url, int timeoutMs,
+                                              bool useCache, std::string& out, std::string& contentType,
+                                              int& status, OnFailure recordStageFailure) {
+    JNIEnv* raw = env;
+    // The pool keeps at least as many idle connections as the most fetches
+    // that can run at once, so a burst's connections all survive to be reused.
+    const size_t maxIdle = std::max(ModuleFetchConcurrency(ModuleFetchHostClass::kLoopback),
+                                    ModuleFetchConcurrency(ModuleFetchHostClass::kRemote));
+    jstring jUrl = raw->NewStringUTF(url.c_str());
+    if (jUrl == nullptr) {
+        raw->ExceptionClear();
+        return false;
+    }
+    jobject result = raw->CallStaticObjectMethod(bridge.fetcher, bridge.fetch, jUrl,
+                                                 static_cast<jint>(timeoutMs),
+                                                 static_cast<jint>(ModuleFetchTimeoutMs()),
+                                                 static_cast<jint>(maxIdle),
+                                                 useCache ? JNI_TRUE : JNI_FALSE);
+    {
+        std::string excClass, excMsg;
+        if (DrainPendingJniException(env, excClass, excMsg)) {
+            recordStageFailure("okhttp-execute", excClass, excMsg);
+            return false;
+        }
+    }
+    if (result == nullptr) {
+        s_okHttpIncompatible.store(true, std::memory_order_relaxed);
+        return std::nullopt;
+    }
+
+    status = raw->GetIntField(result, bridge.status);
+    auto jct = static_cast<jstring>(raw->GetObjectField(result, bridge.contentType));
+    if (jct != nullptr) {
+        contentType = ArgConverter::jstringToString(jct);
+    }
+    auto bytes = static_cast<jbyteArray>(raw->GetObjectField(result, bridge.body));
+    if (bytes == nullptr) {
+        recordStageFailure("read-body", "", "the response body could not be read");
+        return !(status >= 200 && status < 300);
+    }
+    const jsize len = raw->GetArrayLength(bytes);
+    out.resize(static_cast<size_t>(len));
+    if (len > 0) {
+        raw->GetByteArrayRegion(bytes, 0, len, reinterpret_cast<jbyte*>(&out[0]));
+    }
+    return true;
+}
+
 // Runs on whichever thread drives the fetch — the JS thread for the sync path,
-// a detached background thread for the async one. `canonicalKey` is computed
-// by the caller on its isolate's thread; nothing here may canonicalize.
+// a detached background thread for the async one.
 //
 // The network calls below go through the raw JNIEnv rather than JEnv's
 // wrappers: a wrapper converts a pending Java exception into a thrown
@@ -636,15 +770,13 @@ bool HttpFetchModule(const std::string& url, const std::string& canonicalKey,
 // tells a status-bearing answer (an empty 404) apart from a transport failure,
 // and past the InputStream close. The wrappers stay on the setup calls, whose
 // failures have no per-stage verdict and are caught below.
-static bool PerformHttpFetchOnceSync(const std::string& url, const std::string& canonicalKey,
-                                     std::string& out, std::string& contentType, int& status,
-                                     bool& bustApplied) {
+// `timeoutMs` must be positive: HttpURLConnection reads 0 as no timeout.
+static bool PerformHttpFetchOnceSync(const std::string& url, int timeoutMs, bool useCache,
+                                     std::string& out, std::string& contentType, int& status) {
     out.clear();
     contentType.clear();
     status = 0;
-    TNS_DEBUG(Esm, "[http-esm][fetch][enter] url=%s", url.c_str());
-
-    const std::string fetchUrl = ApplyCacheBustNonce(url, canonicalKey, &bustApplied);
+    TNS_DEBUG(Esm, "[http-esm][fetch][enter] url=%s timeoutMs=%d", url.c_str(), timeoutMs);
 
     auto recordStageFailure = [&url](const char* stage, const std::string& excClass,
                                      const std::string& excMsg) {
@@ -676,12 +808,20 @@ static bool PerformHttpFetchOnceSync(const std::string& url, const std::string& 
     try {
         StrictModeScope strictMode(env);
 
+        if (const OkHttpBridge* okhttp = ActiveOkHttpBridge()) {
+            if (std::optional<bool> fetched = PerformOkHttpFetch(
+                        env, *okhttp, url, timeoutMs, useCache, out, contentType, status,
+                        recordStageFailure)) {
+                return *fetched;
+            }
+        }
+
         jclass clsURL = env.FindClass("java/net/URL");
         if (!clsURL) return false;
         jmethodID urlCtor = env.GetMethodID(clsURL, "<init>", "(Ljava/lang/String;)V");
         jmethodID openConnection =
                 env.GetMethodID(clsURL, "openConnection", "()Ljava/net/URLConnection;");
-        jstring jUrlStr = env.NewStringUTF(fetchUrl.c_str());
+        jstring jUrlStr = env.NewStringUTF(url.c_str());
         jobject urlObj = raw->NewObject(clsURL, urlCtor, jUrlStr);
 
         {
@@ -709,11 +849,13 @@ static bool PerformHttpFetchOnceSync(const std::string& url, const std::string& 
         jmethodID setUseCaches = env.GetMethodID(clsConn, "setUseCaches", "(Z)V");
         jmethodID setReqProp =
                 env.GetMethodID(clsConn, "setRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V");
-        env.CallVoidMethod(conn, setConnectTimeout, 15000);
-        env.CallVoidMethod(conn, setReadTimeout, 15000);
+        env.CallVoidMethod(conn, setConnectTimeout, timeoutMs);
+        env.CallVoidMethod(conn, setReadTimeout, timeoutMs);
         if (setDoInput) {
             env.CallVoidMethod(conn, setDoInput, JNI_TRUE);
         }
+        // Never reads or writes a ResponseCache the app installed: module
+        // freshness is the origin's to decide on this transport.
         if (setUseCaches) {
             env.CallVoidMethod(conn, setUseCaches, JNI_FALSE);
         }
@@ -721,14 +863,15 @@ static bool PerformHttpFetchOnceSync(const std::string& url, const std::string& 
                            env.NewStringUTF("application/javascript, text/javascript, */*;q=0.1"));
         env.CallVoidMethod(conn, setReqProp, env.NewStringUTF("Accept-Encoding"),
                            env.NewStringUTF("identity"));
-        env.CallVoidMethod(conn, setReqProp, env.NewStringUTF("Cache-Control"),
-                           env.NewStringUTF("no-cache, no-store, max-age=0"));
-        env.CallVoidMethod(conn, setReqProp, env.NewStringUTF("Pragma"),
-                           env.NewStringUTF("no-cache"));
-        env.CallVoidMethod(conn, setReqProp, env.NewStringUTF("Connection"),
-                           env.NewStringUTF("close"));
         env.CallVoidMethod(conn, setReqProp, env.NewStringUTF("User-Agent"),
                            env.NewStringUTF("NativeScript-HTTP-ESM"));
+        // This transport has no cache, but a proxy on the way may.
+        if (!useCache) {
+            env.CallVoidMethod(conn, setReqProp, env.NewStringUTF("Cache-Control"),
+                               env.NewStringUTF("no-cache"));
+            env.CallVoidMethod(conn, setReqProp, env.NewStringUTF("Pragma"),
+                               env.NewStringUTF("no-cache"));
+        }
 
         jclass clsHttp = env.FindClass("java/net/HttpURLConnection");
         bool isHttp = clsHttp && env.IsInstanceOf(conn, clsHttp);
@@ -837,6 +980,21 @@ static bool PerformHttpFetchOnceSync(const std::string& url, const std::string& 
                 }
             }
         }
+        // Clear-Site-Data, now that the stream is closed, and whether or not
+        // the body arrived whole, as on the OkHttp transport. A failure here
+        // costs only the clear, never the module.
+        if (isHttp) {
+            jclass clsCache = env.FindClass("com/tns/ModuleHttpCache");
+            jmethodID onResponse =
+                    clsCache ? raw->GetStaticMethodID(clsCache, "onPlatformResponse",
+                                                      "(Ljava/net/HttpURLConnection;)V")
+                             : nullptr;
+            if (onResponse) {
+                raw->CallStaticVoidMethod(clsCache, onResponse, conn);
+            }
+            raw->ExceptionClear();
+        }
+
         // A truncated read only matters when the body is what the caller
         // needs: on a non-2xx the status alone decides the outcome, so keep
         // the answer rather than turning it into a retryable network error.
@@ -877,6 +1035,98 @@ static bool PerformHttpFetchOnceSync(const std::string& url, const std::string& 
     }
 }
 
+// ── Fetch concurrency ────────────────────────────────────────
+
+// The defaults per host class (see ModuleFetchHostClass). adbd's reverse
+// listener has a backlog of 4, so a burst of new connections overflows it, and
+// each overflow costs the client a 1 s SYN retry. Remote hosts are
+// bound by their round trip, so more fetches in flight load faster.
+static constexpr size_t kLoopbackModuleFetchConcurrency = 6;
+static constexpr size_t kRemoteModuleFetchConcurrency = 32;
+
+static std::once_flag s_fetchConcurrencyInitFlag;
+// 0 = not configured.
+static size_t s_configuredLoopbackConcurrency = 0;
+static size_t s_configuredRemoteConcurrency = 0;
+
+static void InitializeFetchConcurrencyConfig() {
+    std::call_once(s_fetchConcurrencyInitFlag, []() {
+        try {
+            JEnv env;
+            jclass runtimeClass = env.FindClass("com/tns/Runtime");
+            if (runtimeClass == nullptr) {
+                return;
+            }
+            jmethodID getter =
+                    env.GetStaticMethodID(runtimeClass, "getModuleFetchConcurrency", "()[I");
+            if (getter == nullptr) {
+                return;
+            }
+            jintArray values =
+                    static_cast<jintArray>(env.CallStaticObjectMethod(runtimeClass, getter));
+            if (values == nullptr) {
+                return;
+            }
+            if (env.GetArrayLength(values) == 2) {
+                jint pair[2] = {0, 0};
+                env.GetIntArrayRegion(values, 0, 2, pair);
+                s_configuredLoopbackConcurrency = pair[0] > 0 ? static_cast<size_t>(pair[0]) : 0;
+                s_configuredRemoteConcurrency = pair[1] > 0 ? static_cast<size_t>(pair[1]) : 0;
+            }
+            env.DeleteLocalRef(values);
+        } catch (...) {
+            // Keep the defaults.
+        }
+    });
+}
+
+static std::string LowercaseHostOf(const std::string& url) {
+    const size_t schemeEnd = url.find("://");
+    if (schemeEnd == std::string::npos) return "";
+    const size_t start = schemeEnd + 3;
+    const size_t end = url.find_first_of("/?#", start);
+    std::string authority =
+            url.substr(start, end == std::string::npos ? std::string::npos : end - start);
+    const size_t at = authority.rfind('@');
+    if (at != std::string::npos) authority.erase(0, at + 1);
+    std::string host;
+    if (!authority.empty() && authority[0] == '[') {
+        const size_t close = authority.find(']');
+        host = close == std::string::npos ? authority : authority.substr(0, close + 1);
+    } else {
+        host = authority.substr(0, authority.find(':'));
+    }
+    for (char& c : host) {
+        c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    }
+    return host;
+}
+
+ModuleFetchHostClass ModuleFetchHostClassOf(const std::string& url) {
+    const std::string host = LowercaseHostOf(url);
+    // 10.0.2.2 and 10.0.3.2 are the development machine as seen from the
+    // Android emulator and Genymotion.
+    if (host == "127.0.0.1" || host == "[::1]" || host == "localhost" || host == "10.0.2.2" ||
+        host == "10.0.3.2") {
+        return ModuleFetchHostClass::kLoopback;
+    }
+    return ModuleFetchHostClass::kRemote;
+}
+
+const char* ModuleFetchHostClassName(ModuleFetchHostClass hostClass) {
+    return hostClass == ModuleFetchHostClass::kLoopback ? "loopback" : "remote";
+}
+
+size_t ModuleFetchConcurrency(ModuleFetchHostClass hostClass) {
+    InitializeFetchConcurrencyConfig();
+    if (hostClass == ModuleFetchHostClass::kLoopback) {
+        return s_configuredLoopbackConcurrency > 0 ? s_configuredLoopbackConcurrency
+                                                   : kLoopbackModuleFetchConcurrency;
+    }
+    return s_configuredRemoteConcurrency > 0 ? s_configuredRemoteConcurrency
+                                             : kRemoteModuleFetchConcurrency;
+}
+
 // ── Bounded async fetch ──────────────────────────────────────
 //
 // One module fetch, with everything the fetch thread needs; nothing here
@@ -885,17 +1135,42 @@ namespace {
 
 struct ModuleFetchJob {
     std::string url;
-    std::string canonicalKey;
+    ModuleFetchHostClass hostClass;
+    ModuleFetchDeadline deadline;
+    // The cache switch as it was when the fetch was issued.
+    bool useCache;
     std::function<void(ModuleFetchResult)> completion;
 };
 
-// See the cap's rationale in HttpLoader.h. 16 matches iOS's
-// HTTPMaximumConnectionsPerHost.
-constexpr size_t kMaxConcurrentModuleFetches = 16;
+// The timeout for an attempt starting now, or nullopt when `deadline` has
+// already passed.
+std::optional<int> AttemptTimeoutMs(const ModuleFetchDeadline& deadline) {
+    const int policyMs = ModuleFetchTimeoutMs();
+    if (!deadline) return policyMs;
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= *deadline) return std::nullopt;
+    // Rounded up: a sub-millisecond remainder must not become 0, which
+    // HttpURLConnection reads as no timeout at all.
+    const auto remainingMs = std::chrono::ceil<std::chrono::milliseconds>(*deadline - now).count();
+    return remainingMs < policyMs ? static_cast<int>(remainingMs) : policyMs;
+}
+
+bool RetryFitsDeadline(const ModuleFetchDeadline& deadline) {
+    return !deadline || *deadline - std::chrono::steady_clock::now() > kModuleFetchRetryDelay;
+}
+
+// One queue and thread count per ModuleFetchHostClass, all under one mutex.
+struct ModuleFetchLane {
+    std::deque<ModuleFetchJob> queue;
+    size_t threadCount = 0;
+};
 
 std::mutex g_fetchQueueMutex;
-std::deque<ModuleFetchJob> g_fetchQueue;
-size_t g_fetchThreadCount = 0;
+ModuleFetchLane g_fetchLanes[2];
+
+ModuleFetchLane& LaneFor(ModuleFetchHostClass hostClass) {
+    return g_fetchLanes[hostClass == ModuleFetchHostClass::kLoopback ? 0 : 1];
+}
 
 void RunModuleFetchJob(const ModuleFetchJob& job) {
     // Nothing may escape this function: it runs at the top of a detached
@@ -911,23 +1186,33 @@ void RunModuleFetchJob(const ModuleFetchJob& job) {
         std::string contentType;
         int status = 0;
         const auto start = std::chrono::steady_clock::now();
-        bool bustApplied = false;
-        bool transportOk = PerformHttpFetchOnceSync(job.url, job.canonicalKey, body, contentType,
-                                                    status, bustApplied);
-        if (!transportOk) {
+        bool transportOk = false;
+        std::optional<int> timeoutMs = AttemptTimeoutMs(job.deadline);
+        if (timeoutMs) {
+            transportOk = PerformHttpFetchOnceSync(job.url, *timeoutMs, job.useCache, body,
+                                                   contentType, status);
             // Transport error → one retry, the same single-retry policy the
-            // sync path applies.
-            TNS_DEBUG(Esm, "[http-loader][fetch-async] retrying %s after transport error",
-                           job.url.c_str());
-            usleep(120 * 1000);
-            transportOk = PerformHttpFetchOnceSync(job.url, job.canonicalKey, body, contentType,
-                                                   status, bustApplied);
+            // sync path applies, while the deadline can still fit the delay.
+            if (!transportOk && !RetryFitsDeadline(job.deadline)) {
+                TNS_DEBUG(Esm, "[http-loader][fetch-async] no budget left to retry %s",
+                               job.url.c_str());
+            } else if (!transportOk) {
+                TNS_DEBUG(Esm, "[http-loader][fetch-async] retrying %s after transport error",
+                               job.url.c_str());
+                std::this_thread::sleep_for(kModuleFetchRetryDelay);
+                timeoutMs = AttemptTimeoutMs(job.deadline);
+                if (timeoutMs) {
+                    transportOk = PerformHttpFetchOnceSync(job.url, *timeoutMs, job.useCache,
+                                                           body, contentType, status);
+                }
+            }
         }
 
-        ClassifyModuleResponse(job.url, transportOk, status, contentType, body, result);
-
-        if (result.ok && bustApplied) {
-            ClearCacheBustForUrl(job.canonicalKey);
+        if (timeoutMs) {
+            ClassifyModuleResponse(job.url, transportOk, status, contentType, body, result);
+        } else {
+            result.failureReason =
+                    "HTTP import failed: " + job.url + " (module graph fetch deadline exceeded)";
         }
 
         if (!result.ok) {
@@ -993,22 +1278,23 @@ void ModuleFetchThreadMain(ModuleFetchJob job) {
         }
     } detachGuard{jvm, attachedHere};
 
+    ModuleFetchLane& lane = LaneFor(job.hostClass);
     for (;;) {
         RunModuleFetchJob(job);
 
         std::lock_guard<std::mutex> lock(g_fetchQueueMutex);
-        if (g_fetchQueue.empty()) {
-            g_fetchThreadCount--;
+        if (lane.queue.empty()) {
+            lane.threadCount--;
             return;
         }
-        job = std::move(g_fetchQueue.front());
-        g_fetchQueue.pop_front();
+        job = std::move(lane.queue.front());
+        lane.queue.pop_front();
     }
 }
 
 }  // namespace
 
-void FetchModuleBodyAsync(const std::string& url, const std::string& canonicalKey,
+void FetchModuleBodyAsync(const std::string& url, ModuleFetchDeadline fetchDeadline,
                           std::function<void(ModuleFetchResult result)> completion) {
     // Security gate: single point of enforcement, same as HttpFetchModule.
     if (!IsRemoteUrlAllowed(url)) {
@@ -1021,14 +1307,19 @@ void FetchModuleBodyAsync(const std::string& url, const std::string& canonicalKe
         return;
     }
 
-    ModuleFetchJob job{url, canonicalKey, std::move(completion)};
+    const ModuleFetchHostClass hostClass = ModuleFetchHostClassOf(url);
+    // Outside the lock: the first call reads the app config over JNI.
+    const size_t cap = ModuleFetchConcurrency(hostClass);
+    ModuleFetchLane& lane = LaneFor(hostClass);
+    ModuleFetchJob job{url, hostClass, fetchDeadline, ModuleHttpCacheEnabled(),
+                       std::move(completion)};
     {
         std::lock_guard<std::mutex> lock(g_fetchQueueMutex);
-        if (g_fetchThreadCount >= kMaxConcurrentModuleFetches) {
-            g_fetchQueue.push_back(std::move(job));
+        if (lane.threadCount >= cap) {
+            lane.queue.push_back(std::move(job));
             return;
         }
-        g_fetchThreadCount++;
+        lane.threadCount++;
     }
 
     // Copied, not moved: a throwing std::thread constructor leaves its
@@ -1046,9 +1337,9 @@ void FetchModuleBodyAsync(const std::string& url, const std::string& canonicalKe
     std::deque<ModuleFetchJob> orphaned;
     {
         std::lock_guard<std::mutex> lock(g_fetchQueueMutex);
-        g_fetchThreadCount--;
-        if (g_fetchThreadCount == 0) {
-            orphaned.swap(g_fetchQueue);
+        lane.threadCount--;
+        if (lane.threadCount == 0) {
+            orphaned.swap(lane.queue);
         }
     }
 
@@ -1067,10 +1358,6 @@ void FetchModuleBodyAsync(const std::string& url, const std::string& canonicalKe
     for (const ModuleFetchJob& orphan : orphaned) {
         failSpawn(orphan);
     }
-}
-
-void CleanupHttpLoaderGlobals() {
-    ClearAllCacheBustMarks();
 }
 
 }  // namespace tns

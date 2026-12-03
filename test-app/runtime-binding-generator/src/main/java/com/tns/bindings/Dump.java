@@ -26,8 +26,18 @@ public class Dump {
     static final String RUNTIME_TAG_FIELD_NAME = "runtimeTag__ns";
     static final String OBJECT_ID_FIELD_NAME = "objectId__ns";
 
-    static final StringBuffer methodDescriptorBuilder = new StringBuffer();
-
+    /*
+     * Names the class of an interface implementation that also stubs the interface's
+     * default methods. A '-' cannot come from Java source, so no static binding generator
+     * class has it, and a nested interface's '$' becomes '_' instead. MetadataNode.cpp
+     * spells the same suffix.
+     */
+    public static final String DEFAULT_OVERRIDING_SUFFIX = "-defaults";
+    // Bit i: the JS object implements the i-th of DefaultMethods.names. Native writes it
+    // after the constructor returns; zero runs every default's Java body.
+    static final String DEFAULT_OVERRIDES_FIELD_NAME = "defaultOverrides__ns";
+    static final String callInterfaceDefaultMethodName = "callInterfaceDefault";
+    private static final String callInterfaceDefaultSignature = "Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Class;Ljava/lang/String;[Ljava/lang/Object;";
 
     /**
      * Returns the dex descriptor corresponding to the given method.
@@ -38,7 +48,7 @@ public class Dump {
      */
     public String getDexMethodDescriptor(final MethodDescriptor method) {
         ClassDescriptor[] parameters = method.getParameterTypes();
-        methodDescriptorBuilder.setLength(0);
+        StringBuffer methodDescriptorBuilder = new StringBuffer();
         getDexDescriptor(methodDescriptorBuilder, method.getReturnType());
         for (int i = 0; i < parameters.length; ++i) {
             getDexDescriptor(methodDescriptorBuilder, parameters[i]);
@@ -55,7 +65,7 @@ public class Dump {
      */
     public String getMethodOverloadDescriptor(final MethodDescriptor method) {
         ClassDescriptor[] parameters = method.getParameterTypes();
-        methodDescriptorBuilder.setLength(0);
+        StringBuffer methodDescriptorBuilder = new StringBuffer();
         for (int i = 0; i < parameters.length; ++i) {
             getDexDescriptor(methodDescriptorBuilder, parameters[i]);
         }
@@ -71,7 +81,7 @@ public class Dump {
      */
     public String getDexConstructorDescriptor(final MethodDescriptor constructor) {
         ClassDescriptor[] parameters = constructor.getParameterTypes();
-        methodDescriptorBuilder.setLength(0);
+        StringBuffer methodDescriptorBuilder = new StringBuffer();
         getDexDescriptor(methodDescriptorBuilder, ClassDescriptor.VOID);
         for (int i = 0; i < parameters.length; ++i) {
             getDexDescriptor(methodDescriptorBuilder, parameters[i]);
@@ -165,7 +175,28 @@ public class Dump {
     }
 
     public void generateProxy(ApplicationWriter aw, String proxyName, ClassDescriptor classTo, HashSet<String> methodOverrides, HashSet<ClassDescriptor> implementedInterfaces, AnnotationDescriptor[] annotations) {
+        generateProxy(aw, proxyName, classTo, methodOverrides, implementedInterfaces, annotations, null);
+    }
+
+    /**
+     * defaultMethods, for an anonymous interface implementation (a proxyName without '.'),
+     * are the interface's DefaultMethods.collect: the class gets the DEFAULT_OVERRIDING_SUFFIX
+     * name and a stub for each of them as well. For a class, or an interface implementation
+     * with a dotted proxyName (one extend() call's class), they are inherited default methods
+     * the JS object implements, stubbed like the class's other overrides. null adds neither.
+     */
+    public void generateProxy(ApplicationWriter aw, String proxyName, ClassDescriptor classTo, HashSet<String> methodOverrides, HashSet<ClassDescriptor> implementedInterfaces, AnnotationDescriptor[] annotations, List<java.lang.reflect.Method> defaultMethods) {
+        generateProxy(aw, proxyName, classTo, methodOverrides, implementedInterfaces, annotations, defaultMethods, DefaultMethodBodies.INVOKE_SUPER);
+    }
+
+    /**
+     * As above; a default-overriding class runs the Java bodies of the defaults its JS object
+     * does not implement as bodies says, and its name ends with bodies.classSuffix. aw has to
+     * write bodies.dexVersion.
+     */
+    public void generateProxy(ApplicationWriter aw, String proxyName, ClassDescriptor classTo, HashSet<String> methodOverrides, HashSet<ClassDescriptor> implementedInterfaces, AnnotationDescriptor[] annotations, List<java.lang.reflect.Method> defaultMethods, DefaultMethodBodies bodies) {
         String classSignature = getAsmDescriptor(classTo);
+        boolean overridesDefaults = defaultMethods != null && classTo.isInterface() && !proxyName.contains(".");
 
         String tnsClassSignature;
         if (proxyName.contains(".")) {
@@ -176,6 +207,8 @@ public class Dump {
 
             if (!classTo.isInterface()) {
                 tnsClassSignature += CLASS_NAME_LOCATION_SEPARATOR + proxyName;
+            } else if (overridesDefaults) {
+                tnsClassSignature += bodies.classSuffix;
             }
 
             tnsClassSignature += ";";
@@ -185,8 +218,15 @@ public class Dump {
         MethodDescriptor[] methods = getSupportedMethods(classTo, methodOverrides, implementedInterfaces);
 
         methods = groupMethodsByNameAndSignature(methods);
+        if (defaultMethods != null && !overridesDefaults) {
+            methods = withInheritedDefaults(methods, defaultMethods);
+        }
 
         generateFields(cv);
+        if (overridesDefaults) {
+            FieldVisitor fv = cv.visitField(org.ow2.asmdex.Opcodes.ACC_PRIVATE | org.ow2.asmdex.Opcodes.ACC_VOLATILE, DEFAULT_OVERRIDES_FIELD_NAME, "J", null, null);
+            fv.visitEnd();
+        }
 
 
         MethodDescriptor[] ctors = classTo.getConstructors();
@@ -195,22 +235,165 @@ public class Dump {
 
         generateMethods(cv, classTo, methods, classSignature, tnsClassSignature);
 
+        if (overridesDefaults) {
+            generateDefaultMethodStubs(cv, defaultMethods, methods, classSignature, tnsClassSignature, bodies);
+        }
+
         cv.visitEnd();
+    }
+
+    /** The dex descriptor of the default-overriding class Dump generates for the interface. */
+    public static String defaultOverridingDescriptor(ClassDescriptor iface, DefaultMethodBodies bodies) {
+        String classSignature = getAsmDescriptor(iface);
+        return LCOM_TNS + classSignature.substring(1, classSignature.length() - 1).replace("$", "_") + bodies.classSuffix + ";";
+    }
+
+    private MethodDescriptor[] withInheritedDefaults(MethodDescriptor[] methods, List<java.lang.reflect.Method> defaultMethods) {
+        List<MethodDescriptor> result = new ArrayList<MethodDescriptor>(Arrays.asList(methods));
+        Set<String> stubs = new HashSet<String>();
+        for (MethodDescriptor method : methods) {
+            addStub(stubs, method, method.isInterfaceMethod());
+        }
+        for (java.lang.reflect.Method defaultMethod : defaultMethods) {
+            MethodDescriptor method = new MethodInfo(defaultMethod);
+            if (addStub(stubs, method, true)) {
+                result.add(method);
+            }
+        }
+        return result.toArray(new MethodDescriptor[result.size()]);
+    }
+
+    private void generateDefaultMethodStubs(ClassVisitor cv, List<java.lang.reflect.Method> defaultMethods, MethodDescriptor[] generatedMethods, String classSignature, String tnsClassSignature, DefaultMethodBodies bodies) {
+        Set<String> stubs = new HashSet<String>();
+        for (MethodDescriptor generated : generatedMethods) {
+            addStub(stubs, generated, generated.isInterfaceMethod());
+        }
+
+        List<String> names = new ArrayList<String>(new TreeSet<String>(namesOf(defaultMethods)));
+        for (java.lang.reflect.Method defaultMethod : defaultMethods) {
+            int bit = names.indexOf(defaultMethod.getName());
+            MethodDescriptor method = new MethodInfo(defaultMethod);
+            if (bit >= DefaultMethods.MAX_DISPATCHED_NAMES || !addStub(stubs, method, true)) {
+                continue;
+            }
+            generateDefaultMethodStub(cv, defaultMethod, method, bit, classSignature, tnsClassSignature, bodies);
+        }
+    }
+
+    private static List<String> namesOf(List<java.lang.reflect.Method> methods) {
+        List<String> names = new ArrayList<String>();
+        for (java.lang.reflect.Method method : methods) {
+            names.add(method.getName());
+        }
+        return names;
+    }
+
+    /*
+     * Calls JS when the instance's mask has the bit of the method's name, and otherwise
+     * runs the interface's body, on the calling thread. Either way it names the interface the
+     * class implements, not the one declaring the method: that may be a super-interface this
+     * class cannot access.
+     */
+    private void generateDefaultMethodStub(ClassVisitor cv, java.lang.reflect.Method defaultMethod, MethodDescriptor method, int bit, String classSignature, String tnsClassSignature, DefaultMethodBodies bodies) {
+        MethodVisitor mv = cv.visitMethod(org.ow2.asmdex.Opcodes.ACC_PUBLIC, method.getName(), getDexMethodDescriptor(method), null, new String[0]);
+        mv.visitCode();
+
+        int thisRegister = generateMaxStackSize(mv, method);
+
+        // v0-v1 hold the mask, v2 the shift
+        mv.visitFieldInsn(org.ow2.asmdex.Opcodes.INSN_IGET_WIDE, tnsClassSignature, DEFAULT_OVERRIDES_FIELD_NAME, "J", 0, thisRegister);
+        mv.visitVarInsn(org.ow2.asmdex.Opcodes.INSN_CONST_16, 2, bit);
+        mv.visitOperationInsn(org.ow2.asmdex.Opcodes.INSN_USHR_LONG, 0, 0, 2, 0);
+        mv.visitOperationInsn(org.ow2.asmdex.Opcodes.INSN_LONG_TO_INT, 0, 0, 0, 0);
+        mv.visitOperationInsn(org.ow2.asmdex.Opcodes.INSN_AND_INT_LIT8, 0, 0, 0, 1);
+        Label javaBody = new Label();
+        mv.visitJumpInsn(org.ow2.asmdex.Opcodes.INSN_IF_EQZ, javaBody, 0, 0);
+
+        generateCallOverrideBlock(mv, method, thisRegister, classSignature, tnsClassSignature);
+        generateReturnFromObject(mv, method.getReturnType(), thisRegister, 1);
+
+        mv.visitLabel(javaBody);
+        if (bodies == DefaultMethodBodies.INVOKE_SUPER) {
+            generateSuperCall(mv, method, thisRegister, classSignature);
+            mv.visitEnd();
+            return;
+        }
+        generateArrayForCallJsArguments(mv, method.getParameterTypes(), thisRegister, classSignature, tnsClassSignature);
+        mv.visitStringInsn(org.ow2.asmdex.Opcodes.INSN_CONST_STRING, 1, DefaultMethods.key(defaultMethod));
+        mv.visitTypeInsn(org.ow2.asmdex.Opcodes.INSN_CONST_CLASS, 2, 0, 0, classSignature);
+        mv.visitMethodInsn(org.ow2.asmdex.Opcodes.INSN_INVOKE_STATIC, runtimeClass, callInterfaceDefaultMethodName, callInterfaceDefaultSignature, new int[] { thisRegister, 2, 1, 0 });
+        generateReturnFromObject(mv, method.getReturnType(), thisRegister, 1);
+
+        mv.visitEnd();
+    }
+
+    // The arguments are this method's own, in the contiguous registers from thisRegister on.
+    private void generateSuperCall(MethodVisitor mv, MethodDescriptor method, int thisRegister, String interfaceSignature) {
+        int words = 1;
+        for (ClassDescriptor parameterType : method.getParameterTypes()) {
+            words += parameterType.equals(ClassDescriptor.LONG) || parameterType.equals(ClassDescriptor.DOUBLE) ? 2 : 1;
+        }
+        int[] arguments = new int[words];
+        for (int i = 0; i < words; i++) {
+            arguments[i] = thisRegister + i;
+        }
+        mv.visitMethodInsn(org.ow2.asmdex.Opcodes.INSN_INVOKE_SUPER_RANGE, interfaceSignature, method.getName(), getDexMethodDescriptor(method), arguments);
+
+        ClassDescriptor returnType = method.getReturnType();
+        if (returnType.equals(ClassDescriptor.VOID)) {
+            mv.visitInsn(org.ow2.asmdex.Opcodes.INSN_RETURN_VOID);
+        } else if (returnType.equals(ClassDescriptor.LONG) || returnType.equals(ClassDescriptor.DOUBLE)) {
+            mv.visitIntInsn(org.ow2.asmdex.Opcodes.INSN_MOVE_RESULT_WIDE, 0);
+            mv.visitIntInsn(org.ow2.asmdex.Opcodes.INSN_RETURN_WIDE, 0);
+        } else if (returnType.isPrimitive()) {
+            mv.visitIntInsn(org.ow2.asmdex.Opcodes.INSN_MOVE_RESULT, 0);
+            mv.visitIntInsn(org.ow2.asmdex.Opcodes.INSN_RETURN, 0);
+        } else {
+            mv.visitIntInsn(org.ow2.asmdex.Opcodes.INSN_MOVE_RESULT_OBJECT, 0);
+            mv.visitIntInsn(org.ow2.asmdex.Opcodes.INSN_RETURN_OBJECT, 0);
+        }
     }
 
     private MethodDescriptor[] groupMethodsByNameAndSignature(MethodDescriptor[] methods) {
         HashMap<String, MethodDescriptor> result = new HashMap<String, MethodDescriptor>();
-        for (int i = 0; i < methods.length; i++) {
-            MethodDescriptor method = methods[i];
-            String methodName = method.getName();
-            String methodOverLoadDescriptor = getMethodOverloadDescriptor(method);
-            methodName +=  "_" + methodOverLoadDescriptor;
-            if (!result.containsKey(methodName)) {
-                result.put(methodName, method);
+        Set<String> descriptors = new HashSet<String>();
+        for (MethodDescriptor method : methods) {
+            String key = stubKey(method, method.isInterfaceMethod());
+            if (!result.containsKey(key) && descriptors.add(dexDescriptor(method))) {
+                result.put(key, method);
             }
         }
 
         return result.values().toArray(new MethodDescriptor[result.size()]);
+    }
+
+    /*
+     * Which methods of a generated class share one stub. Java calls a method an interface
+     * declares through its full descriptor, so a class whose interfaces declare it with several
+     * return types needs a stub for each. A class target's superclass chain keeps one stub per
+     * name and parameter types: javac's bridges dispatch its other return types to that stub.
+     */
+    private String stubKey(MethodDescriptor method, boolean declaredByInterface) {
+        return declaredByInterface
+                ? method.getName() + "(" + getDexMethodDescriptor(method)
+                : method.getName() + "_" + getMethodOverloadDescriptor(method);
+    }
+
+    // Without the separator, int read(int) and int readI() would both be "readII".
+    private String dexDescriptor(MethodDescriptor method) {
+        return method.getName() + ":" + getDexMethodDescriptor(method);
+    }
+
+    // A class cannot declare two methods of one descriptor, whatever their stub keys.
+    private boolean addStub(Set<String> stubs, MethodDescriptor method, boolean declaredByInterface) {
+        String descriptor = " " + dexDescriptor(method);
+        String key = stubKey(method, declaredByInterface);
+        if (stubs.contains(descriptor) || stubs.contains(key)) {
+            return false;
+        }
+        stubs.add(descriptor);
+        stubs.add(key);
+        return true;
     }
 
     private String getMethodSignature(MethodDescriptor m) {
@@ -222,13 +405,19 @@ public class Dump {
         return m.getName() + sig.substring(nameIdx, endSigIdx);
     }
 
+    // Abstract methods found from an interface are told apart by stubKey; those of a class
+    // target's own hierarchy keep the generic name and parameter list they were found by.
+    private String collectedKey(MethodDescriptor m, boolean fromInterface) {
+        return fromInterface ? stubKey(m, true) : getMethodSignature(m);
+    }
+
     private void collectAbstractMethods(final ClassDescriptor clazz, List<MethodDescriptor> result) {
         if (!clazz.isAbstract()) {
             return;
         }
         Set<String> alreadyAddedMethods = new HashSet<String>();
         for (MethodDescriptor md: result) {
-            String sig = getMethodSignature(md);
+            String sig = collectedKey(md, clazz.isInterface());
             alreadyAddedMethods.add(sig);
         }
 
@@ -238,7 +427,7 @@ public class Dump {
         ClassDescriptor startingConcreteClassDesc = isInterfaceClass ? new ClassInfo(Object.class) : clazz;
         for (MethodDescriptor objMethod: startingConcreteClassDesc.getDeclaredMethods()) {
             if (!objMethod.isStatic()) {
-                String sig = getMethodSignature(objMethod);
+                String sig = collectedKey(objMethod, isInterfaceClass);
                 concreteMethods.add(sig);
             }
         }
@@ -256,7 +445,7 @@ public class Dump {
                 if (m.isStatic()) {
                     continue;
                 }
-                String sig = getMethodSignature(m);
+                String sig = collectedKey(m, isInterfaceClass);
                 if (m.isAbstract()) {
                     if (!concreteMethods.contains(sig) && !alreadyAddedMethods.contains(sig)) {
                         if (isInterfaceClass) {
@@ -841,7 +1030,6 @@ public class Dump {
     }
 
     static final String[] classImplentedInterfaces = new String[] { "Lcom/tns/NativeScriptHashCodeProvider;", "Lcom/tns/NativeScriptRuntimeBound;" };
-    static final String[] interfaceImplementedInterfaces = new String[] { "Lcom/tns/NativeScriptHashCodeProvider;", "Lcom/tns/NativeScriptRuntimeBound;", "" };
 
     private ClassVisitor generateClass(ApplicationWriter aw, ClassDescriptor classTo, String classSignature, String tnsClassSignature, HashSet<ClassDescriptor> implementedInterfaces, AnnotationDescriptor[] annotations) {
         ClassVisitor cv;
@@ -851,10 +1039,16 @@ public class Dump {
         ArrayList<String> interfacesToImplement = new ArrayList(Arrays.asList(classImplentedInterfaces));
 
         if (classTo.isInterface()) {
-            interfaceImplementedInterfaces[interfaceImplementedInterfaces.length - 1] = classSignature;
-            for (String interfaceToImpl : interfaceImplementedInterfaces) {
-                if (!interfacesToImplement.contains(interfaceToImpl)) {
-                    interfacesToImplement.add(interfaceToImpl);
+            if (!interfacesToImplement.contains(classSignature)) {
+                interfacesToImplement.add(classSignature);
+            }
+            if (implementedInterfaces != null) {
+                for (ClassDescriptor interfaceToImpl : implementedInterfaces) {
+                    // A class listed there cannot be implemented.
+                    String descriptor = getAsmDescriptor(interfaceToImpl);
+                    if (interfaceToImpl.isInterface() && !interfacesToImplement.contains(descriptor)) {
+                        interfacesToImplement.add(descriptor);
+                    }
                 }
             }
 

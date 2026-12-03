@@ -2,6 +2,7 @@
 #define METHODCACHE_H_
 
 #include <string>
+#include <vector>
 #include <map>
 #include "v8.h"
 #include "JEnv.h"
@@ -20,14 +21,19 @@ class MethodCache {
         struct CacheMethodInfo {
             CacheMethodInfo()
                 :
-                retType(MethodReturnType::Unknown), mid(nullptr), clazz(nullptr), isStatic(false) {
+                retType(MethodReturnType::Unknown), mid(nullptr), clazz(nullptr), isStatic(false), isInterfaceProxy(false) {
             }
             std::string signature;
+            // signature parsed into argument types; set before the entry is published.
+            std::vector<std::string> parsedSig;
             std::string returnType;
             MethodReturnType retType;
             jmethodID mid;
             jclass clazz;
             bool isStatic;
+            // A constructor entry for a java.lang.reflect.Proxy class implementing an interface:
+            // instances come from Runtime.newInterfaceProxy, not from mid.
+            bool isInterfaceProxy;
         };
 
         static void Init();

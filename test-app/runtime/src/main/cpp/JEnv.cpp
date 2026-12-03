@@ -42,10 +42,6 @@ void JEnv::UnpinThreadEnv() {
     s_thread.pinned = false;
 }
 
-JEnv::operator JNIEnv* () const {
-    return m_env;
-}
-
 jmethodID JEnv::GetMethodID(jclass clazz, const string &name, const string &sig) {
     jmethodID mid = m_env->GetMethodID(clazz, name.c_str(), sig.c_str());
     CheckForJavaException();
@@ -776,6 +772,11 @@ jclass JEnv::CheckForClassInCache(const string &className) {
 }
 
 jclass JEnv::InsertClassIntoCache(const string &className, jclass &tmp) {
+    // A class missing now can still be generated or injected later, so a miss is never cached.
+    if (tmp == nullptr) {
+        return nullptr;
+    }
+
     auto global_class = reinterpret_cast<jclass>(m_env->NewGlobalRef(tmp));
     m_env->DeleteLocalRef(tmp);
 

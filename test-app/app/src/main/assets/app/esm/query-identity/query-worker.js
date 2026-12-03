@@ -1,0 +1,1 @@
+postMessage("query-worker-ready");

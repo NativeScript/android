@@ -4,6 +4,7 @@
 #include "MetadataEntry.h"
 #include "MetadataFieldInfo.h"
 #include <condition_variable>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <string>
@@ -18,6 +19,40 @@ namespace tns {
 
     class MetadataReader {
     public:
+        /*
+         * The layout of the value stream, which the metadata generator's
+         * Writer.java produces and has to be changed together with:
+         *
+         *   format             4 bytes, FORMAT
+         *   widths             the bytes a node id, an offset into the names and a
+         *                      signature reference each take (1 to 4), and a
+         *                      reserved byte. The generator picks the fewest that
+         *                      hold this metadata's largest value of each.
+         *   signatures length  4 bytes
+         *   signatures         each distinct method signature once: a byte holding
+         *                      the number of type ids less one, then the ids, the
+         *                      return type first
+         *   values             one per primitive type and per class or interface,
+         *                      at the offset its tree node gives
+         *   padding            4 bytes, so the last field can be read at full width
+         *
+         * A class value is its type (1 byte), its base class id and a byte with a
+         * bit for each member section it has. Those sections follow in the order
+         * of the bits, each a 2-byte count and its entries.
+         */
+        static constexpr uint32_t FORMAT = 'N' | ('S' << 8) | ('M' << 16) | (3 << 24);
+        static constexpr uint32_t VALUE_HEADER_SIZE = 3 * sizeof(uint32_t);
+
+        static constexpr uint8_t SECTION_EXTENSION_FUNCTIONS = 1;
+        static constexpr uint8_t SECTION_INSTANCE_METHODS = 1 << 1;
+        static constexpr uint8_t SECTION_INSTANCE_FIELDS = 1 << 2;
+        static constexpr uint8_t SECTION_PROPERTIES = 1 << 3;
+        static constexpr uint8_t SECTION_STATIC_METHODS = 1 << 4;
+        static constexpr uint8_t SECTION_STATIC_FIELDS = 1 << 5;
+
+        static constexpr uint8_t PROPERTY_HAS_GETTER = 1;
+        static constexpr uint8_t PROPERTY_HAS_SETTER = 1 << 1;
+
         MetadataReader();
 
         /*
@@ -28,24 +63,81 @@ namespace tns {
                         uint8_t *nameData, uint32_t valueLength, uint8_t *valueData,
                         GetTypeMetadataCallback getTypeMetadataCallack);
 
-        inline static MetadataEntry ReadInstanceFieldEntry(uint8_t **data) {
+        /*
+         * A field of the node or value stream that is 1 to 4 bytes wide. It always
+         * loads four bytes and masks, so there is no branch on the width: the
+         * value stream is padded for its last field, and a node record ends in a
+         * full four-byte one.
+         */
+        inline static uint32_t ReadField(const uint8_t *data, uint32_t mask) {
+            uint32_t value;
+            memcpy(&value, data, sizeof(value));
+            return value & mask;
+        }
+
+        inline uint32_t ReadId(const uint8_t *data) const {
+            return ReadField(data, m_idMask);
+        }
+
+        inline uint32_t ReadNameOffset(const uint8_t *data) const {
+            return ReadField(data, m_nameMask);
+        }
+
+        inline uint32_t ReadSignatureReference(const uint8_t *data) const {
+            return ReadField(data, m_signatureMask);
+        }
+
+        inline uint32_t IdBytes() const {
+            return m_idBytes;
+        }
+
+        inline uint32_t NameBytes() const {
+            return m_nameBytes;
+        }
+
+        inline uint32_t SignatureBytes() const {
+            return m_signatureBytes;
+        }
+
+        // A field record: its name, the id of its type, its flags (see FieldInfo)
+        // and, on a static field flagged for it, the id of its declaring type.
+        inline uint32_t FieldNameOffset(const uint8_t *field) const {
+            return ReadNameOffset(field);
+        }
+
+        inline uint32_t FieldTypeId(const uint8_t *field) const {
+            return ReadId(field + m_nameBytes);
+        }
+
+        inline uint8_t FieldFlags(const uint8_t *field) const {
+            return field[m_nameBytes + m_idBytes];
+        }
+
+        inline uint32_t FieldDeclaringTypeId(const uint8_t *field) const {
+            return ReadId(field + m_nameBytes + m_idBytes + sizeof(uint8_t));
+        }
+
+        inline MetadataEntry ReadInstanceFieldEntry(uint8_t **data) {
             MetadataEntry entry(nullptr, NodeType::Field);
-            entry.fi = *reinterpret_cast<FieldInfo **>(data);
+            entry.field = *data;
             entry.isStatic = false;
             entry.isTypeMember = false;
 
-            *data += sizeof(FieldInfo);
+            *data += m_nameBytes + m_idBytes + sizeof(uint8_t);
 
             return entry;
         }
 
-        inline static MetadataEntry ReadStaticFieldEntry(uint8_t **data) {
+        inline MetadataEntry ReadStaticFieldEntry(uint8_t **data) {
             MetadataEntry entry(nullptr, NodeType::StaticField);
-            entry.sfi = *reinterpret_cast<StaticFieldInfo **>(data);
+            entry.field = *data;
             entry.isStatic = true;
             entry.isTypeMember = false;
 
-            *data += sizeof(StaticFieldInfo);
+            *data += m_nameBytes + m_idBytes + sizeof(uint8_t);
+            if (FieldFlags(entry.field) & FieldInfo::HAS_DECLARING_TYPE) {
+                *data += m_idBytes;
+            }
 
             return entry;
         }
@@ -86,7 +178,7 @@ namespace tns {
             return entry;
         }
 
-        inline std::string ReadTypeName(uint16_t nodeId) {
+        inline std::string ReadTypeName(uint32_t nodeId) {
             MetadataTreeNode *treeNode = GetNodeById(nodeId);
 
             return ReadTypeName(treeNode);
@@ -109,39 +201,51 @@ namespace tns {
             return name;
         }
 
-        inline std::string
-        ReadInterfaceImplementationTypeName(MetadataTreeNode *treeNode, bool &isPrefix) {
-            uint8_t *data =
-                    m_valueData + treeNode->offsetValue + sizeof(uint8_t) + sizeof(uint16_t);
+        uint8_t *GetValueData() const;
 
-            isPrefix = *data == 1;
-
-            uint32_t pos = *reinterpret_cast<uint32_t *>(data + sizeof(uint8_t));
-
-            uint16_t len = *reinterpret_cast<uint16_t *>(m_nameData + pos);
-
-            char *ptr = reinterpret_cast<char *>(m_nameData + pos + sizeof(uint16_t));
-
-            std::string name(ptr, len);
-
-            NS_DCHECK(name.length() == len);
-
-            return name;
+        inline const uint8_t *GetSignatureData() const {
+            return m_signatureData;
         }
 
-        uint8_t *GetValueData() const;
+        inline uint8_t GetClassSections(MetadataTreeNode *treeNode) const {
+            return m_valueData[treeNode->offsetValue + sizeof(uint8_t) + m_idBytes];
+        }
+
+        // Where a class value's member sections start: after its type, its base
+        // class id and the byte saying which sections it has.
+        inline uint8_t *GetClassMembers(MetadataTreeNode *treeNode) const {
+            return m_valueData + treeNode->offsetValue + sizeof(uint8_t) + m_idBytes + sizeof(uint8_t);
+        }
+
+        // The number of entries in one member section of a class value, leaving
+        // data at the first of them. A section the class lacks takes no bytes.
+        inline static uint16_t ReadSectionCount(uint8_t sections, uint8_t section, uint8_t **data) {
+            if ((sections & section) == 0) {
+                return 0;
+            }
+
+            uint16_t count;
+            memcpy(&count, *data, sizeof(count));
+            *data += sizeof(count);
+
+            return count;
+        }
 
         uint8_t GetNodeType(MetadataTreeNode *treeNode);
 
-        uint16_t GetNodeId(MetadataTreeNode *treeNode);
+        uint32_t GetNodeId(MetadataTreeNode *treeNode);
 
         MetadataTreeNode *GetRoot() const;
 
         MetadataTreeNode *GetOrCreateTreeNodeByName(const std::string &className);
 
+        // The node of a type in the build-time metadata, or null. Never resolves a type
+        // at run time; reads only the static tree, which needs no lock.
+        MetadataTreeNode *FindStaticTreeNodeByName(const std::string &className) const;
+
         MetadataTreeNode *GetBaseClassNode(MetadataTreeNode *treeNode);
 
-        MetadataTreeNode *GetNodeById(uint16_t nodeId);
+        MetadataTreeNode *GetNodeById(uint32_t nodeId);
 
         inline bool IsNodeTypeArray(uint8_t type) {
             bool isArray = (((type & MetadataTreeNode::PRIMITIVE) == 0) &&
@@ -306,7 +410,27 @@ namespace tns {
 
         static const uint32_t ARRAY_OFFSET = INT32_MAX; // 2147483647
 
+        // A type resolved at run time has no value in the stream, which is mapped
+        // read-only. Its node only needs an offset that reads as "a class": not 0,
+        // which means a package, and below ARRAY_OFFSET. This one is inside the
+        // stream's header, where no value starts.
+        static const uint32_t RUNTIME_TYPE_VALUE_OFFSET = 1;
+
+        // The static metadata numbers its nodes from 0, and the generator stops
+        // before this many. Nodes created at run time are numbered from here, which
+        // still leaves an array's marker, ARRAY_OFFSET plus an id, within 32 bits.
+        static const uint32_t RUNTIME_NODE_ID_BASE = 1 << 30;
+
         MetadataTreeNode *BuildTree();
+
+        // Looks through the node's static children, then the ones created at run
+        // time. The caller holds the state lock.
+        template<typename Predicate>
+        MetadataTreeNode *FindChildIf(MetadataTreeNode *parent, Predicate matches);
+
+        MetadataTreeNode *FindChild(MetadataTreeNode *parent, const std::string &name);
+
+        void AddRuntimeChild(MetadataTreeNode *parent, MetadataTreeNode *child);
 
         std::string ReadTypeNameInternal(MetadataTreeNode *treeNode);
 
@@ -321,7 +445,19 @@ namespace tns {
         uint8_t *m_nodeData;
         uint8_t *m_nameData;
         uint8_t *m_valueData;
+        const uint8_t *m_signatureData;
+        uint32_t m_idBytes;
+        uint32_t m_nameBytes;
+        uint32_t m_signatureBytes;
+        uint32_t m_idMask;
+        uint32_t m_nameMask;
+        uint32_t m_signatureMask;
         std::vector<MetadataTreeNode *> m_v;
+        // Nodes created at run time, in creation order and by parent. They stay out
+        // of MetadataTreeNode::children so the static tree never changes once
+        // built, which is what lets MetadataNode walk it without this reader's lock.
+        std::vector<MetadataTreeNode *> m_runtimeNodes;
+        robin_hood::unordered_node_map<MetadataTreeNode *, std::vector<MetadataTreeNode *>> m_runtimeChildren;
         GetTypeMetadataCallback m_getTypeMetadataCallback;
 
         robin_hood::unordered_map<MetadataTreeNode *, std::string> m_typeNameCache;

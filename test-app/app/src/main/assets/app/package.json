@@ -2,6 +2,7 @@
 	"main": "boot.js",
 	"android": {
 		"v8Flags": "--expose_gc",
+		"codeCache": true,
 		"profilerOutputDir": "",
 		"gcThrottleTime": 500,
 		"memoryCheckInterval": 10,
@@ -11,8 +12,9 @@
 		"suppressCallJSMethodExceptions": false,
 		"enableLineBreakpoints": false,
 		"enableMultithreadedJavascript": true,
-		"codeCache": true,
-		"alwaysExtract": ["tests/alwaysExtracted/**"]
+		"alwaysExtract": ["tests/alwaysExtracted/**"],
+		"interfaceProxies": false,
+		"moduleFetchConcurrency": { "remote": 24 }
 	},
 	"discardUncaughtJsExceptions": false,
 	"security": {

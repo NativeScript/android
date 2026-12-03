@@ -68,7 +68,7 @@ Local<Value> FieldAccessor::GetJavaField(Isolate* isolate, const Local<Object>& 
             } else {
                 result = env.GetBooleanField(targetJavaObject, fieldId);
             }
-            fieldResult = Boolean::New(isolate, (result == JNI_TRUE));
+            fieldResult = handleScope.Escape(Boolean::New(isolate, (result == JNI_TRUE)));
             break;
         }
         case 'B': { //byte
@@ -252,17 +252,12 @@ void FieldAccessor::SetJavaField(Isolate* isolate, const Local<Object>& target, 
             break;
         }
         case 'C': { //char
-            //TODO: validate value is a single char
-            String::Utf8Value stringValue(isolate, value->ToString(context).ToLocalChecked());
-            JniLocalRef strValue(env.NewStringUTF(*stringValue));
-            const char* chars = env.GetStringUTFChars(strValue, 0);
-
+            jchar charValue = ArgConverter::ToJavaChar(isolate, value->ToString(context).ToLocalChecked());
             if (isStatic) {
-                env.SetStaticCharField(clazz, fieldId, chars[0]);
+                env.SetStaticCharField(clazz, fieldId, charValue);
             } else {
-                env.SetCharField(targetJavaObject, fieldId, chars[0]);
+                env.SetCharField(targetJavaObject, fieldId, charValue);
             }
-            env.ReleaseStringUTFChars(strValue, chars);
             break;
         }
         case 'S': { //short
@@ -322,7 +317,7 @@ void FieldAccessor::SetJavaField(Isolate* isolate, const Local<Object>& target, 
         if (!value->IsNull() && !value->IsUndefined()) {
             if (isString) {
                 //TODO: validate valie is a string;
-                result = ArgConverter::ConvertToJavaString(value);
+                result = ArgConverter::ConvertToJavaString(isolate, value);
             } else {
                 if (value->IsProxy() && !ObjectManager::UnwrapProxy(value)->IsObject()) {
                     throw NativeScriptException("Cannot assign a revoked Proxy to field '" + fieldMetadata.getName() + "'");

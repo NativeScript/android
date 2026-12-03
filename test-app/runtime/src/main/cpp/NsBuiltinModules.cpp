@@ -9,14 +9,21 @@
 #include "BuiltinLoader.h"
 #include "CallbackHandlers.h"
 #include "Interop.h"
+#ifdef APPLICATION_IN_DEBUG
+#include "LeakProbe.h"
+#endif
 #include "Messaging.h"
 #include "ModuleInternalCallbacks.h"
 #include "NativeScriptAssert.h"
+#include "NativeScriptException.h"
 #include "Runtime.h"
 #include "RuntimeState.h"
 #include "StructuredSerialization.h"
 #include "TextEncoding.h"
 #include "TraceLog.h"
+#include "URLImpl.h"
+#include "URLSearchParamsImpl.h"
+#include "WrapperLifetime.h"
 #include "console/Console.h"
 #include "robin_hood.h"
 
@@ -33,7 +40,9 @@ constexpr const char* kNodePrefix = "node:";
 MaybeLocal<Object> NsInteropAndroidBinding(Local<Context> context);
 MaybeLocal<Object> NsModuleBinding(Local<Context> context);
 MaybeLocal<Object> NsRuntimeBinding(Local<Context> context);
+MaybeLocal<Object> NsUrlBinding(Local<Context> context);
 MaybeLocal<Object> NsUtilBinding(Local<Context> context);
+MaybeLocal<Object> NsWorkerThreadsBinding(Local<Context> context);
 
 struct Registration {
     const char* specifier;
@@ -62,7 +71,9 @@ constexpr Registration kRegistry[] = {
         {"ns:interop/android", BuiltinId::kNsInteropAndroid, NsInteropAndroidBinding},
         {"ns:module", BuiltinId::kNsModule, NsModuleBinding},
         {"ns:runtime", BuiltinId::kNsRuntime, NsRuntimeBinding},
+        {"ns:url", BuiltinId::kNsUrl, NsUrlBinding},
         {"ns:util", BuiltinId::kNsUtil, NsUtilBinding},
+        {"ns:worker_threads", BuiltinId::kNsWorkerThreads, NsWorkerThreadsBinding},
         {"node:module", BuiltinId::kNodeModule, nullptr},
         {"node:url", BuiltinId::kNodeUrl, nullptr},
         {"node:util", BuiltinId::kNodeUtil, nullptr},
@@ -79,6 +90,8 @@ constexpr Registration kRegistry[] = {
 };
 
 constexpr const char* kDebugKey = "debug";
+constexpr const char* kWrapperLifetimeModeKey = "wrapperLifetimeMode";
+constexpr const char* kWrapperLifetimeScopeKey = "wrapperLifetimeScope";
 
 void ThrowTypeError(Isolate* isolate, const std::string& message) {
     isolate->ThrowException(Exception::TypeError(ArgConverter::ConvertToV8String(isolate, message)));
@@ -126,6 +139,10 @@ void SetConfigCallback(const FunctionCallbackInfo<Value>& info) {
         }
         return;
     }
+    if (key == kWrapperLifetimeModeKey || key == kWrapperLifetimeScopeKey) {
+        ThrowTypeError(isolate, "'" + key + "' is read-only; set \"wrapperLifetime\" in the app config");
+        return;
+    }
     ThrowTypeError(isolate, "Unknown runtime config key: '" + key + "'");
 }
 
@@ -141,7 +158,80 @@ void GetConfigCallback(const FunctionCallbackInfo<Value>& info) {
                 ArgConverter::ConvertToV8String(isolate, tns::EnabledLogCategoryNames()));
         return;
     }
+    if (key == kWrapperLifetimeModeKey) {
+        info.GetReturnValue().Set(ArgConverter::ConvertToV8String(
+                isolate, WrapperLifetimeModeName(GetWrapperLifetimeMode())));
+        return;
+    }
+    if (key == kWrapperLifetimeScopeKey) {
+        info.GetReturnValue().Set(ArgConverter::ConvertToV8String(
+                isolate, WrapperLifetimeScopeName(GetWrapperLifetimeScope())));
+        return;
+    }
     ThrowTypeError(isolate, "Unknown runtime config key: '" + key + "'");
+}
+
+void GetWrapperLifetimeStatsCallback(const FunctionCallbackInfo<Value>& info) {
+    Isolate* isolate = info.GetIsolate();
+    const WrapperLifetimeStats& stats = Runtime::GetObjectManager(isolate)->GetLifetimeStats();
+    Local<Context> context = isolate->GetCurrentContext();
+    Local<Object> result = Object::New(isolate);
+    auto set = [&](const char* name, uint64_t value) {
+        (void) result->CreateDataProperty(context, ArgConverter::ConvertToV8String(isolate, name),
+                                          Number::New(isolate, static_cast<double>(value)));
+    };
+    set("resurrections", stats.resurrections);
+    set("weakened", stats.weakened);
+    set("collected", stats.collected);
+    set("releasedExplicitly", stats.releasedExplicitly);
+    set("releasedAccesses", stats.releasedAccesses);
+    set("weakCollectionNativeCalls", stats.weakCollectionNativeCalls);
+    set("canaryStates", stats.canaryStates);
+    set("canaryNativeDeaths", stats.canaryNativeDeaths);
+    set("canaryInterceptedWrites", stats.canaryInterceptedWrites);
+    set("canaryCachedWrites", stats.canaryCachedWrites);
+    set("canaryCachedFieldWrites", stats.canaryCachedFieldWrites);
+    set("canaryRebuilds", stats.canaryRebuilds);
+    info.GetReturnValue().Set(result);
+}
+
+void FindLeakCyclesCallback(const FunctionCallbackInfo<Value>& info) {
+    Isolate* isolate = info.GetIsolate();
+#ifndef APPLICATION_IN_DEBUG
+    isolate->ThrowException(Exception::Error(ArgConverter::ConvertToV8String(
+            isolate, "findLeakCycles is available in debug builds only")));
+#else
+    try {
+        Local<Object> report;
+        if (LeakProbe::FindLeakCycles(isolate).ToLocal(&report)) {
+            info.GetReturnValue().Set(report);
+        }
+    } catch (NativeScriptException& e) {
+        e.ReThrowToV8();
+    } catch (const std::exception& e) {
+        isolate->ThrowException(Exception::Error(ArgConverter::ConvertToV8String(
+                isolate, std::string("findLeakCycles: ") + e.what())));
+    }
+#endif
+}
+
+void GetWrapperClassCountsCallback(const FunctionCallbackInfo<Value>& info) {
+    Isolate* isolate = info.GetIsolate();
+    Local<Context> context = isolate->GetCurrentContext();
+    Local<Object> result = Object::New(isolate);
+    for (const auto& [name, counts] : Runtime::GetObjectManager(isolate)->GetWrapperClassCounts()) {
+        Local<Object> entry = Object::New(isolate);
+        auto set = [&](const char* key, uint64_t value) {
+            (void) entry->CreateDataProperty(context, ArgConverter::ConvertToV8String(isolate, key),
+                                             Number::New(isolate, static_cast<double>(value)));
+        };
+        set("wrappers", counts.wrappers);
+        set("canaries", counts.canaries);
+        set("states", counts.states);
+        // A class name such as "__proto__" must stay an own property.
+        (void) result->CreateDataProperty(context, ArgConverter::ConvertToV8String(isolate, name), entry);
+    }
+    info.GetReturnValue().Set(result);
 }
 
 const Registration* Find(const std::string& specifier) {
@@ -217,9 +307,15 @@ MaybeLocal<Object> NsModuleBinding(Local<Context> context) {
 MaybeLocal<Object> NsRuntimeBinding(Local<Context> context) {
     Isolate* isolate = v8::Isolate::GetCurrent();
     Local<Object> binding = Object::New(isolate);
-    Local<v8::Function> setConfig, getConfig, escapeException;
+    Local<v8::Function> setConfig, getConfig, escapeException, getWrapperLifetimeStats,
+            getWrapperClassCounts, findLeakCycles;
     if (!v8::Function::New(context, SetConfigCallback).ToLocal(&setConfig) ||
         !v8::Function::New(context, GetConfigCallback).ToLocal(&getConfig) ||
+        !v8::Function::New(context, GetWrapperLifetimeStatsCallback)
+                 .ToLocal(&getWrapperLifetimeStats) ||
+        !v8::Function::New(context, GetWrapperClassCountsCallback)
+                 .ToLocal(&getWrapperClassCounts) ||
+        !v8::Function::New(context, FindLeakCyclesCallback).ToLocal(&findLeakCycles) ||
         !Interop::CreateEscapeException(context).ToLocal(&escapeException) ||
         !binding->Set(context, ArgConverter::ConvertToV8String(isolate, "setConfig"), setConfig)
                  .FromMaybe(false) ||
@@ -227,6 +323,54 @@ MaybeLocal<Object> NsRuntimeBinding(Local<Context> context) {
                  .FromMaybe(false) ||
         !binding->Set(context, ArgConverter::ConvertToV8String(isolate, "escapeException"),
                       escapeException)
+                 .FromMaybe(false) ||
+        !binding->Set(context, ArgConverter::ConvertToV8String(isolate, "getWrapperLifetimeStats"),
+                      getWrapperLifetimeStats)
+                 .FromMaybe(false) ||
+        !binding->Set(context, ArgConverter::ConvertToV8String(isolate, "getWrapperClassCounts"),
+                      getWrapperClassCounts)
+                 .FromMaybe(false) ||
+        !binding->Set(context, ArgConverter::ConvertToV8String(isolate, "findLeakCycles"),
+                      findLeakCycles)
+                 .FromMaybe(false)) {
+        return MaybeLocal<Object>();
+    }
+    return binding;
+}
+
+/*
+ * URL and URLSearchParams for ns:url: the context's own, from the templates
+ * their Init installed, rather than whatever the globals name by the time the
+ * module is first required.
+ */
+MaybeLocal<Object> NsUrlBinding(Local<Context> context) {
+    Isolate* isolate = v8::Isolate::GetCurrent();
+    Local<Object> binding = Object::New(isolate);
+    Local<v8::Function> url;
+    Local<v8::Function> searchParams;
+    if (!URLImpl::Constructor(context).ToLocal(&url) ||
+        !URLSearchParamsImpl::Constructor(context).ToLocal(&searchParams) ||
+        !binding->Set(context, ArgConverter::ConvertToV8String(isolate, "URL"), url)
+                 .FromMaybe(false) ||
+        !binding->Set(context, ArgConverter::ConvertToV8String(isolate, "URLSearchParams"),
+                      searchParams)
+                 .FromMaybe(false)) {
+        return MaybeLocal<Object>();
+    }
+    return binding;
+}
+
+/*
+ * The Worker constructor for ns:worker_threads: the context's own, from the
+ * template CallbackHandlers::InitWorkerConstructor installed, rather than
+ * whatever `globalThis.Worker` names by the time the module is first required.
+ */
+MaybeLocal<Object> NsWorkerThreadsBinding(Local<Context> context) {
+    Isolate* isolate = v8::Isolate::GetCurrent();
+    Local<Object> binding = Object::New(isolate);
+    Local<v8::Function> worker;
+    if (!CallbackHandlers::WorkerConstructor(context).ToLocal(&worker) ||
+        !binding->Set(context, ArgConverter::ConvertToV8String(isolate, "Worker"), worker)
                  .FromMaybe(false)) {
         return MaybeLocal<Object>();
     }
