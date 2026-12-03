@@ -37,6 +37,9 @@ public final class ModuleTestServer {
     // /esm/request-stats.json so a spec can prove how often a module was
     // fetched, or that it never was.
     private static final Map<String, Integer> requestCounts = new HashMap<String, Integer>();
+    // The latest request's Cache-Control and Pragma per target (null when
+    // absent), guarded by requestCounts.
+    private static final Map<String, String[]> lastCacheDirectives = new HashMap<String, String[]>();
 
     private static final List<Socket> openSockets = new ArrayList<Socket>();
     private static final Object connectionStatsLock = new Object();
@@ -50,6 +53,8 @@ public final class ModuleTestServer {
     private static final class Exchange {
         boolean clientWantsClose;
         String ifNoneMatch;
+        String cacheControl;
+        String pragma;
         boolean responded;
     }
 
@@ -198,6 +203,8 @@ public final class ModuleTestServer {
                 }
                 exchange.clientWantsClose = "close".equalsIgnoreCase(requestHeader(head, "Connection"));
                 exchange.ifNoneMatch = requestHeader(head, "If-None-Match");
+                exchange.cacheControl = requestHeader(head, "Cache-Control");
+                exchange.pragma = requestHeader(head, "Pragma");
                 exchange.responded = false;
                 handleRequest(socket, head);
                 // A route that returned without answering (an interrupted
@@ -259,6 +266,10 @@ public final class ModuleTestServer {
             Integer count = requestCounts.get(target);
             ordinal = count == null ? 1 : count + 1;
             requestCounts.put(target, ordinal);
+            Exchange exchange = currentExchange.get();
+            if (exchange != null) {
+                lastCacheDirectives.put(target, new String[] {exchange.cacheControl, exchange.pragma});
+            }
         }
         // Only the cap spec's route counts: a slow route an earlier spec gave
         // up on can still hold a server thread.
@@ -299,6 +310,15 @@ public final class ModuleTestServer {
             return;
         }
 
+        // As cached.mjs, plus `Clear-Site-Data: <types>` (default `"cache"`).
+        if ("/esm/clear-site-data.mjs".equals(path)) {
+            String types = decodedParam(query, "types=");
+            String body = "export const revision = " + ordinal + ";\n";
+            respond(socket, "200 OK", JS_MIME, body.getBytes(UTF8), "Cache-Control", "max-age=600",
+                    "Clear-Site-Data", types == null ? "\"cache\"" : types);
+            return;
+        }
+
         // `no-cache` with a validator: a conditional request that still holds
         // the current ETag gets a bodiless 304, so a revalidated module keeps
         // the revision of the response that was stored.
@@ -332,11 +352,15 @@ public final class ModuleTestServer {
             String raw = param(query, "target=");
             String wanted = raw == null ? "" : URLDecoder.decode(raw, "UTF-8");
             int count;
+            String[] directives;
             synchronized (requestCounts) {
                 Integer c = requestCounts.get(wanted);
                 count = c == null ? 0 : c;
+                directives = lastCacheDirectives.get(wanted);
             }
-            String body = "{\"target\":\"" + jsStringLiteral(wanted) + "\",\"count\":" + count + "}";
+            String body = "{\"target\":\"" + jsStringLiteral(wanted) + "\",\"count\":" + count
+                    + ",\"cacheControl\":" + jsonStringOrNull(directives == null ? null : directives[0])
+                    + ",\"pragma\":" + jsonStringOrNull(directives == null ? null : directives[1]) + "}";
             respond(socket, "200 OK", "application/json; charset=utf-8", body.getBytes(UTF8));
             return;
         }
@@ -654,6 +678,10 @@ public final class ModuleTestServer {
                 .replace("\n", "\\n")
                 .replace("\r", "\\r")
                 .replace("\u0000", "\\u0000");
+    }
+
+    private static String jsonStringOrNull(String s) {
+        return s == null ? "null" : "\"" + jsStringLiteral(s) + "\"";
     }
 
     /** `extraHeaders` alternates names and values. */

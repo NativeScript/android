@@ -304,8 +304,63 @@ static bool DrainPendingJniException(JEnv& env, std::string& outClassName, std::
     return true;
 }
 
-static bool PerformHttpFetchOnceSync(const std::string& url, int timeoutMs, std::string& out,
-                                     std::string& contentType, int& status);
+static bool PerformHttpFetchOnceSync(const std::string& url, int timeoutMs, bool useCache,
+                                     std::string& out, std::string& contentType, int& status);
+
+// ── The HTTP module cache switch ─────────────────────────────
+
+static std::once_flag s_moduleHttpCacheInitFlag;
+static std::atomic<bool> s_moduleHttpCacheSetting{true};
+static std::atomic<int> s_moduleHttpCacheInspectorDisables{0};
+
+// The app config's and launch options' answer, read once. Every writer of the
+// setting runs this first, so a later first read cannot overwrite a setter.
+static void InitializeModuleHttpCacheSetting() {
+    std::call_once(s_moduleHttpCacheInitFlag, []() {
+        try {
+            JEnv env;
+            jclass cls = env.FindClass("com/tns/ModuleHttpCache");
+            if (cls == nullptr) {
+                env.ExceptionClear();
+                return;
+            }
+            jmethodID mid = env.GetStaticMethodID(cls, "isEnabledAtStartup", "()Z");
+            if (mid == nullptr) {
+                env.ExceptionClear();
+                return;
+            }
+            s_moduleHttpCacheSetting.store(env.CallStaticBooleanMethod(cls, mid) == JNI_TRUE);
+        } catch (...) {
+            // Enabled.
+        }
+    });
+}
+
+bool ModuleHttpCacheEnabled() {
+    InitializeModuleHttpCacheSetting();
+    return s_moduleHttpCacheSetting.load() && s_moduleHttpCacheInspectorDisables.load() == 0;
+}
+
+void SetModuleHttpCacheEnabled(bool enabled) {
+    InitializeModuleHttpCacheSetting();
+    s_moduleHttpCacheSetting.store(enabled);
+}
+
+void AddModuleHttpCacheInspectorDisable(int delta) {
+    InitializeModuleHttpCacheSetting();
+    s_moduleHttpCacheInspectorDisables.fetch_add(delta);
+}
+
+void ClearModuleHttpCache() {
+    JEnv env;
+    jclass cls = env.FindClass("com/tns/ModuleHttpCache");
+    if (cls == nullptr) {
+        // Takes the ClassNotFoundException FindClass left pending.
+        throw NativeScriptException(env);
+    }
+    jmethodID mid = env.GetStaticMethodID(cls, "clear", "()V");
+    env.CallStaticVoidMethod(cls, mid);
+}
 
 // Each module-fetch attempt's connect timeout and read timeout, for both
 // transports, matching iOS. Debug builds talk to dev servers that transform
@@ -542,14 +597,16 @@ bool HttpFetchModule(const std::string& url, ModuleFetchResult& result) {
     std::string contentType;
     int status = 0;
     const int timeoutMs = ModuleFetchTimeoutMs();
-    bool transportOk = PerformHttpFetchOnceSync(url, timeoutMs, body, contentType, status);
+    const bool useCache = ModuleHttpCacheEnabled();
+    bool transportOk =
+            PerformHttpFetchOnceSync(url, timeoutMs, useCache, body, contentType, status);
     if (!transportOk) {
         // One retry, and only for a transport error: an HTTP status is an
         // answer, not a failure to communicate, so asking again would just
         // repeat it.
         TNS_DEBUG(Esm, "[http-loader] retrying %s after initial fetch error", url.c_str());
         std::this_thread::sleep_for(kModuleFetchRetryDelay);
-        transportOk = PerformHttpFetchOnceSync(url, timeoutMs, body, contentType, status);
+        transportOk = PerformHttpFetchOnceSync(url, timeoutMs, useCache, body, contentType, status);
     }
 
     ClassifyModuleResponse(url, transportOk, status, contentType, body, result);
@@ -613,7 +670,7 @@ static const OkHttpBridge* OkHttpBridgeIfAvailable() {
                 return;
             }
             bridge.fetch = raw->GetStaticMethodID(
-                    fetcher, "fetch", "(Ljava/lang/String;III)Lcom/tns/OkHttpModuleFetcher$Result;");
+                    fetcher, "fetch", "(Ljava/lang/String;IIIZ)Lcom/tns/OkHttpModuleFetcher$Result;");
             bridge.status = bridge.fetch ? raw->GetFieldID(result, "status", "I") : nullptr;
             bridge.contentType = bridge.status ? raw->GetFieldID(result, "contentType",
                                                                  "Ljava/lang/String;")
@@ -657,7 +714,7 @@ void SetForcePlatformModuleTransport(bool force) {
 template <typename OnFailure>
 static std::optional<bool> PerformOkHttpFetch(JEnv& env, const OkHttpBridge& bridge,
                                               const std::string& url, int timeoutMs,
-                                              std::string& out, std::string& contentType,
+                                              bool useCache, std::string& out, std::string& contentType,
                                               int& status, OnFailure recordStageFailure) {
     JNIEnv* raw = env;
     // The pool keeps at least as many idle connections as the most fetches
@@ -672,7 +729,8 @@ static std::optional<bool> PerformOkHttpFetch(JEnv& env, const OkHttpBridge& bri
     jobject result = raw->CallStaticObjectMethod(bridge.fetcher, bridge.fetch, jUrl,
                                                  static_cast<jint>(timeoutMs),
                                                  static_cast<jint>(ModuleFetchTimeoutMs()),
-                                                 static_cast<jint>(maxIdle));
+                                                 static_cast<jint>(maxIdle),
+                                                 useCache ? JNI_TRUE : JNI_FALSE);
     {
         std::string excClass, excMsg;
         if (DrainPendingJniException(env, excClass, excMsg)) {
@@ -713,8 +771,8 @@ static std::optional<bool> PerformOkHttpFetch(JEnv& env, const OkHttpBridge& bri
 // and past the InputStream close. The wrappers stay on the setup calls, whose
 // failures have no per-stage verdict and are caught below.
 // `timeoutMs` must be positive: HttpURLConnection reads 0 as no timeout.
-static bool PerformHttpFetchOnceSync(const std::string& url, int timeoutMs, std::string& out,
-                                     std::string& contentType, int& status) {
+static bool PerformHttpFetchOnceSync(const std::string& url, int timeoutMs, bool useCache,
+                                     std::string& out, std::string& contentType, int& status) {
     out.clear();
     contentType.clear();
     status = 0;
@@ -752,7 +810,8 @@ static bool PerformHttpFetchOnceSync(const std::string& url, int timeoutMs, std:
 
         if (const OkHttpBridge* okhttp = ActiveOkHttpBridge()) {
             if (std::optional<bool> fetched = PerformOkHttpFetch(
-                        env, *okhttp, url, timeoutMs, out, contentType, status, recordStageFailure)) {
+                        env, *okhttp, url, timeoutMs, useCache, out, contentType, status,
+                        recordStageFailure)) {
                 return *fetched;
             }
         }
@@ -806,6 +865,13 @@ static bool PerformHttpFetchOnceSync(const std::string& url, int timeoutMs, std:
                            env.NewStringUTF("identity"));
         env.CallVoidMethod(conn, setReqProp, env.NewStringUTF("User-Agent"),
                            env.NewStringUTF("NativeScript-HTTP-ESM"));
+        // This transport has no cache, but a proxy on the way may.
+        if (!useCache) {
+            env.CallVoidMethod(conn, setReqProp, env.NewStringUTF("Cache-Control"),
+                               env.NewStringUTF("no-cache"));
+            env.CallVoidMethod(conn, setReqProp, env.NewStringUTF("Pragma"),
+                               env.NewStringUTF("no-cache"));
+        }
 
         jclass clsHttp = env.FindClass("java/net/HttpURLConnection");
         bool isHttp = clsHttp && env.IsInstanceOf(conn, clsHttp);
@@ -914,6 +980,21 @@ static bool PerformHttpFetchOnceSync(const std::string& url, int timeoutMs, std:
                 }
             }
         }
+        // Clear-Site-Data, now that the stream is closed, and whether or not
+        // the body arrived whole, as on the OkHttp transport. A failure here
+        // costs only the clear, never the module.
+        if (isHttp) {
+            jclass clsCache = env.FindClass("com/tns/ModuleHttpCache");
+            jmethodID onResponse =
+                    clsCache ? raw->GetStaticMethodID(clsCache, "onPlatformResponse",
+                                                      "(Ljava/net/HttpURLConnection;)V")
+                             : nullptr;
+            if (onResponse) {
+                raw->CallStaticVoidMethod(clsCache, onResponse, conn);
+            }
+            raw->ExceptionClear();
+        }
+
         // A truncated read only matters when the body is what the caller
         // needs: on a non-2xx the status alone decides the outcome, so keep
         // the answer rather than turning it into a retryable network error.
@@ -1056,6 +1137,8 @@ struct ModuleFetchJob {
     std::string url;
     ModuleFetchHostClass hostClass;
     ModuleFetchDeadline deadline;
+    // The cache switch as it was when the fetch was issued.
+    bool useCache;
     std::function<void(ModuleFetchResult)> completion;
 };
 
@@ -1106,8 +1189,8 @@ void RunModuleFetchJob(const ModuleFetchJob& job) {
         bool transportOk = false;
         std::optional<int> timeoutMs = AttemptTimeoutMs(job.deadline);
         if (timeoutMs) {
-            transportOk =
-                    PerformHttpFetchOnceSync(job.url, *timeoutMs, body, contentType, status);
+            transportOk = PerformHttpFetchOnceSync(job.url, *timeoutMs, job.useCache, body,
+                                                   contentType, status);
             // Transport error → one retry, the same single-retry policy the
             // sync path applies, while the deadline can still fit the delay.
             if (!transportOk && !RetryFitsDeadline(job.deadline)) {
@@ -1119,8 +1202,8 @@ void RunModuleFetchJob(const ModuleFetchJob& job) {
                 std::this_thread::sleep_for(kModuleFetchRetryDelay);
                 timeoutMs = AttemptTimeoutMs(job.deadline);
                 if (timeoutMs) {
-                    transportOk =
-                            PerformHttpFetchOnceSync(job.url, *timeoutMs, body, contentType, status);
+                    transportOk = PerformHttpFetchOnceSync(job.url, *timeoutMs, job.useCache,
+                                                           body, contentType, status);
                 }
             }
         }
@@ -1228,7 +1311,8 @@ void FetchModuleBodyAsync(const std::string& url, ModuleFetchDeadline fetchDeadl
     // Outside the lock: the first call reads the app config over JNI.
     const size_t cap = ModuleFetchConcurrency(hostClass);
     ModuleFetchLane& lane = LaneFor(hostClass);
-    ModuleFetchJob job{url, hostClass, fetchDeadline, std::move(completion)};
+    ModuleFetchJob job{url, hostClass, fetchDeadline, ModuleHttpCacheEnabled(),
+                       std::move(completion)};
     {
         std::lock_guard<std::mutex> lock(g_fetchQueueMutex);
         if (lane.threadCount >= cap) {
