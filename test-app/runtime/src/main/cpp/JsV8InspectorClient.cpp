@@ -771,7 +771,11 @@ bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message
     // and even while paused. A main-session command then continues to the JS
     // Network domain handler, if one is registered, for the response. Workers
     // have no JS domain handlers, so a worker session is answered here.
-    if (IsNetworkCacheMethod(method)) {
+    // Without an int32 id the message is no command: it has no effect and goes
+    // on to the normal routing below, where V8 rejects it.
+    long long cacheCommandId = 0;
+    if (IsNetworkCacheMethod(method) && parsed.contains("id") &&
+            GetInt32(parsed["id"], cacheCommandId)) {
         if (!sessionId.empty()) {
             bool knownSession;
             {
@@ -779,10 +783,8 @@ bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message
                 knownSession = workerTargets_.count(sessionId) != 0;
             }
             if (!knownSession) {
-                if (msgId >= 0) {
-                    json error = SessionNotFoundReply(msgId, sessionId);
-                    response = JsonDump(error);
-                }
+                json error = SessionNotFoundReply(cacheCommandId, sessionId);
+                response = JsonDump(error);
                 return true;
             }
         }
@@ -790,10 +792,8 @@ bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message
             // A failed clear is answered here, for every session, so the JS
             // handler can't report success for it.
             if (std::optional<std::string> failure = ClearModuleHttpCacheFromInspector()) {
-                if (msgId >= 0) {
-                    json error = {{"id", msgId}, {"error", {{"code", -32000}, {"message", *failure}}}};
-                    response = FinishResponse(error, sessionId);
-                }
+                json error = {{"id", cacheCommandId}, {"error", {{"code", -32000}, {"message", *failure}}}};
+                response = FinishResponse(error, sessionId);
                 return true;
             }
         } else if (std::optional<bool> cacheDisabled = SetCacheDisabledParam(parsed)) {
@@ -802,10 +802,8 @@ bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message
         if (sessionId.empty()) {
             return false;
         }
-        if (msgId >= 0) {
-            json reply = NetworkCacheReply(msgId, method, parsed);
-            response = FinishResponse(reply, sessionId);
-        }
+        json reply = NetworkCacheReply(cacheCommandId, method, parsed);
+        response = FinishResponse(reply, sessionId);
         return true;
     }
 
