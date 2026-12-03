@@ -89,6 +89,12 @@ describe("createRequire", function () {
             expect(req("./target.js").tag).toBe("createrequire-target");
         });
 
+        it("ignores a URL object's fragment", function () {
+            var req = nsModule.createRequire(
+                new URL("file://" + fixtureDir + "/anything.js#fragment/child"));
+            expect(req("./target.js").tag).toBe("createrequire-target");
+        });
+
         it("still resolves ~ specifiers against the app root", function () {
             var req = nsModule.createRequire(fixtureDir + "/anything.js");
             expect(req("~/esm/createrequire/target.js").tag).toBe("createrequire-target");

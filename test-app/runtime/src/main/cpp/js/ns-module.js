@@ -75,7 +75,10 @@ function requireBaseDir(filenameOrURL) {
     if (typeof href !== "string") {
       throw new TypeError(CREATE_REQUIRE_ERROR);
     }
-    filepath = urlStringToPath(href);
+    // A URL object's href is serialized, so its first '#' starts the
+    // fragment; a '#' in the path itself is spelled %23.
+    const hashAt = StringPrototypeIndexOf(href, "#");
+    filepath = urlStringToPath(hashAt >= 0 ? StringPrototypeSlice(href, 0, hashAt) : href);
   } else if (typeof filenameOrURL !== "string") {
     throw new TypeError(CREATE_REQUIRE_ERROR);
   } else if (StringPrototypeStartsWith(filenameOrURL, "/")) {
