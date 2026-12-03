@@ -1178,13 +1178,23 @@ deadline is a single constant, `kModuleEvaluateDeadlineSeconds` = 60 seconds
 (`ModuleInternal.h`), shared by the HTTP entry's settle window, the pumped
 graph walk, and — doubled, at 120 seconds — the boot backstop. The waits are
 *designed* to nest — transport timeouts within the module deadline within the
-boot backstop — but the transport numbers are per-attempt bounds (connect) and
-per-read inactivity bounds (read), not totals: a retried fetch or a slowly
-dripping response can legally spend longer than one connect+read sum, and the
-deadline above it is what actually cuts the wait off. The local entry's short
-yield is deliberately *not* derived from that constant: it is an independent
-one-second literal in `BootEntryEvaluationOptions`, with `return-pending`
-behavior. An HTTP entry instead gets the full deadline and throws on expiry,
+boot backstop. Each fetch attempt gets a connect timeout and a read timeout
+of 30 seconds in debug builds and 5 seconds in release builds
+(`ModuleFetchTimeoutMs` in `HttpLoader.cpp`, the same values as iOS), and a
+transport error is retried once after 120 ms. A
+pumped graph walk passes its own deadline down to every fetch it issues: an
+attempt clamps both timeouts to the time remaining, the retry is skipped when
+the remaining budget cannot fit its delay, and an attempt that would start
+after the deadline — including one still queued behind the concurrency cap —
+fails as `HTTP import failed: <url> (module graph fetch deadline exceeded)`
+without issuing a request. A dynamic `import()` of an HTTP root nothing pumps
+for passes no deadline, and the synchronous fallback fetch keeps the plain
+per-attempt timeouts. The timeouts are still per-connect and per-read
+inactivity bounds, not totals, so a response that keeps dripping in can run
+past the deadline; the pumped wait gives up on it at the deadline regardless.
+The local entry's short yield is deliberately *not* derived from that
+constant: it is an independent one-second literal in
+`BootEntryEvaluationOptions`, with `return-pending` behavior. An HTTP entry instead gets the full deadline and throws on expiry,
 because the tooling driving it needs the rejection reason synchronously. The
 backstop itself is `HoldBootBackstop` in `Runtime.cpp`, called from both
 `Runtime::RunModule` overloads; it pumps the isolate's event loop in place

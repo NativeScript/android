@@ -345,8 +345,18 @@ static bool DrainPendingJniException(JEnv& env, std::string& outClassName, std::
 }
 
 static bool PerformHttpFetchOnceSync(const std::string& url, const std::string& canonicalKey,
-                                     std::string& out, std::string& contentType, int& status,
-                                     bool& bustApplied);
+                                     int timeoutMs, std::string& out, std::string& contentType,
+                                     int& status, bool& bustApplied);
+
+// Each module-fetch attempt's connect timeout and read timeout, for both
+// transports, matching iOS. Debug builds talk to dev servers that transform
+// cold modules on demand (measured at 5-9 s); release builds fetch remote
+// modules that should fail fast.
+static int ModuleFetchTimeoutMs() {
+    return IsDebuggable() ? 30000 : 5000;
+}
+
+static constexpr std::chrono::milliseconds kModuleFetchRetryDelay{120};
 
 static std::string ApplyCacheBustNonce(const std::string& url, const std::string& canonicalKey,
                                        bool* outBustRequested) {
@@ -595,16 +605,17 @@ bool HttpFetchModule(const std::string& url, const std::string& canonicalKey,
     std::string contentType;
     int status = 0;
     bool bustApplied = false;
-    bool transportOk =
-            PerformHttpFetchOnceSync(url, canonicalKey, body, contentType, status, bustApplied);
+    const int timeoutMs = ModuleFetchTimeoutMs();
+    bool transportOk = PerformHttpFetchOnceSync(url, canonicalKey, timeoutMs, body, contentType,
+                                                status, bustApplied);
     if (!transportOk) {
         // One retry, and only for a transport error: an HTTP status is an
         // answer, not a failure to communicate, so asking again would just
         // repeat it.
         TNS_DEBUG(Esm, "[http-loader] retrying %s after initial fetch error", url.c_str());
-        usleep(120 * 1000);
-        transportOk =
-                PerformHttpFetchOnceSync(url, canonicalKey, body, contentType, status, bustApplied);
+        std::this_thread::sleep_for(kModuleFetchRetryDelay);
+        transportOk = PerformHttpFetchOnceSync(url, canonicalKey, timeoutMs, body, contentType,
+                                               status, bustApplied);
     }
 
     ClassifyModuleResponse(url, transportOk, status, contentType, body, result);
@@ -645,13 +656,14 @@ bool HttpFetchModule(const std::string& url, const std::string& canonicalKey,
 // tells a status-bearing answer (an empty 404) apart from a transport failure,
 // and past the InputStream close. The wrappers stay on the setup calls, whose
 // failures have no per-stage verdict and are caught below.
+// `timeoutMs` must be positive: HttpURLConnection reads 0 as no timeout.
 static bool PerformHttpFetchOnceSync(const std::string& url, const std::string& canonicalKey,
-                                     std::string& out, std::string& contentType, int& status,
-                                     bool& bustApplied) {
+                                     int timeoutMs, std::string& out, std::string& contentType,
+                                     int& status, bool& bustApplied) {
     out.clear();
     contentType.clear();
     status = 0;
-    TNS_DEBUG(Esm, "[http-esm][fetch][enter] url=%s", url.c_str());
+    TNS_DEBUG(Esm, "[http-esm][fetch][enter] url=%s timeoutMs=%d", url.c_str(), timeoutMs);
 
     const std::string fetchUrl = ApplyCacheBustNonce(url, canonicalKey, &bustApplied);
 
@@ -718,8 +730,8 @@ static bool PerformHttpFetchOnceSync(const std::string& url, const std::string& 
         jmethodID setUseCaches = env.GetMethodID(clsConn, "setUseCaches", "(Z)V");
         jmethodID setReqProp =
                 env.GetMethodID(clsConn, "setRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V");
-        env.CallVoidMethod(conn, setConnectTimeout, 15000);
-        env.CallVoidMethod(conn, setReadTimeout, 15000);
+        env.CallVoidMethod(conn, setConnectTimeout, timeoutMs);
+        env.CallVoidMethod(conn, setReadTimeout, timeoutMs);
         if (setDoInput) {
             env.CallVoidMethod(conn, setDoInput, JNI_TRUE);
         }
@@ -895,8 +907,26 @@ namespace {
 struct ModuleFetchJob {
     std::string url;
     std::string canonicalKey;
+    ModuleFetchDeadline deadline;
     std::function<void(ModuleFetchResult)> completion;
 };
+
+// The timeout for an attempt starting now, or nullopt when `deadline` has
+// already passed.
+std::optional<int> AttemptTimeoutMs(const ModuleFetchDeadline& deadline) {
+    const int policyMs = ModuleFetchTimeoutMs();
+    if (!deadline) return policyMs;
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= *deadline) return std::nullopt;
+    // Rounded up: a sub-millisecond remainder must not become 0, which
+    // HttpURLConnection reads as no timeout at all.
+    const auto remainingMs = std::chrono::ceil<std::chrono::milliseconds>(*deadline - now).count();
+    return remainingMs < policyMs ? static_cast<int>(remainingMs) : policyMs;
+}
+
+bool RetryFitsDeadline(const ModuleFetchDeadline& deadline) {
+    return !deadline || *deadline - std::chrono::steady_clock::now() > kModuleFetchRetryDelay;
+}
 
 // See the cap's rationale in HttpLoader.h. 16 matches iOS's
 // HTTPMaximumConnectionsPerHost.
@@ -921,22 +951,36 @@ void RunModuleFetchJob(const ModuleFetchJob& job) {
         int status = 0;
         const auto start = std::chrono::steady_clock::now();
         bool bustApplied = false;
-        bool transportOk = PerformHttpFetchOnceSync(job.url, job.canonicalKey, body, contentType,
-                                                    status, bustApplied);
-        if (!transportOk) {
+        bool transportOk = false;
+        std::optional<int> timeoutMs = AttemptTimeoutMs(job.deadline);
+        if (timeoutMs) {
+            transportOk = PerformHttpFetchOnceSync(job.url, job.canonicalKey, *timeoutMs, body,
+                                                   contentType, status, bustApplied);
             // Transport error → one retry, the same single-retry policy the
-            // sync path applies.
-            TNS_DEBUG(Esm, "[http-loader][fetch-async] retrying %s after transport error",
-                           job.url.c_str());
-            usleep(120 * 1000);
-            transportOk = PerformHttpFetchOnceSync(job.url, job.canonicalKey, body, contentType,
-                                                   status, bustApplied);
+            // sync path applies, while the deadline can still fit the delay.
+            if (!transportOk && !RetryFitsDeadline(job.deadline)) {
+                TNS_DEBUG(Esm, "[http-loader][fetch-async] no budget left to retry %s",
+                               job.url.c_str());
+            } else if (!transportOk) {
+                TNS_DEBUG(Esm, "[http-loader][fetch-async] retrying %s after transport error",
+                               job.url.c_str());
+                std::this_thread::sleep_for(kModuleFetchRetryDelay);
+                timeoutMs = AttemptTimeoutMs(job.deadline);
+                if (timeoutMs) {
+                    transportOk = PerformHttpFetchOnceSync(job.url, job.canonicalKey, *timeoutMs,
+                                                           body, contentType, status, bustApplied);
+                }
+            }
         }
 
-        ClassifyModuleResponse(job.url, transportOk, status, contentType, body, result);
-
-        if (result.ok && bustApplied) {
-            ClearCacheBustForUrl(job.canonicalKey);
+        if (timeoutMs) {
+            ClassifyModuleResponse(job.url, transportOk, status, contentType, body, result);
+            if (result.ok && bustApplied) {
+                ClearCacheBustForUrl(job.canonicalKey);
+            }
+        } else {
+            result.failureReason =
+                    "HTTP import failed: " + job.url + " (module graph fetch deadline exceeded)";
         }
 
         if (!result.ok) {
@@ -1018,6 +1062,7 @@ void ModuleFetchThreadMain(ModuleFetchJob job) {
 }  // namespace
 
 void FetchModuleBodyAsync(const std::string& url, const std::string& canonicalKey,
+                          ModuleFetchDeadline fetchDeadline,
                           std::function<void(ModuleFetchResult result)> completion) {
     // Security gate: single point of enforcement, same as HttpFetchModule.
     if (!IsRemoteUrlAllowed(url)) {
@@ -1030,7 +1075,7 @@ void FetchModuleBodyAsync(const std::string& url, const std::string& canonicalKe
         return;
     }
 
-    ModuleFetchJob job{url, canonicalKey, std::move(completion)};
+    ModuleFetchJob job{url, canonicalKey, fetchDeadline, std::move(completion)};
     {
         std::lock_guard<std::mutex> lock(g_fetchQueueMutex);
         if (g_fetchThreadCount >= kMaxConcurrentModuleFetches) {
