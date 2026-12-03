@@ -513,8 +513,9 @@ public class Runtime {
      * data directory's {@code cache}, which is what Context.getCacheDir()
      * returns), or null before the runtime is configured or when the process
      * name cannot be read. A process other than the one named after the
-     * package gets a directory of its own, named after the full process name,
-     * since an OkHttp cache directory must not be shared between processes.
+     * package gets a directory of its own, named by a digest of the full
+     * process name (fixed length, so any name fits a file name), since an
+     * OkHttp cache directory must not be shared between processes.
      */
     static File getModuleHttpCacheDir() {
         Runtime runtime = com.tns.Runtime.getCurrentRuntime();
@@ -530,38 +531,44 @@ public class Runtime {
         }
         String name = "ns-module-http-cache";
         if (!process.equals(config.appName)) {
-            name += "-" + escapeFileName(process);
+            try {
+                byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(process.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                StringBuilder hex = new StringBuilder("-");
+                for (int i = 0; i < 16; i++) {
+                    hex.append(Character.forDigit((digest[i] >> 4) & 0xf, 16))
+                       .append(Character.forDigit(digest[i] & 0xf, 16));
+                }
+                name += hex;
+            } catch (java.security.NoSuchAlgorithmException e) {
+                return null;
+            }
         }
         return new File(new File(config.rootDir, "cache"), name);
     }
 
-    // Distinct inputs give distinct names: every byte outside [A-Za-z0-9.-]
-    // becomes '_' and two hex digits, '_' included.
-    private static String escapeFileName(String value) {
-        StringBuilder out = new StringBuilder();
-        for (byte b : value.getBytes(java.nio.charset.StandardCharsets.UTF_8)) {
-            int c = b & 0xff;
-            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-') {
-                out.append((char) c);
-            } else {
-                out.append('_').append(Character.forDigit(c >> 4, 16)).append(Character.forDigit(c & 0xf, 16));
-            }
-        }
-        return out.toString();
-    }
-
+    // Below API 28 the name comes from argv[0], which the platform truncates to
+    // the size of the zygote's argument block; processes whose names differ
+    // only past that point can't be told apart there.
     private static String currentProcessName() {
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            return android.app.Application.getProcessName();
+        }
         try (java.io.FileInputStream in = new java.io.FileInputStream("/proc/self/cmdline")) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
             byte[] buffer = new byte[256];
-            int length = in.read(buffer);
-            if (length <= 0) {
-                return null;
+            int read;
+            while ((read = in.read(buffer)) > 0) {
+                int end = 0;
+                while (end < read && buffer[end] != 0) {
+                    end++;
+                }
+                out.write(buffer, 0, end);
+                if (end < read) {
+                    break;
+                }
             }
-            int end = 0;
-            while (end < length && buffer[end] != 0) {
-                end++;
-            }
-            return new String(buffer, 0, end, java.nio.charset.StandardCharsets.UTF_8);
+            return out.size() == 0 ? null : new String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
         } catch (IOException e) {
             return null;
         }
