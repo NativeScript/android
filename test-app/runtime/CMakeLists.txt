@@ -191,6 +191,12 @@ else ()
     set(NAPI_TEST_SOURCES)
 endif ()
 
+# Code shared with the iOS runtime (NativeScript/runtime-common). Added after
+# CMAKE_CXX_FLAGS is final: the library compiles with these flags, which carry
+# the V8 configuration defines it must agree with.
+set(NS_V8_INCLUDE_DIR ${PROJECT_SOURCE_DIR}/src/main/cpp/include)
+add_subdirectory(src/main/cpp/runtime-common)
+
 # Command info: https://cmake.org/cmake/help/v3.4/command/add_library.html
 # Creates(shared static) and names a library given relative sources
 # Gradle automatically packages shared libraries with your APK.
@@ -337,6 +343,7 @@ MESSAGE(STATUS "# CMAKE_C_FLAGS: " ${CMAKE_C_FLAGS})
 MESSAGE(STATUS "# CMAKE_CXX_FLAGS: " ${CMAKE_CXX_FLAGS})
 
 # Command info: https://cmake.org/cmake/help/v3.4/command/target_link_libraries.html
+target_link_libraries(NativeScript ns_runtime_common)
 target_link_libraries(NativeScript ${PROJECT_SOURCE_DIR}/src/main/libs/${ANDROID_ABI}/libzip.a)
 # libv8_monolith.a carries the NDK libc++ it was compiled against, and libc++ is
 # only ABI-compatible with itself, so v8-buildscripts has to build V8 with the
