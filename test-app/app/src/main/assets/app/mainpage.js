@@ -151,6 +151,8 @@ require('./tests/testConcurrentProxyGeneration');
 require('./tests/testEsmHttpLoader');
 // What import() settles with, per importer kind and specifier shape
 require('./tests/testDynamicImport');
+// File modules large enough to load off the JS thread
+require('./tests/testFileModuleLoad');
 // Node-API addon surface
 require('./tests/NapiTests');
 require('./tests/NapiCoverageTests');

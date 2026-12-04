@@ -187,12 +187,29 @@ void StartModuleGraphLoad(
                        v8::Local<v8::Context> context)>
         onComplete);
 
+// Held across a synchronous module load (require() of an ES module, a boot or
+// Worker entry), including its evaluation. Graph walks started before the
+// outermost scope opened neither continue nor evaluate inside it; they resume
+// as event-loop tasks once it closes. Isolate thread only.
+class SyncModuleLoadScope {
+ public:
+  explicit SyncModuleLoadScope(v8::Isolate* isolate);
+  ~SyncModuleLoadScope();
+  SyncModuleLoadScope(const SyncModuleLoadScope&) = delete;
+  SyncModuleLoadScope& operator=(const SyncModuleLoadScope&) = delete;
+
+ private:
+  v8::Isolate* isolate_;
+};
+
 // Synchronous wrapper for callers that need the graph ready before
 // continuing: starts the walk, then pumps the isolate's event loop in place
-// (EventLoop::PumpUntil) until it settles or `timeoutSeconds` elapses; the
-// same deadline bounds the walk's fetches. A graph with no http(s) edges
-// completes entirely inside StartModuleGraphLoad, so this returns without
-// entering the pump at all — a disk-only load pays no pump slice.
+// until it settles or `timeoutSeconds` elapses; the same deadline bounds the
+// walk's fetches. With an http(s) fetch outstanding the pump is
+// EventLoop::PumpUntil's looper-equivalent drain; while only background file
+// loads are outstanding it is PumpNestableV8TasksUntil, which runs no timers or
+// other JS. A graph of small local files completes entirely inside
+// StartModuleGraphLoad, so this returns without entering a pump at all.
 // Returns true when the walk completed (regardless of root success — the
 // caller's own load path reports root failures).
 bool RunModuleGraphLoadPumped(v8::Isolate* isolate,

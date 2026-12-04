@@ -101,6 +101,7 @@ void EventLoop::BindToCurrentThread() {
         return;
     }
     looper_ = looper;
+    homeTid_.store(gettid(), std::memory_order_release);
     ALooper_acquire(looper_);
     eventFd_ = eventFd;
     timerFd_ = timerFd;
@@ -789,6 +790,45 @@ EventLoop::PumpResult EventLoop::PumpUntil(double deadlineSeconds,
             WaitForInternalWork(10, /*pumpDeliverable=*/drainLooperWork);
         }
     }
+}
+
+EventLoop::PumpResult EventLoop::PumpNestableV8TasksUntil(
+        double deadlineSeconds, const std::function<bool()>& settled,
+        const std::function<void(int timeoutMs)>& idle) {
+    NS_DCHECK(looper_ == nullptr || ALooper_forThread() == looper_);
+    PumpScope pumpScope;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::duration<double>(deadlineSeconds);
+    for (;;) {
+        if (terminationRequested_.load(std::memory_order_acquire) ||
+            isolate_->IsExecutionTerminating()) {
+            return PumpResult::kTerminated;
+        }
+        if (settled()) {
+            return PumpResult::kSettled;
+        }
+        if (IsStopped()) {
+            return PumpResult::kTerminated;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return PumpResult::kDeadline;
+        }
+        {
+            v8::Locker locker(isolate_);
+            v8::Isolate::Scope isolateScope(isolate_);
+            v8::Isolate::SuppressMicrotaskExecutionScope noMicrotasks(isolate_);
+            RunDueInternalWork(DrainFilter::kNestableV8);
+        }
+        if (settled()) {
+            continue;
+        }
+        idle(kQuietPumpPollMs);
+    }
+}
+
+bool EventLoop::IsOnHomeThread() const {
+    const pid_t home = homeTid_.load(std::memory_order_acquire);
+    return home != 0 && home == gettid();
 }
 
 namespace {

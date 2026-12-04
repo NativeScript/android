@@ -2,11 +2,13 @@ package com.tns;
 
 import android.app.Application;
 import android.content.BroadcastReceiver;
+import android.content.ComponentCallbacks2;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager.NameNotFoundException;
+import android.content.res.Configuration;
 import android.os.Build;
 import android.preference.PreferenceManager;
 import android.util.Log;
@@ -224,6 +226,10 @@ public final class RuntimeHelper {
                     }
                 }
 
+                if (appConfig.getCodeCache() && !isDebuggable) {
+                    registerScriptCacheFlush(context);
+                }
+
                 if (appConfig.handleTimeZoneChanges()) {
                     // If the user sets this flag, we will register a broadcast receiver
                     // that will listen for the TIMEZONE_CHANGED event and update V8's cache
@@ -262,6 +268,28 @@ public final class RuntimeHelper {
             } catch (Exception ex) {
             }
         }
+    }
+
+    // The runtime creates code caches once loading has been quiet for a while;
+    // an app whose UI is hidden may be killed before that, so they are created
+    // when it goes to the background instead.
+    private static void registerScriptCacheFlush(Context context) {
+        context.getApplicationContext().registerComponentCallbacks(new ComponentCallbacks2() {
+            @Override
+            public void onTrimMemory(int level) {
+                if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+                    Runtime.flushScriptCaches();
+                }
+            }
+
+            @Override
+            public void onConfigurationChanged(Configuration newConfig) {
+            }
+
+            @Override
+            public void onLowMemory() {
+            }
+        });
     }
 
     private static void registerTimezoneChangedListener(Context context, final Runtime runtime) {

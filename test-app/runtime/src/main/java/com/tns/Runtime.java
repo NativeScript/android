@@ -117,6 +117,17 @@ public class Runtime {
 
     private static native void ResetDateTimeConfigurationCache(int runtimeId);
 
+    private static native void flushScriptCachesNative();
+
+    /**
+     * Creates the code caches the calling thread's runtime has queued, from its
+     * event loop, instead of waiting for loading to go quiet. For the app moving
+     * to the background. A no-op on a thread without a runtime.
+     */
+    public static void flushScriptCaches() {
+        flushScriptCachesNative();
+    }
+
     private static native void initContentKeyedBindings(String[] collisions);
 
     /**

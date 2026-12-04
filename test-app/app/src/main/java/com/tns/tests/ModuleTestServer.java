@@ -122,6 +122,17 @@ public final class ModuleTestServer {
         return boundPort;
     }
 
+    /**
+     * Requests received for `target` (path plus query), for a spec that must not
+     * yield its thread to ask over HTTP.
+     */
+    public static int requestCount(String target) {
+        synchronized (requestCounts) {
+            Integer count = requestCounts.get(target);
+            return count == null ? 0 : count;
+        }
+    }
+
     /** TCP connections accepted since the server started. */
     public static int connectionCount() {
         synchronized (connectionStatsLock) {

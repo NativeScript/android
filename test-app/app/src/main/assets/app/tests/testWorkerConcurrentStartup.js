@@ -1,6 +1,8 @@
-// Needs "codeCache": true in the app's package.json; without it no runtime
-// reads or writes the caches these specs race on.
+// Needs "codeCache": true in the app's package.json and a build that is not
+// debuggable; otherwise no runtime reads or writes the caches these specs race
+// on, and only the loaded values are checked.
 describe("Script code caches with workers starting together", function () {
+    var cachesEnabled = typeof require("ns:module").canonicalizeHttpUrlKey !== "function";
     var moduleNames = ["modA", "modB", "modC", "modD", "modE", "modF"];
     var entryCount = 6;
     var batchSize = entryCount * 2;
@@ -25,7 +27,9 @@ describe("Script code caches with workers starting together", function () {
     // reported. A worker error terminates the whole batch and rejects only
     // once every worker's thread has ended (`nsworkerended`), so no worker from
     // a failed batch is still writing caches when the next spec drops them.
-    var runBatch = function () {
+    // A worker writes its caches only after a quiet period and drops the ones
+    // still queued when it ends, so `lingerMs` keeps reported workers alive.
+    var runBatch = function (lingerMs) {
         return new Promise(function (resolve, reject) {
             var reports = [];
             var workers = [];
@@ -45,7 +49,13 @@ describe("Script code caches with workers starting together", function () {
                         rejectOnceAllEnded();
                     });
                     worker.onmessage = function (msg) {
-                        worker.terminate();
+                        if (lingerMs) {
+                            setTimeout(function () {
+                                worker.terminate();
+                            }, lingerMs);
+                        } else {
+                            worker.terminate();
+                        }
                         if (failure !== null) {
                             return;
                         }
@@ -89,8 +99,19 @@ describe("Script code caches with workers starting together", function () {
     }, 120000);
 
     it("publishes caches stamped with their source's mtime and leaves no temporaries", async function () {
+        if (!cachesEnabled) {
+            pending("debuggable builds write no code caches");
+        }
         dropCaches();
-        expectValues(await runBatch());
+        expectValues(await runBatch(3000));
+        var deadline = Date.now() + 5000;
+        while (Date.now() < deadline && !moduleNames.every(function (name) {
+            return cacheFile(name).exists();
+        })) {
+            await new Promise(function (resolve) {
+                setTimeout(resolve, 100);
+            });
+        }
 
         moduleNames.forEach(function (name) {
             var cache = cacheFile(name);
