@@ -125,7 +125,9 @@ public class Runtime {
      * to the background. A no-op on a thread without a runtime.
      */
     public static void flushScriptCaches() {
-        flushScriptCachesNative();
+        if (nativeLibraryLoaded) {
+            flushScriptCachesNative();
+        }
     }
 
     private static native void initContentKeyedBindings(String[] collisions);

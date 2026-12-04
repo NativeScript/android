@@ -510,15 +510,26 @@ describe("Large file modules", function () {
     it("loads an edited file's new source under a new query", function (done) {
         var module = writeBig("edited", "file-edited-1", CONSUME_LINES);
         var spec = module.spec;
+        var firstSource;
         import(spec + "?v=1").then(function (mod) {
             expectWholeBody(mod, "file-edited-1", CONSUME_LINES);
-            // Past the code cache's quiet period, so a cache of the first
-            // source exists outside the development flavor.
-            return delay(1500);
+            firstSource = modifiedSeconds(module.path);
+            return isDebugBuild ? undefined : freshCodeCache(module.path);
         }).then(function () {
             var edited = bigModule("file-edited-2", CONSUME_LINES + 7).body;
             expect(edited.length).toBeGreaterThan(CACHE_CONSUME_THRESHOLD);
             writeModule("edited", edited);
+            // Freshness is compared in whole seconds, so an edit within the
+            // first source's second would leave the old cache looking fresh.
+            if (modifiedSeconds(module.path) === firstSource) {
+                new java.io.File(module.path).setLastModified((firstSource + 2) * 1000);
+            }
+            if (!isDebugBuild) {
+                var stale = codeCacheEntries(module.path);
+                expect(stale.length).toBe(1);
+                expect(modifiedSeconds(stale[0])).toBe(firstSource);
+                expect(modifiedSeconds(module.path)).not.toBe(firstSource);
+            }
             return import(spec + "?v=2");
         }).then(function (mod) {
             expectWholeBody(mod, "file-edited-2", CONSUME_LINES + 7);

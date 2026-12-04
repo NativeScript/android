@@ -2,7 +2,8 @@
 // debuggable; otherwise no runtime reads or writes the caches these specs race
 // on, and only the loaded values are checked.
 describe("Script code caches with workers starting together", function () {
-    var cachesEnabled = typeof require("ns:module").canonicalizeHttpUrlKey !== "function";
+    var cachesEnabled = !!require("../package.json").android.codeCache &&
+        typeof require("ns:module").canonicalizeHttpUrlKey !== "function";
     var moduleNames = ["modA", "modB", "modC", "modD", "modE", "modF"];
     var entryCount = 6;
     var batchSize = entryCount * 2;
@@ -100,7 +101,7 @@ describe("Script code caches with workers starting together", function () {
 
     it("publishes caches stamped with their source's mtime and leaves no temporaries", async function () {
         if (!cachesEnabled) {
-            pending("debuggable builds write no code caches");
+            pending("code caches are off: debuggable build or no \"codeCache\": true");
         }
         dropCaches();
         expectValues(await runBatch(3000));

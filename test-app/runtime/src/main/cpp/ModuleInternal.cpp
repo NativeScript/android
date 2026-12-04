@@ -1554,6 +1554,11 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
             // no timers or other JS.
             RunModuleGraphLoadPumped(isolate, context, canonicalPath,
                                      kModuleEvaluateDeadlineSeconds);
+            if (isolate->IsExecutionTerminating()) {
+                // a background job may not have registered the root yet, and
+                // the inline fallback must not compile on a terminating isolate
+                return Local<Value>();
+            }
             auto walkedIt = registry.find(canonicalPath);
             if (walkedIt != registry.end()) {
                 Local<Module> walked = walkedIt->second.Get(isolate);
