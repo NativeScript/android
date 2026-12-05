@@ -59,6 +59,19 @@ describe("URL", function () {
       expect(url.pathname).toBe("/some/path");
     });
 
+    it("reads and sets the hash", function () {
+      const url = new URL("https://a.test/p?q=1#frag");
+      expect(url.hash).toBe("#frag");
+
+      url.hash = "other";
+      expect(url.hash).toBe("#other");
+      expect(url.href).toBe("https://a.test/p?q=1#other");
+
+      url.hash = "";
+      expect(url.hash).toBe("");
+      expect(url.href).toBe("https://a.test/p?q=1");
+    });
+
     it("throws a TypeError without arguments", function () {
       expect(() => new URL()).toThrowError(TypeError);
     });
