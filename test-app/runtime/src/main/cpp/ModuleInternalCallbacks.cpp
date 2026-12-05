@@ -42,12 +42,14 @@
 #include "TraceLog.h"
 #include "robin_hood.h"
 #include "ns/AppFiles.h"
+#include "ns/Platform.h"
 #include "ns/JsError.h"
 #include "ns/LoaderConfig.h"
 #include "ns/V8Flags.h"
 #include "ns/loader/CodeCache.h"
 #include "ns/loader/CodeCacheQueue.h"
 #include "ns/loader/FileCompile.h"
+#include "ns/loader/LoaderState.h"
 #include "ns/loader/ModuleIdentity.h"
 
 using namespace v8;
@@ -881,7 +883,8 @@ static LoaderVocabulary* VocabularyForCurrentIsolate() {
 
 std::string CanonicalizeRegistryKey(const std::string& key) {
   return loader::CanonicalizeModuleKey(
-      key, platform::Loader(), CanonicalizationConfigForCurrentIsolate());
+      key, loader::LoaderConfigFor(v8::Isolate::TryGetCurrent()),
+      CanonicalizationConfigForCurrentIsolate());
 }
 
 // The registry key of the module or script whose origin is `origin`. A file's
@@ -890,7 +893,7 @@ std::string CanonicalizeRegistryKey(const std::string& key) {
 // of the file name.
 static std::string ReferrerKeyFromOrigin(const std::string& origin) {
   const std::optional<std::string> path =
-      loader::OriginToPath(origin, platform::Loader());
+      loader::OriginToPath(origin, loader::LoaderConfigFor(v8::Isolate::TryGetCurrent()));
   if (!path) return CanonicalizeRegistryKey(origin);
   const size_t query = origin.find('?');
   return query == std::string::npos ? *path : *path + origin.substr(query);
@@ -1397,7 +1400,7 @@ static UrlSpecifier ResolveModuleSpecifierAgainstUrl(const std::string& spec,
   UrlSpecifier result;
   const bool relative =
       StartsWith(spec, "/") || StartsWith(spec, "./") || StartsWith(spec, "../");
-  const ModuleUrl url = ParseModuleUrl(spec, relative ? baseUrl : std::string());
+  const platform::ModuleUrl url = platform::ParseModuleUrl(spec, relative ? baseUrl : std::string());
   result.href = url.href;
   if (!url.parsed) {
     result.kind = relative ? UrlSpecifier::Kind::kInvalid : UrlSpecifier::Kind::kBare;
@@ -1536,7 +1539,7 @@ static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
   // An HTTP importer's relative or root-absolute import-map target resolves
   // against the importer's URL.
   if (referrerIsHttp && (specIsRelative || specIsRootAbs)) {
-    const ModuleUrl resolved = ParseModuleUrl(spec, referrerKey);
+    const platform::ModuleUrl resolved = platform::ParseModuleUrl(spec, referrerKey);
     if (resolved.http) {
       TNS_DEBUG(Esm, "[resolver][http-rel] base=%s spec=%s -> %s",
                      referrerKey.c_str(), spec.c_str(), resolved.href.c_str());
@@ -2366,7 +2369,8 @@ static std::shared_ptr<FileModuleJob> DispatchFileModuleJob(v8::Isolate* isolate
   }
   std::optional<nativescript::common::loader::CodeCacheEntry> cache =
       nativescript::common::loader::CodeCacheEntryFor(
-          path, nativescript::common::loader::CodeCacheKind::kEsModule, *info);
+          path, nativescript::common::loader::CodeCacheKind::kEsModule, *info,
+          nativescript::common::loader::LoaderConfigFor(isolate));
   const bool freshCache = cache && nativescript::common::loader::HasFreshCodeCache(*cache);
   if (freshCache && info->size < kOffThreadCacheConsumeThresholdBytes) {
     return nullptr;
@@ -2471,7 +2475,7 @@ static void FinalizeFileModuleJob(v8::Isolate* isolate, v8::Local<v8::Context> c
 
   v8::TryCatch tc(isolate);
   const std::string url =
-      loader::ReportedModuleUrl(job.path + job.query, platform::Loader());
+      loader::ReportedModuleUrl(job.path + job.query, loader::LoaderConfigFor(isolate));
   v8::Local<v8::String> urlString;
   if (!v8::String::NewFromUtf8(isolate, url.c_str(), v8::NewStringType::kNormal)
            .ToLocal(&urlString)) {
@@ -3299,7 +3303,7 @@ static v8::MaybeLocal<v8::Module> CompileJsonAsEsModule(
   const std::string jsonText = runtime->ReadFileText(absPath);
   return CompileJsonTextAsEsModule(
       isolate, context, jsonText, registryKey,
-      loader::ReportedModuleUrl(registryKey, platform::Loader()));
+      loader::ReportedModuleUrl(registryKey, loader::LoaderConfigFor(isolate)));
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -3935,7 +3939,7 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
   // A blob URL is looked up, and keyed, the way the File API resolves it:
   // without its fragment, with its query.
   {
-    const std::string blobUrl = BlobStoreUrl(normalizedSpec);
+    const std::string blobUrl = platform::BlobStoreUrl(normalizedSpec);
     if (!blobUrl.empty()) {
       normalizedSpec = blobUrl;
     }
@@ -4602,7 +4606,7 @@ void InitializeImportMetaObject(v8::Local<v8::Context> context,
 
   const std::string moduleKey = FindKeyForModule(*moduleState, isolate, module);
   const loader::ImportMetaStrings strings =
-      loader::ImportMetaFor(moduleKey, std::string_view(), platform::Loader());
+      loader::ImportMetaFor(moduleKey, std::string_view(), loader::LoaderConfigFor(isolate));
 
   auto set = [&](const char* name, const std::string& value) {
     meta->CreateDataProperty(context,

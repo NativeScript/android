@@ -20,6 +20,7 @@
 #include <chrono>
 #include "HttpLoader.h"
 #include "ModuleUrl.h"
+#include "ns/loader/LoaderState.h"
 #include "ns/loader/ModuleIdentity.h"
 #include "MethodCache.h"
 #include "ModuleInternal.h"
@@ -1800,7 +1801,7 @@ void CallbackHandlers::NewThreadCallback(const v8::FunctionCallbackInfo<v8::Valu
             const std::optional<std::string> callerPath =
                     nativescript::common::loader::OriginToPath(
                             currentExecutingScriptNameStr,
-                            nativescript::common::platform::Loader());
+                            nativescript::common::loader::LoaderConfigFor(isolate));
             if (callerPath) {
                 currentExecutingScriptNameStr = *callerPath;
             }

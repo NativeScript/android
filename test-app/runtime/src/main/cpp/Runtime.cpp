@@ -38,6 +38,7 @@
 #include "NativeScriptPlatform.h"
 #include "RuntimeCommonPlatform.h"
 #include "ns/AppFiles.h"
+#include "ns/loader/LoaderState.h"
 #include "RuntimeState.h"
 #include "napi/NapiEnv.h"
 #include "Performance.h"
@@ -997,6 +998,12 @@ Isolate* Runtime::PrepareV8Runtime(const string& filesPath,
   isolate->SetData((uint32_t)Runtime::IsolateData::RUNTIME, this);
   isolate->SetData((uint32_t)Runtime::IsolateData::CONSTANTS, consts);
   isolate->SetData((uint32_t)Runtime::IsolateData::OBJECT_MANAGER, m_objectManager);
+
+  // After the RUNTIME slot: the loader state lives in this runtime's state bag.
+  nativescript::common::loader::InstallLoader(
+      isolate, setup.loaderConfig != nullptr
+                   ? std::move(setup.loaderConfig)
+                   : nativescript::common::platform::LoaderSnapshot());
 
   isolate->SetCaptureStackTraceForUncaughtExceptions(true, 100,
                                                      StackTrace::kOverview);

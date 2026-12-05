@@ -14,6 +14,7 @@
 #include "EventLoop.h"
 #include "AdmissionGate.h"
 #include "ns/IsolateStateBag.h"
+#include "ns/LoaderConfig.h"
 #include <atomic>
 #include <condition_variable>
 #include <optional>
@@ -54,6 +55,9 @@ struct PendingIsolateSetup {
     // exhausts its heap aborts the whole process.
     v8::NearHeapLimitCallback nearHeapLimitCallback = nullptr;
     void* nearHeapLimitData = nullptr;
+    // The parent's loader configuration, captured on the parent's thread. Null
+    // for the main runtime, which loads with platform::LoaderSnapshot().
+    std::shared_ptr<const nativescript::common::LoaderConfig> loaderConfig;
 };
 
 class Runtime {

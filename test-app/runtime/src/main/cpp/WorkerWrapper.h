@@ -234,6 +234,9 @@ private:
     // and a live worker deliberately does not observe a later configureLoader
     // on the parent (the dev client restarts workers on vocabulary updates).
     const LoaderVocabulary inheritedVocabulary_;
+    // The parent's loader configuration, captured with the vocabulary and
+    // handed to the worker isolate when it is created.
+    std::shared_ptr<const nativescript::common::LoaderConfig> inheritedLoaderConfig_;
 
     v8::Persistent<v8::Object>* poWorker_;
 

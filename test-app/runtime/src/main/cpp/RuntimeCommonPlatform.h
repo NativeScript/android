@@ -5,10 +5,10 @@
 
 namespace tns {
 
-// Fills what nativescript::common::platform::Loader() returns. Only the first
-// call takes effect: it must come from the main runtime's thread before its
-// isolate exists, because it reads the debug flag over JNI and the core reads
-// the config from threads that cannot attach to the JVM.
+// Publishes the snapshot nativescript::common::platform::LoaderSnapshot()
+// returns. Only the first call takes effect: it must come from the main
+// runtime's thread before its isolate exists, because it reads the debug flag
+// over JNI and the config is read from threads that cannot attach to the JVM.
 void InitLoaderConfig(std::string appRoot, std::string codeCacheDir);
 
 // Held by LiveSync while it rewrites app files; platform::ReadFile waits for

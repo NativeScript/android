@@ -26,6 +26,7 @@
 #include "TraceLog.h"
 #include "ns/JsError.h"
 #include "ns/loader/FileCompile.h"
+#include "ns/loader/LoaderState.h"
 #include "ns/loader/ModuleIdentity.h"
 #include <sstream>
 #include <libgen.h>
@@ -996,7 +997,7 @@ Local<Script> ModuleInternal::LoadScript(Isolate* isolate, const string& path, c
     if (!nativescript::common::loader::CompileFileClassicScript(
                  isolate, isolate->GetCurrentContext(), path,
                  nativescript::common::loader::ReportedModuleUrl(
-                         path, nativescript::common::platform::Loader()),
+                         path, nativescript::common::loader::LoaderConfigFor(isolate)),
                  {MODULE_PROLOGUE, MODULE_EPILOGUE})
                  .ToLocal(&script) ||
         tc.HasCaught()) {
@@ -1052,7 +1053,7 @@ MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const s
     return nativescript::common::loader::CompileFileEsModule(
             isolate, path,
             nativescript::common::loader::ReportedModuleUrl(
-                    path + query, nativescript::common::platform::Loader()));
+                    path + query, nativescript::common::loader::LoaderConfigFor(isolate)));
 }
 
 // Phase diagnostics for one module's trip through the loader.

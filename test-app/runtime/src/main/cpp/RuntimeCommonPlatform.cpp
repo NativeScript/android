@@ -1,7 +1,8 @@
 // The platform functions of the shared core (ns/Platform.h and the other
 // headers that declare a `platform` namespace). The HTTP loader's
 // (ReadHttpLoaderConfig, HttpTransport) are in HttpLoader.cpp, next to the
-// transport.
+// transport, and the module URL parsers (ParseModuleUrl, BlobStoreUrl) in
+// ModuleUrl.cpp, next to this runtime's ada.
 
 #include "RuntimeCommonPlatform.h"
 
@@ -12,6 +13,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -36,7 +38,9 @@
 
 namespace {
 
-nativescript::common::LoaderConfig g_loaderConfig;
+// Published once, before the main runtime's isolate exists, and never
+// replaced: every runtime in the process loads with the same configuration.
+std::shared_ptr<const nativescript::common::LoaderConfig> g_loaderConfig;
 
 #ifdef APPLICATION_IN_DEBUG
 // Never destroyed: pool and worker threads may read files during exit.
@@ -87,7 +91,8 @@ void InitLoaderConfig(std::string appRoot, std::string codeCacheDir) {
         config.codeCacheEnabled = Constants::V8_CACHE_COMPILED_CODE && !config.isDebug;
         config.codeCacheDir = std::move(codeCacheDir);
         config.v8Flags = Constants::V8_STARTUP_FLAGS;
-        g_loaderConfig = std::move(config);
+        g_loaderConfig =
+            std::make_shared<const nativescript::common::LoaderConfig>(std::move(config));
     });
 }
 
@@ -171,7 +176,7 @@ std::optional<UrlParts> ParseUrl(std::string_view input, std::string_view base) 
     return parts;
 }
 
-const LoaderConfig& Loader() {
+std::shared_ptr<const LoaderConfig> LoaderSnapshot() {
     return g_loaderConfig;
 }
 

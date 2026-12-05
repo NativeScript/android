@@ -56,9 +56,9 @@ constexpr const char* kSourceMapScheme = "nsruntime://";
 
 // The path a file: script URL names, read the way the runtime wrote it (a '%'
 // is not an escape under legacy origins); empty when it names none.
-std::string ScriptUrlPath(const std::string& url) {
-    return nativescript::common::loader::OriginToPath(url, nativescript::common::platform::Loader())
-            .value_or(std::string());
+std::string ScriptUrlPath(const std::string& url,
+                          const nativescript::common::LoaderConfig& config) {
+    return nativescript::common::loader::OriginToPath(url, config).value_or(std::string());
 }
 
 std::string JsonDump(const json& value) {
@@ -299,7 +299,8 @@ bool ShouldRewriteSourceMapURLs() {
 // Debugger.scriptFailedToParse events from a file url (or a url relative to
 // the script's file url) to an absolute nsruntime:// url, so DevTools
 // requests the map through the target instead of the frontend host.
-std::string MaybeRewriteSourceMapURL(const std::string& message) {
+std::string MaybeRewriteSourceMapURL(const std::string& message,
+                                     const nativescript::common::LoaderConfig& config) {
     if (message.find("\"Debugger.scriptParsed\"") == std::string::npos &&
             message.find("\"Debugger.scriptFailedToParse\"") == std::string::npos) {
         return message;
@@ -324,7 +325,7 @@ std::string MaybeRewriteSourceMapURL(const std::string& message) {
 
     std::string path;
     if (sourceMapURL.rfind("file://", 0) == 0) {
-        path = ScriptUrlPath(sourceMapURL);
+        path = ScriptUrlPath(sourceMapURL, config);
     } else if (sourceMapURL[0] == '/') {
         path = sourceMapURL;
     } else {
@@ -333,7 +334,7 @@ std::string MaybeRewriteSourceMapURL(const std::string& message) {
         if (scriptUrl.rfind("file://", 0) != 0) {
             return message;
         }
-        std::string scriptPath = ScriptUrlPath(scriptUrl);
+        std::string scriptPath = ScriptUrlPath(scriptUrl, config);
         auto lastSlash = scriptPath.rfind('/');
         if (lastSlash == std::string::npos) {
             return message;
@@ -354,6 +355,7 @@ std::string MaybeRewriteSourceMapURL(const std::string& message) {
 JsV8InspectorClient::JsV8InspectorClient(v8::Isolate* isolate)
     : tracing_agent_(new tns::inspector::TracingAgentImpl()),
       isolate_(isolate),
+      loaderConfig_(nativescript::common::platform::LoaderSnapshot()),
       inspector_(nullptr),
       session_(nullptr),
       connection_(nullptr),
@@ -1005,7 +1007,7 @@ std::string JsV8InspectorClient::HandleLoadNetworkResource(long long msgId, cons
     if (url.rfind(kSourceMapScheme, 0) == 0) {
         path = url.substr(strlen(kSourceMapScheme));
     } else if (url.rfind("file://", 0) == 0) {
-        path = ScriptUrlPath(url);
+        path = ScriptUrlPath(url, *loaderConfig_);
     } else {
         // Reply with a protocol error (not success:false) so DevTools falls
         // back to loading the resource from the frontend host, which is the
@@ -1182,7 +1184,7 @@ void JsV8InspectorClient::sendNotification(std::unique_ptr<StringBuffer> message
 }
 
 void JsV8InspectorClient::SendToFrontend(const std::string& message) {
-    SendRawToFrontend(MaybeRewriteSourceMapURL(message));
+    SendRawToFrontend(MaybeRewriteSourceMapURL(message, *loaderConfig_));
 }
 
 void JsV8InspectorClient::SendRawToFrontend(const std::string& msg) {

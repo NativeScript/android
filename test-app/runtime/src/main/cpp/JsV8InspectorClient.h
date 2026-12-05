@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -10,6 +11,7 @@
 #include <src/inspector/v8-console-message.h>
 #include "v8.h"
 #include "JEnv.h"
+#include "ns/LoaderConfig.h"
 #include "v8-inspector.h"
 #include "v8_inspector/ns-v8-tracing-agent-impl.h"
 
@@ -160,6 +162,8 @@ class JsV8InspectorClient : V8InspectorClient, v8_inspector::V8Inspector::Channe
 
         std::unique_ptr<tns::inspector::TracingAgentImpl> tracing_agent_;
         v8::Isolate* isolate_;
+        // Read from the socket thread too, so not LoaderConfigFor(isolate_).
+        std::shared_ptr<const nativescript::common::LoaderConfig> loaderConfig_;
         std::unique_ptr<V8Inspector> inspector_;
         v8::Persistent<v8::Context> context_;
         std::unique_ptr<V8InspectorSession> session_;

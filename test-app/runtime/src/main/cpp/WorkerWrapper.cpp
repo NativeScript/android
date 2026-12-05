@@ -21,6 +21,7 @@
 #include "Runtime.h"
 #include "WorkerEvents.h"
 #include "ns/JsError.h"
+#include "ns/loader/LoaderState.h"
 #include "ns/loader/ModuleIdentity.h"
 
 #include <unistd.h>
@@ -187,6 +188,8 @@ WorkerWrapper::WorkerWrapper(Isolate* parentIsolate, int workerId, std::string w
           limits_(std::move(limits)),
           // Runs on the parent's thread, so this is the parent's live vocabulary.
           inheritedVocabulary_(CaptureLoaderVocabulary(parentIsolate)),
+          inheritedLoaderConfig_(
+                  nativescript::common::loader::CaptureLoaderConfig(parentIsolate)),
           poWorker_(new Persistent<Object>(parentIsolate, workerObject)),
           isClosing_(false),
           isTerminating_(false),
@@ -573,7 +576,8 @@ void WorkerWrapper::BackgroundLooper(std::shared_ptr<WorkerWrapper> self) {
             // every worker, capped or not - without it an isolate that
             // exhausts its heap aborts the whole process instead of surfacing
             // on the parent's Worker object.
-            Runtime::SetPendingIsolateSetup({limits_, WorkerWrapper::OnNearHeapLimit, this});
+            Runtime::SetPendingIsolateSetup({limits_, WorkerWrapper::OnNearHeapLimit, this,
+                                             std::move(inheritedLoaderConfig_)});
             runtimeId = env.CallStaticIntMethod(RUNTIME_CLASS, INIT_WORKER_RUNTIME_METHOD_ID,
                                                 workerId_, (jstring) callingDir);
             runtime_ = Runtime::GetRuntime(runtimeId);
@@ -980,7 +984,7 @@ void WorkerWrapper::CreateInspector(Isolate* isolate) {
 
     // Same url the module loader reports in Debugger.scriptParsed.
     std::string url = nativescript::common::loader::ReportedModuleUrl(
-            workerPath_, nativescript::common::platform::Loader());
+            workerPath_, nativescript::common::loader::LoaderConfigFor(isolate));
 
     auto* client = new WorkerInspectorClient(workerId_, isolate, ALooper_forThread(), url);
     {
