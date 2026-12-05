@@ -38,7 +38,7 @@ import dalvik.annotation.optimization.FastNative;
 
 public class Runtime {
     private native void initNativeScript(int runtimeId, String filesPath, String nativeLibDir, boolean verboseLoggingEnabled, boolean isDebuggable, String packageName,
-                                         String v8Flags, boolean codeCache, String profilerOutputDir, boolean discardUncaughtJsExceptions, String uncaughtErrorPolicy,
+                                         String v8Flags, boolean codeCache, String codeCacheDir, String profilerOutputDir, boolean discardUncaughtJsExceptions, String uncaughtErrorPolicy,
                                          String wrapperLifetimeMode, String wrapperLifetimeScope, boolean multithreadedJavascript,
                                          String callingDir, int maxLogcatObjectSize, boolean forceLog);
 
@@ -849,10 +849,10 @@ public class Runtime {
     }
 
     public void init() {
-        init(config.logger, config.appName, config.nativeLibDir, config.rootDir, config.appDir, config.classLoader, config.dexDir, config.dexThumb, config.appConfig, dynamicConfig.callingJsDir, config.isDebuggable);
+        init(config.logger, config.appName, config.nativeLibDir, config.rootDir, config.appDir, config.codeCacheDir, config.classLoader, config.dexDir, config.dexThumb, config.appConfig, dynamicConfig.callingJsDir, config.isDebuggable);
     }
 
-    private void init(Logger logger, String appName, String nativeLibDir, File rootDir, File appDir, ClassLoader classLoader, File dexDir, String dexThumb, AppConfig appConfig, String callingJsDir, boolean isDebuggable) throws RuntimeException {
+    private void init(Logger logger, String appName, String nativeLibDir, File rootDir, File appDir, File codeCacheDir, ClassLoader classLoader, File dexDir, String dexThumb, AppConfig appConfig, String callingJsDir, boolean isDebuggable) throws RuntimeException {
         if (initialized) {
             throw new RuntimeException("NativeScriptApplication already initialized");
         }
@@ -881,7 +881,9 @@ public class Runtime {
             }
 
             initNativeScript(getRuntimeId(), Module.getApplicationFilesPath(), nativeLibDir, logger.isEnabled(), isDebuggable, appName,
-                    appConfig.getV8Flags(), appConfig.getCodeCache(), appConfig.getProfilerOutputDir(),
+                    appConfig.getV8Flags(), appConfig.getCodeCache(),
+                    codeCacheDir != null ? new File(codeCacheDir, "v8").getAbsolutePath() : "",
+                    appConfig.getProfilerOutputDir(),
                     appConfig.getDiscardUncaughtJsExceptions(), appConfig.getUncaughtErrorPolicy(),
                     appConfig.getWrapperLifetimeMode(), appConfig.getWrapperLifetimeScope(), multithreadedJavascript,
                     callingJsDir, appConfig.getMaxLogcatObjectSize(), forceConsoleLog);

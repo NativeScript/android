@@ -158,6 +158,8 @@ class Runtime {
         struct StartupOptions {
             std::string v8Flags;
             bool codeCache;
+            // Absolute; empty leaves code caches off.
+            std::string codeCacheDir;
             std::string profilerOutputDir;
             bool discardUncaughtJsExceptions;
             std::string uncaughtErrorPolicy;

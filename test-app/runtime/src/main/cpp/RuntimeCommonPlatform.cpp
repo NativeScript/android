@@ -74,15 +74,14 @@ bool ReadExactly(int fd, size_t size, std::string& out) {
 
 namespace tns {
 
-void InitLoaderConfig(std::string appRoot) {
+void InitLoaderConfig(std::string appRoot, std::string codeCacheDir) {
     static std::once_flag once;
-    std::call_once(once, [&appRoot] {
+    std::call_once(once, [&appRoot, &codeCacheDir] {
         nativescript::common::LoaderConfig config;
         config.appRoot = std::move(appRoot);
         config.isDebug = IsDebuggable();
         config.codeCacheEnabled = Constants::V8_CACHE_COMPILED_CODE && !config.isDebug;
-        // Caches are written next to their source file, so there is no cache
-        // directory to name.
+        config.codeCacheDir = std::move(codeCacheDir);
         config.v8Flags = Constants::V8_STARTUP_FLAGS;
         g_loaderConfig = std::move(config);
     });
