@@ -109,21 +109,26 @@ describe("Script code caches with workers starting together", function () {
         }
         dropCaches();
         expectValues(await runBatch(3000));
+        // Every worker publishes the same caches through one serial writer, so
+        // a file exists while later writes of it may still be in flight.
+        var leftovers = function () {
+            return moduleNames.reduce(function (found, name) {
+                return found.concat(codeCaches.temporariesOf(String(cacheFile(name).getAbsolutePath())));
+            }, []);
+        };
         var deadline = Date.now() + 5000;
-        while (Date.now() < deadline && !moduleNames.every(function (name) {
+        while (Date.now() < deadline && (leftovers().length > 0 || !moduleNames.every(function (name) {
             return cacheFile(name).exists();
-        })) {
+        }))) {
             await new Promise(function (resolve) {
                 setTimeout(resolve, 100);
             });
         }
 
-        var leftovers = [];
         moduleNames.forEach(function (name) {
             var cache = String(cacheFile(name).getAbsolutePath());
             expect(name + ": " + codeCaches.isFresh(cache, sourcePath(name))).toBe(name + ": true");
-            leftovers = leftovers.concat(codeCaches.temporariesOf(cache));
         });
-        expect(leftovers).toEqual([]);
+        expect(leftovers()).toEqual([]);
     }, 60000);
 });
