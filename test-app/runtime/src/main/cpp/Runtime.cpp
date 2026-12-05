@@ -38,6 +38,7 @@
 #include "NativeScriptException.h"
 #include "NativeScriptPlatform.h"
 #include "RuntimeCommonPlatform.h"
+#include "ns/AppFiles.h"
 #include "RuntimeState.h"
 #include "napi/NapiEnv.h"
 #include "Performance.h"
@@ -313,29 +314,26 @@ Runtime::~Runtime() {
 }
 
 std::string Runtime::ReadFileText(const std::string& filePath) {
-#ifdef APPLICATION_IN_DEBUG
-  std::lock_guard<std::mutex> lock(m_fileWriteMutex);
-#endif
-  return File::ReadText(filePath);
+  bool ok;
+  return ReadFileText(filePath, ok);
 }
 
 std::string Runtime::ReadFileText(const std::string& filePath, bool& ok) {
-#ifdef APPLICATION_IN_DEBUG
-  std::lock_guard<std::mutex> lock(m_fileWriteMutex);
-#endif
-  return File::ReadText(filePath, ok);
+  std::string content;
+  ok = nativescript::common::platform::ReadFile(filePath, content);
+  if (!ok) {
+    DEBUG_WRITE_FORCE("Cannot read %s", filePath.c_str());
+    return std::string();
+  }
+  return content;
 }
 
 void Runtime::Lock() {
-#ifdef APPLICATION_IN_DEBUG
-  m_fileWriteMutex.lock();
-#endif
+  LockAppFilesForLiveSync();
 }
 
 void Runtime::Unlock() {
-#ifdef APPLICATION_IN_DEBUG
-  m_fileWriteMutex.unlock();
-#endif
+  UnlockAppFilesForLiveSync();
 }
 
 // The boot backstop: hold the launching thread until boot has actually

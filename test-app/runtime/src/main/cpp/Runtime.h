@@ -535,10 +535,6 @@ class Runtime {
         // calling its thread-local initialization hook.
         static constinit thread_local CurrentRuntime s_current;
         static thread_local PendingIsolateSetup s_pendingIsolateSetup;
-
-#ifdef APPLICATION_IN_DEBUG
-        std::mutex m_fileWriteMutex;
-#endif
 };
 
 inline v8::Isolate* Runtime::GetIsolate() const {

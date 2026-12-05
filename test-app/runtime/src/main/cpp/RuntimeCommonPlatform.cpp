@@ -5,9 +5,15 @@
 
 #include "RuntimeCommonPlatform.h"
 
+#include <fcntl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
+#include <cerrno>
+#include <cstdio>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -19,6 +25,7 @@
 #include "NativeScriptPlatform.h"
 #include "Runtime.h"
 #include "TraceLog.h"
+#include "ns/AppFiles.h"
 #include "ns/IsolateState.h"
 #include "ns/LoaderConfig.h"
 #include "ns/Loop.h"
@@ -29,6 +36,39 @@
 namespace {
 
 nativescript::common::LoaderConfig g_loaderConfig;
+
+#ifdef APPLICATION_IN_DEBUG
+// Never destroyed: pool and worker threads may read files during exit.
+std::mutex& LiveSyncMutex() {
+    static auto* mutex = new std::mutex();
+    return *mutex;
+}
+#endif
+
+// Reads exactly `size` bytes, then requires end of file: a file that shrank or
+// grew since its size was taken would otherwise read as a mix of versions.
+bool ReadExactly(int fd, size_t size, std::string& out) {
+    out.resize(size);
+    size_t done = 0;
+    while (done < size) {
+        const ssize_t got = read(fd, out.data() + done, size - done);
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        if (got <= 0) {
+            return false;
+        }
+        done += static_cast<size_t>(got);
+    }
+    char extra;
+    for (;;) {
+        const ssize_t got = read(fd, &extra, 1);
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        return got == 0;
+    }
+}
 
 }  // namespace
 
@@ -46,6 +86,18 @@ void InitLoaderConfig(std::string appRoot) {
         config.v8Flags = Constants::V8_STARTUP_FLAGS;
         g_loaderConfig = std::move(config);
     });
+}
+
+void LockAppFilesForLiveSync() {
+#ifdef APPLICATION_IN_DEBUG
+    LiveSyncMutex().lock();
+#endif
+}
+
+void UnlockAppFilesForLiveSync() {
+#ifdef APPLICATION_IN_DEBUG
+    LiveSyncMutex().unlock();
+#endif
 }
 
 }  // namespace tns
@@ -92,6 +144,40 @@ std::string HttpUrlOrigin(const std::string& url) {
 
 const LoaderConfig& Loader() {
     return g_loaderConfig;
+}
+
+std::optional<FileInfo> Stat(std::string_view logicalPath) {
+    const std::string path(logicalPath);
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) {
+        return std::nullopt;
+    }
+    FileInfo info;
+    info.isFile = S_ISREG(st.st_mode);
+    if (info.isFile) {
+        info.size = static_cast<uint64_t>(st.st_size);
+        char token[48];
+        std::snprintf(token, sizeof(token), "%lld.%09ld", static_cast<long long>(st.st_mtim.tv_sec),
+                      static_cast<long>(st.st_mtim.tv_nsec));
+        info.freshnessToken = token;
+    }
+    return info;
+}
+
+bool ReadFile(std::string_view logicalPath, std::string& out) {
+#ifdef APPLICATION_IN_DEBUG
+    std::lock_guard<std::mutex> lock(LiveSyncMutex());
+#endif
+    const std::string path(logicalPath);
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st;
+    const bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                    ReadExactly(fd, static_cast<size_t>(st.st_size), out);
+    close(fd);
+    return ok;
 }
 
 void ApplyThreadPriority(ThreadPriority priority) {

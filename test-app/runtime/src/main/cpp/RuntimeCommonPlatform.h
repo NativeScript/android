@@ -11,6 +11,12 @@ namespace tns {
 // the config from threads that cannot attach to the JVM.
 void InitLoaderConfig(std::string appRoot);
 
+// Held by LiveSync while it rewrites app files; platform::ReadFile waits for
+// it, so a read never sees a half-written file. One lock for the process,
+// because every runtime reads the same files. No-ops outside debug builds.
+void LockAppFilesForLiveSync();
+void UnlockAppFilesForLiveSync();
+
 }  // namespace tns
 
 #endif  // RUNTIME_COMMON_PLATFORM_H_
