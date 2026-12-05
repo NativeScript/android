@@ -9,6 +9,8 @@
 #include "ExactUtf8.h"
 #include "HttpLoader.h"
 #include "ModuleUrl.h"
+#include "ModuleInternal.h"
+#include "EventLoop.h"
 #include <cstring>
 #include <optional>
 #include <sstream>
@@ -464,6 +466,16 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_ResetDateTimeConfigurationCache(J
 
     auto isolate = runtime->GetIsolate();
     isolate->DateTimeConfigurationChangeNotification(Isolate::TimeZoneDetection::kRedetect);
+}
+
+extern "C" JNIEXPORT void Java_com_tns_Runtime_flushScriptCachesNative(JNIEnv* _env, jclass clazz) {
+    Runtime* runtime = Runtime::GetCurrentRuntime();
+    std::shared_ptr<EventLoop> loop = runtime != nullptr ? runtime->GetEventLoop() : nullptr;
+    if (loop == nullptr) {
+        return;
+    }
+    v8::Isolate* isolate = runtime->GetIsolate();
+    loop->PostInternal([isolate]() { ModuleInternal::FlushScriptCaches(isolate); });
 }
 
 extern "C" JNIEXPORT void Java_com_tns_Runtime_initContentKeyedBindings(JNIEnv* _env, jclass clazz, jobjectArray collisions) {

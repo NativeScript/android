@@ -11,6 +11,7 @@
 #include "JEnv.h"
 #include "v8.h"
 
+#include <ctime>
 #include <string>
 #include <map>
 
@@ -133,6 +134,54 @@ class ModuleInternal {
                                                               const std::string& query = std::string());
 
         /*
+         * A V8 code cache produced by a classic-script compile and one produced by a
+         * module compile are not interchangeable, and a `.js` file is reachable both
+         * ways — require() compiles it classic, an `import` of the same file compiles
+         * it as a module. Sharing one cache file would make each path reject and
+         * overwrite the other's blob on every load, so the kind is part of the name.
+         */
+        enum class ScriptCacheKind {
+            Classic,
+            Module,
+        };
+
+        /*
+         * Whether code caches are read and written: the app enables `codeCache`
+         * and is not debuggable. A debuggable build is the development flavor,
+         * whose sources change under it, so it neither consumes nor creates them.
+         * Isolate thread only (the first call reads the flag through JNI).
+         */
+        static bool ScriptCachesEnabled();
+
+        /*
+         * The cache for `path` when one was written for the source's modification
+         * time `sourceModifiedTime`, otherwise empty. Stats only; never reads the
+         * blob. Always empty when ScriptCachesEnabled() is false.
+         */
+        static std::string FreshScriptCachePath(const std::string& path, ScriptCacheKind kind,
+                                                time_t sourceModifiedTime);
+
+        /*
+         * Queues creation of the code cache for a script compiled from `path` as it
+         * was at `sourceModifiedTime`. Creation needs the isolate's thread and costs
+         * a fifth of a cold compile, so it runs later in short event-loop slices once
+         * loading goes quiet (or when the app moves to the background); the file is
+         * written off-thread, and skipped if the source changed since it was read.
+         * A no-op when ScriptCachesEnabled() is false. Isolate thread only.
+         */
+        static void QueueScriptCache(v8::Isolate* isolate, v8::Local<v8::UnboundModuleScript> script,
+                                     const std::string& path, time_t sourceModifiedTime);
+        static void QueueScriptCache(v8::Isolate* isolate, v8::Local<v8::UnboundScript> script,
+                                     const std::string& path, time_t sourceModifiedTime);
+
+        /*
+         * Creates every queued code cache now. For the app moving to the
+         * background, where the slices may never get to run. Isolate thread,
+         * under its Locker.
+         */
+        static void FlushScriptCaches(v8::Isolate* isolate);
+
+        /*
          * The entry module's still-pending evaluation promise, or empty when
          * evaluation has settled (classic scripts settle synchronously and always
          * return empty). Callers use this after the entry load to observe a
@@ -227,26 +276,9 @@ class ModuleInternal {
                                                         const std::string& dirName,
                                                         const ModuleEvaluationOptions& options);
 
-        /*
-         * A V8 code cache produced by a classic-script compile and one produced by a
-         * module compile are not interchangeable, and a `.js` file is reachable both
-         * ways — require() compiles it classic, an `import` of the same file compiles
-         * it as a module. Sharing one cache file would make each path reject and
-         * overwrite the other's blob on every load, so the kind is part of the name.
-         */
-        enum class ScriptCacheKind {
-            Classic,
-            Module,
-        };
-
         static v8::ScriptCompiler::CachedData* TryLoadScriptCache(const std::string& path,
-                                                                  ScriptCacheKind kind);
-
-        // Takes ownership of `cache`.
-        static void SaveScriptCache(const v8::ScriptCompiler::CachedData* cache,
-                                    const std::string& path, ScriptCacheKind kind);
-
-        static void SaveScriptCache(const v8::Local<v8::Script> script, const std::string& path);
+                                                                  ScriptCacheKind kind,
+                                                                  time_t sourceModifiedTime);
 
         ModulePathKind GetModulePathKind(const std::string& path);
 

@@ -24,16 +24,24 @@
 #include "CallbackHandlers.h"
 #include "ManualInstrumentation.h"
 #include "Runtime.h"
+#include "RuntimeState.h"
 #include "TraceLog.h"
 #include <sstream>
 #include <libgen.h>
 #include <dlfcn.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <system_error>
+#include <thread>
 
 using namespace v8;
 using namespace std;
@@ -979,11 +987,13 @@ Local<Script> ModuleInternal::LoadScript(Isolate* isolate, const string& path, c
 
     TryCatch tc(isolate);
 
+    struct stat sourceStat;
+    const time_t sourceModifiedTime = stat(path.c_str(), &sourceStat) == 0 ? sourceStat.st_mtime : -1;
     auto scriptText = ModuleInternal::WrapModuleContent(path);
 
     DEBUG_WRITE("Compiling script (module %s)", path.c_str());
     //
-    auto cacheData = TryLoadScriptCache(path, ScriptCacheKind::Classic);
+    auto cacheData = TryLoadScriptCache(path, ScriptCacheKind::Classic, sourceModifiedTime);
 
     auto fullRequiredModulePathWithSchema = ArgConverter::ConvertToV8String(isolate, ReportedModuleUrl(path));
     ScriptOrigin origin(fullRequiredModulePathWithSchema);
@@ -1005,7 +1015,10 @@ Local<Script> ModuleInternal::LoadScript(Isolate* isolate, const string& path, c
             throw NativeScriptException(tc, "Cannot compile " + path);
         }
         script = maybeScript.ToLocalChecked();
-        SaveScriptCache(script, path);
+    }
+    // A rejected blob is stale; leaving it would cost a full compile per launch.
+    if (sourceModifiedTime >= 0 && (cacheData == nullptr || source.GetCachedData()->rejected)) {
+        QueueScriptCache(isolate, script->GetUnboundScript(), path, sourceModifiedTime);
     }
 
     DEBUG_WRITE("Compiled script (module %s)", path.c_str());
@@ -1092,7 +1105,7 @@ MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const s
 
     // The Source takes ownership of the CachedData, so the pointer stays valid
     // for the `rejected` read below and is freed with the Source.
-    ScriptCompiler::CachedData* cacheData = TryLoadScriptCache(path, ScriptCacheKind::Module);
+    ScriptCompiler::CachedData* cacheData = TryLoadScriptCache(path, ScriptCacheKind::Module, st.st_mtime);
     ScriptCompiler::Source source(sourceText, origin, cacheData);
 
     Local<Module> module;
@@ -1107,9 +1120,8 @@ MaybeLocal<Module> ModuleInternal::CompileFileEsModule(Isolate* isolate, const s
     // A rejected cache (stale, or produced under different V8 flags) still
     // compiles — V8 falls back to a full parse — but leaves the file on disk
     // unusable forever unless it is republished from this compile.
-    if (Constants::V8_CACHE_COMPILED_CODE && (cacheData == nullptr || cacheData->rejected)) {
-        SaveScriptCache(ScriptCompiler::CreateCodeCache(module->GetUnboundModuleScript()), path,
-                        ScriptCacheKind::Module);
+    if (cacheData == nullptr || cacheData->rejected) {
+        QueueScriptCache(isolate, module->GetUnboundModuleScript(), path, st.st_mtime);
     }
 
     return MaybeLocal<Module>(module);
@@ -1444,6 +1456,7 @@ EntryEvaluationState ModuleInternal::PollEntryEvaluation(Isolate* isolate, const
 Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& path,
                                           const ModuleEvaluationOptions& options) {
     auto context = isolate->GetCurrentContext();
+    SyncModuleLoadScope syncLoad(isolate);
     const std::string httpUrl = NormalizeHttpModuleUrl(path);
     const bool isHttpModule = !httpUrl.empty();
     // The key the resolver would derive for this same module as someone's
@@ -1536,10 +1549,16 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
             // edges, and without this they hit the resolver cold and fetch serially,
             // one blocking request at a time. The walk compiles and registers the
             // whole closure up front — including this root — so instantiation
-            // resolves as pure lookup. A graph with no HTTP edges settles inside the
-            // call and pays no wait.
+            // resolves as pure lookup. A graph of small local files settles inside
+            // the call; large ones load in the background while this waits, running
+            // no timers or other JS.
             RunModuleGraphLoadPumped(isolate, context, canonicalPath,
                                      kModuleEvaluateDeadlineSeconds);
+            if (isolate->IsExecutionTerminating()) {
+                // a background job may not have registered the root yet, and
+                // the inline fallback must not compile on a terminating isolate
+                return Local<Value>();
+            }
             auto walkedIt = registry.find(canonicalPath);
             if (walkedIt != registry.end()) {
                 Local<Module> walked = walkedIt->second.Get(isolate);
@@ -1630,70 +1649,239 @@ Local<String> ModuleInternal::WrapModuleContent(const string& path) {
     return ArgConverter::ConvertToV8String(m_isolate, result);
 }
 
+static const char* ScriptCacheSuffix(ModuleInternal::ScriptCacheKind kind) {
+    return kind == ModuleInternal::ScriptCacheKind::Module ? ".mcache" : ".cache";
+}
+
+bool ModuleInternal::ScriptCachesEnabled() {
+    return Constants::V8_CACHE_COMPILED_CODE && !IsDebuggable();
+}
+
+std::string ModuleInternal::FreshScriptCachePath(const std::string& path, ScriptCacheKind kind,
+                                                 time_t sourceModifiedTime) {
+    if (!ScriptCachesEnabled()) {
+        return std::string();
+    }
+    std::string cachePath = path + ScriptCacheSuffix(kind);
+    // A blob is published stamped with its source's modification time, so a
+    // differing time means the source changed after the blob was written.
+    struct stat result;
+    if (stat(cachePath.c_str(), &result) != 0 || result.st_mtime != sourceModifiedTime) {
+        return std::string();
+    }
+    return cachePath;
+}
+
 ScriptCompiler::CachedData* ModuleInternal::TryLoadScriptCache(const std::string& path,
-                                                               ScriptCacheKind kind) {
+                                                               ScriptCacheKind kind,
+                                                               time_t sourceModifiedTime) {
     TNSPERF();
-    if (!Constants::V8_CACHE_COMPILED_CODE) {
+    const std::string cachePath = FreshScriptCachePath(path, kind, sourceModifiedTime);
+    if (cachePath.empty()) {
         return nullptr;
     }
-
-    auto cachePath = path + (kind == ScriptCacheKind::Module ? ".mcache" : ".cache");
-
-    struct stat result;
-    if (stat(cachePath.c_str(), &result) == 0) {
-        auto cacheLastModifiedTime = result.st_mtime;
-        if (stat(path.c_str(), &result) == 0) {
-            auto jsLastModifiedTime = result.st_mtime;
-            if (jsLastModifiedTime != cacheLastModifiedTime) {
-                // files have different dates, ignore the cache file (this is enforced by the
-                // SaveScriptCache function)
-                return nullptr;
-            }
-        }
-    }
-
     int length = 0;
     auto data = File::ReadBinary(cachePath, length);
     if (!data) {
         return nullptr;
     }
-
     return new ScriptCompiler::CachedData(reinterpret_cast<uint8_t*>(data), length, ScriptCompiler::CachedData::BufferOwned);
 }
 
-void ModuleInternal::SaveScriptCache(const ScriptCompiler::CachedData* cache,
-                                     const std::string& path, ScriptCacheKind kind) {
+namespace {
+
+struct PendingScriptCache {
+    // Exactly one of the two is set.
+    Global<UnboundModuleScript> module;
+    Global<UnboundScript> script;
+    std::string sourcePath;
+    std::string cachePath;
+    time_t sourceModifiedTime = 0;
+};
+
+// Per-isolate queue of code caches waiting to be created. Isolate thread only.
+struct ScriptCacheQueue {
+    std::deque<PendingScriptCache> pending;
+    std::chrono::steady_clock::time_point lastQueuedAt;
+    // A slice is posted to the event loop; at most one is outstanding.
+    bool sliceScheduled = false;
+};
+
+// Quiet period after the last queued cache before creation starts, so a burst
+// of loads (boot, a lazy route) finishes before any cache work competes with it.
+constexpr double kScriptCacheQuietSeconds = 0.5;
+// Gap between two creations, so each one is a short block of its own and the
+// loop runs whatever else is due in between.
+constexpr double kScriptCacheSliceGapMs = 16;
+
+// One thread, at background priority, that writes cache blobs in queue order.
+// Never destroyed: its thread waits on its members for the life of the process.
+class ScriptCacheWriter {
+public:
+    static ScriptCacheWriter& Shared() {
+        static ScriptCacheWriter* writer = new ScriptCacheWriter();
+        return *writer;
+    }
+
+    void Post(std::function<void()> job) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!started_) {
+                try {
+                    std::thread(&ScriptCacheWriter::ThreadMain, this).detach();
+                    started_ = true;
+                } catch (const std::system_error&) {
+                }
+            }
+            if (started_) {
+                jobs_.push_back(std::move(job));
+                cv_.notify_one();
+                return;
+            }
+        }
+        job();
+    }
+
+private:
+    void ThreadMain() {
+        pthread_setname_np(pthread_self(), "ns-cache-write");
+        // Android's THREAD_PRIORITY_BACKGROUND; the calling thread only.
+        setpriority(PRIO_PROCESS, 0, 10);
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait(lock, [this] { return !jobs_.empty(); });
+                job = std::move(jobs_.front());
+                jobs_.pop_front();
+            }
+            job();
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> jobs_;
+    bool started_ = false;
+};
+
+// Creates one cache and hands the bytes to the writer. Isolate thread.
+void CreateAndWriteScriptCache(Isolate* isolate, PendingScriptCache& entry) {
+    HandleScope handleScope(isolate);
+    ScriptCompiler::CachedData* cache = nullptr;
+    if (!entry.module.IsEmpty()) {
+        cache = ScriptCompiler::CreateCodeCache(entry.module.Get(isolate));
+    } else if (!entry.script.IsEmpty()) {
+        cache = ScriptCompiler::CreateCodeCache(entry.script.Get(isolate));
+    }
+    entry.module.Reset();
+    entry.script.Reset();
+    // Null for a script V8 declines to serialize.
     if (cache == nullptr) {
         return;
     }
-    if (!Constants::V8_CACHE_COMPILED_CODE) {
-        delete cache;
-        return;
-    }
-
-    tns::instrumentation::Frame frame("SaveScriptCache");
-
-    // TryLoadScriptCache only accepts a cache carrying its source's mtime, so
-    // the stamp is published together with the contents.
-    time_t sourceModifiedTime = -1;
-    struct stat result;
-    if (stat(path.c_str(), &result) == 0) {
-        sourceModifiedTime = result.st_mtime;
-    }
-
-    auto cachePath = path + (kind == ScriptCacheKind::Module ? ".mcache" : ".cache");
-    File::WriteBinary(cachePath, cache->data, cache->length, sourceModifiedTime);
-    delete cache;
+    std::shared_ptr<ScriptCompiler::CachedData> blob(cache);
+    std::string sourcePath = entry.sourcePath;
+    std::string cachePath = entry.cachePath;
+    const time_t sourceModifiedTime = entry.sourceModifiedTime;
+    ScriptCacheWriter::Shared().Post([blob, sourcePath, cachePath, sourceModifiedTime]() {
+        // The blob describes the source as it was read; one written for a
+        // source that changed since would be stamped as matching the new file.
+        struct stat st;
+        if (stat(sourcePath.c_str(), &st) == 0 && st.st_mtime == sourceModifiedTime) {
+            File::WriteBinary(cachePath, blob->data, blob->length, sourceModifiedTime);
+        }
+    });
 }
 
-void ModuleInternal::SaveScriptCache(const Local<Script> script, const std::string& path) {
-    if (!Constants::V8_CACHE_COMPILED_CODE) {
+void ScheduleScriptCacheSlice(Isolate* isolate, double delayMs);
+
+// One event-loop slice: creates a single cache once loading has been quiet
+// for kScriptCacheQuietSeconds, then schedules the next.
+void RunScriptCacheSlice(Isolate* isolate) {
+    auto* queue = RuntimeState::For<ScriptCacheQueue>(isolate);
+    if (queue == nullptr) {
         return;
     }
+    queue->sliceScheduled = false;
+    if (queue->pending.empty()) {
+        return;
+    }
+    const double quietLeft =
+            kScriptCacheQuietSeconds -
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - queue->lastQueuedAt)
+                    .count();
+    if (quietLeft > 0) {
+        ScheduleScriptCacheSlice(isolate, quietLeft * 1000.0);
+        return;
+    }
+    PendingScriptCache entry = std::move(queue->pending.front());
+    queue->pending.pop_front();
+    CreateAndWriteScriptCache(isolate, entry);
+    if (!queue->pending.empty()) {
+        ScheduleScriptCacheSlice(isolate, kScriptCacheSliceGapMs);
+    }
+}
 
-    Local<UnboundScript> unboundScript = script->GetUnboundScript();
-    SaveScriptCache(ScriptCompiler::CreateCodeCache(unboundScript), path,
-                    ScriptCacheKind::Classic);
+void ScheduleScriptCacheSlice(Isolate* isolate, double delayMs) {
+    auto* queue = RuntimeState::For<ScriptCacheQueue>(isolate);
+    Runtime* runtime = Runtime::TryGetRuntime(isolate);
+    std::shared_ptr<EventLoop> loop = runtime != nullptr ? runtime->GetEventLoop() : nullptr;
+    if (queue == nullptr || queue->sliceScheduled || loop == nullptr) {
+        return;
+    }
+    loop->PostInternalDelayed([isolate]() { RunScriptCacheSlice(isolate); }, delayMs);
+    queue->sliceScheduled = true;
+}
+
+void QueuePendingScriptCache(Isolate* isolate, PendingScriptCache entry,
+                             ModuleInternal::ScriptCacheKind kind) {
+    auto* queue = RuntimeState::For<ScriptCacheQueue>(isolate);
+    if (queue == nullptr) {
+        return;
+    }
+    entry.cachePath = entry.sourcePath + ScriptCacheSuffix(kind);
+    queue->pending.push_back(std::move(entry));
+    queue->lastQueuedAt = std::chrono::steady_clock::now();
+    ScheduleScriptCacheSlice(isolate, kScriptCacheQuietSeconds * 1000.0);
+}
+
+}  // namespace
+
+void ModuleInternal::FlushScriptCaches(Isolate* isolate) {
+    auto* queue = RuntimeState::For<ScriptCacheQueue>(isolate);
+    if (queue == nullptr) {
+        return;
+    }
+    while (!queue->pending.empty()) {
+        PendingScriptCache entry = std::move(queue->pending.front());
+        queue->pending.pop_front();
+        CreateAndWriteScriptCache(isolate, entry);
+    }
+}
+
+void ModuleInternal::QueueScriptCache(Isolate* isolate, Local<UnboundModuleScript> script,
+                                      const std::string& path, time_t sourceModifiedTime) {
+    if (!ScriptCachesEnabled()) {
+        return;
+    }
+    PendingScriptCache entry;
+    entry.module.Reset(isolate, script);
+    entry.sourcePath = path;
+    entry.sourceModifiedTime = sourceModifiedTime;
+    QueuePendingScriptCache(isolate, std::move(entry), ScriptCacheKind::Module);
+}
+
+void ModuleInternal::QueueScriptCache(Isolate* isolate, Local<UnboundScript> script,
+                                      const std::string& path, time_t sourceModifiedTime) {
+    if (!ScriptCachesEnabled()) {
+        return;
+    }
+    PendingScriptCache entry;
+    entry.script.Reset(isolate, script);
+    entry.sourcePath = path;
+    entry.sourceModifiedTime = sourceModifiedTime;
+    QueuePendingScriptCache(isolate, std::move(entry), ScriptCacheKind::Classic);
 }
 
 ModuleInternal::ModulePathKind ModuleInternal::GetModulePathKind(const std::string& path) {

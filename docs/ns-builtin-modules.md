@@ -981,6 +981,14 @@ Call it from a task context instead — a native boundary, an event handler, a
 timer callback, or module evaluation itself. A **synchronous** graph needs no
 pumping and stays legal from anywhere, microtask turns included.
 
+**An `import()` started before the require settles after it.** While a
+synchronous load runs (any `require()` of an ES module, pumping or not), a
+module graph that an earlier `import()` is loading is not evaluated, and that
+`import()`'s promise stays pending until the require returns. A graph that
+awaits such a promise cannot settle in-pump: it waits out `deadlineSeconds`,
+then follows `onTimeout`. An `import()` the graph starts itself, such as
+`await import("./x.mjs")` in its own code, is not held back.
+
 ### What an HTTP module response must be
 
 A module fetched over `http(s)` is classified by status and MIME type before it

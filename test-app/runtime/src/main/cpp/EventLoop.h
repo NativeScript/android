@@ -3,6 +3,7 @@
 
 #include <jni.h>
 #include <android/looper.h>
+#include <sys/types.h>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -266,6 +267,27 @@ public:
                          bool drainLooperWork);
 
     /**
+     * A quieter PumpUntil for waits whose completions all arrive as nestable
+     * v8 tasks: each iteration runs only those, with microtasks suppressed,
+     * then calls `idle(kQuietPumpPollMs)` instead of waiting on the looper's
+     * fds. No timer, plain post, worker message or promise job runs inside
+     * it. `idle` must return within that bound even when nothing signals it:
+     * V8 asks for the GC a background compile is blocked on with a nestable
+     * PostTask, which only the next iteration runs.
+     */
+    static constexpr int kQuietPumpPollMs = 2;
+    PumpResult PumpNestableV8TasksUntil(double deadlineSeconds,
+                                        const std::function<bool()>& settled,
+                                        const std::function<void(int timeoutMs)>& idle);
+
+    /**
+     * True on the thread BindToCurrentThread ran on. Any thread may ask: with
+     * multithreaded JavaScript, JS also runs on threads that only hold the
+     * isolate's Locker, and those must not wait on work this loop delivers.
+     */
+    bool IsOnHomeThread() const;
+
+    /**
      * True while the calling thread is inside PumpUntil. Callback code that
      * would arm a pending Java exception (env.Throw) must defer it through
      * DeferJavaThrow instead while this holds: the pump keeps making JNI
@@ -432,6 +454,8 @@ private:
     // internal lane: EFD_SEMAPHORE eventfd (one unit = run one due entry) and
     // a timerfd armed to the earliest delayed due time
     ALooper* looper_ = nullptr;
+    // gettid() of the bound thread, 0 before the bind
+    std::atomic<pid_t> homeTid_{0};
     int eventFd_ = -1;
     int timerFd_ = -1;
     bool stopped_ = false;

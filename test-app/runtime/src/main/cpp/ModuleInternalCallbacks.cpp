@@ -29,6 +29,7 @@
 #include "ArgConverter.h"
 #include "EventLoop.h"
 #include "ExactUtf8.h"
+#include "File.h"
 #include "HttpLoader.h"
 #include "JEnv.h"
 #include "ModuleInternal.h"
@@ -208,6 +209,13 @@ class StreamCompileGate {
     return true;
   }
 
+  // A job queued before teardown began still holds the gate; once closed, its
+  // read and compile are wasted work the drain would wait for.
+  bool IsClosed() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return closed_;
+  }
+
   void Leave() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (--inFlight_ == 0) {
@@ -261,6 +269,99 @@ struct StreamedModuleCompile {
   // Declared before `task`, which points into it.
   std::unique_ptr<v8::ScriptCompiler::StreamedSource> source;
   std::unique_ptr<v8::ScriptCompiler::ScriptStreamingTask> task;
+};
+
+// ── Off-thread load of large file modules ───────────────────────────────────
+//
+// An .mjs file of kStreamingCompileThresholdBytes or more (or, with a fresh
+// code cache, kOffThreadCacheConsumeThresholdBytes) is read on a
+// StreamCompilePool thread, which then either consumes that cache there or
+// runs a streamed compile; the isolate thread only finalizes. The ownership
+// rules above apply unchanged: FileModuleCompile holds the V8 tasks and
+// belongs to the isolate's ModuleLoaderState, and the pool thread reaches it
+// only between gate->TryEnter() and Leave().
+struct FileModuleCompile {
+  // Streamed compile, when the file has no fresh code cache. `stream` is
+  // owned by `source`.
+  BodySourceStream* stream = nullptr;
+  // Declared before `streamTask`, which points into it.
+  std::unique_ptr<v8::ScriptCompiler::StreamedSource> source;
+  std::unique_ptr<v8::ScriptCompiler::ScriptStreamingTask> streamTask;
+  // Cache consumption, created and run by the pool thread.
+  std::unique_ptr<v8::ScriptCompiler::ConsumeCodeCacheTask> consumeTask;
+};
+
+// Bumped by the pool each time a file load posts its completion, so a
+// synchronous wait can sleep until there is something to run.
+class FileJobSignal {
+ public:
+  uint64_t Generation() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return generation_;
+  }
+
+  void Notify() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    generation_++;
+    cv_.notify_all();
+  }
+
+  void WaitForChange(uint64_t seen, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait_for(lock, timeout, [this, seen] { return generation_ != seen; });
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  uint64_t generation_ = 0;
+};
+
+// One file module loading in the background. The pool thread fills the
+// result fields and then posts the completion; the isolate thread reads them
+// only after that completion ran or `ready` reads true.
+struct FileModuleJob {
+  enum class Mode { kStream, kConsume };
+  uint64_t id = 0;
+  v8::Isolate* isolate = nullptr;
+  // Alive while the job holds the gate: teardown drains the gate before the
+  // runtime goes away.
+  Runtime* runtime = nullptr;
+  std::shared_ptr<StreamCompileGate> gate;
+  std::shared_ptr<FileJobSignal> signal;
+  Mode mode = Mode::kStream;
+  // Read, reported (with `query`) and code-cached.
+  std::string path;
+  std::string key;
+  std::string query;
+  // kConsume: the fresh code cache found at dispatch.
+  std::string cachePath;
+  // kConsume: the source still had the dispatch-time mtime after `body` was
+  // read, so `cachePath` describes `body`. V8 only checks a cache against the
+  // source's length.
+  bool cacheMatchesBody = false;
+  time_t sourceModifiedTime = 0;
+  // Valid between gate->TryEnter() and Leave() on the pool thread.
+  FileModuleCompile* compile = nullptr;
+
+  // Pool thread results.
+  std::string body;
+  bool readOk = false;
+  bool ascii = false;
+  // The stream or the cache consumption ran; without it the isolate thread
+  // compiles `body` itself.
+  bool ran = false;
+  std::atomic<bool> ready{false};
+
+  // Isolate thread only. Walks waiting on this module, each holding one
+  // pendingFetches count for it. Strong: nothing else keeps a walk alive
+  // while only file loads are outstanding.
+  std::vector<std::shared_ptr<AsyncGraphLoad>> waiters;
+  // The result has been compiled and registered, or dropped.
+  bool finalized = false;
+  // Removed from the registry (invalidated) while loading: the result is
+  // dropped rather than registered.
+  bool superseded = false;
 };
 
 // Which path each streamable body took, across all isolates. Read by the
@@ -345,6 +446,28 @@ struct ModuleLoaderState {
   robin_hood::unordered_map<uint64_t, std::unique_ptr<StreamedModuleCompile>>
       streamedCompiles;
   uint64_t nextStreamedCompileId = 1;
+
+  // File modules loading in the background, by registry key, and their V8
+  // tasks by job id. The tasks share the streaming gate's teardown drain.
+  robin_hood::unordered_map<std::string, std::shared_ptr<FileModuleJob>> fileJobs;
+  robin_hood::unordered_map<uint64_t, std::unique_ptr<FileModuleCompile>> fileCompiles;
+  uint64_t nextFileJobId = 1;
+  std::shared_ptr<FileJobSignal> fileJobSignal = std::make_shared<FileJobSignal>();
+  // SyncModuleLoadScopes on the stack, and the continuations of walks that
+  // started before the outermost one and whose file load or HTTP fetch landed
+  // inside it. Those continue only once the outermost scope exits: their
+  // completion may evaluate modules, which must not happen inside a
+  // synchronous load. Walks started inside the scope (the graph being loaded,
+  // or an import() its own evaluation awaits) are never parked.
+  int syncLoadDepth = 0;
+  uint64_t nextWalkSeq = 1;
+  uint64_t parkWalksBefore = 0;
+  std::vector<std::function<void()>> parkedWalks;
+
+  // import() promises of file modules whose graph is still loading. Kept here
+  // rather than in the walk's completion, which may be destroyed off-thread.
+  robin_hood::unordered_map<uint64_t, v8::Global<v8::Promise::Resolver>> fileDynamicImports;
+  uint64_t nextFileDynamicImportId = 1;
 };
 
 // This isolate's loader state, or null once teardown has begun — callers must
@@ -1640,6 +1763,9 @@ struct AsyncGraphLoad {
   std::string rootKey;                              // canonical registry key of the root
   robin_hood::unordered_set<std::string> visited;   // canonical keys (JS thread only)
   int pendingFetches = 0;                           // JS thread only
+  int pendingHttpFetches = 0;                       // JS thread only; part of pendingFetches
+  // Start order among this isolate's walks (ModuleLoaderState::parkedWalks).
+  uint64_t seq = 0;
   bool failed = false;                              // JS thread only (root failure)
   bool completed = false;                           // JS thread only
   std::string failureMessage;
@@ -1693,6 +1819,12 @@ void RegisterAsyncGraphLoad(v8::Isolate* isolate,
 // Smaller JavaScript bodies compile on the isolate thread: for them the round
 // trip through a background thread costs more than the compile it moves.
 constexpr size_t kStreamingCompileThresholdBytes = 32 * 1024;
+
+// A file module with a fresh code cache moves off the isolate thread only from
+// this size: deserializing costs ~1-2.5 ms/MB (~6 ms/MB minified) on the
+// isolate thread, so below it the hop costs the walk more latency than the
+// isolate thread saves.
+constexpr size_t kOffThreadCacheConsumeThresholdBytes = 256 * 1024;
 
 // Threads that run ScriptStreamingTask::Run(). The background parser checks
 // for stack overflow against V8's --stack-size (984 KB on arm64) below the
@@ -1988,6 +2120,13 @@ static void KillAsyncGraphLoadsForIsolate(v8::Isolate* isolate) {
     }
   }
   state->asyncGraphLoads.clear();
+  for (auto& entry : state->fileJobs) {
+    // The teardown drain can still run a queued completion.
+    entry.second->superseded = true;
+    entry.second->waiters.clear();
+  }
+  state->fileJobs.clear();
+  state->parkedWalks.clear();
 }
 
 // Isolate-teardown hook, after KillAsyncGraphLoadsForIsolate and before the
@@ -2023,6 +2162,7 @@ static void DrainStreamedCompilesForIsolate(v8::Isolate* isolate) {
     }
   }
   state->streamedCompiles.clear();
+  state->fileCompiles.clear();
 }
 
 static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
@@ -2117,6 +2257,10 @@ static void AsyncGraphMaybeComplete(const std::shared_ptr<AsyncGraphLoad>& load,
   }
 }
 
+static bool ShouldParkWalk(const ModuleLoaderState& state, const AsyncGraphLoad& load) {
+  return state.syncLoadDepth > 0 && load.seq < state.parkWalksBefore;
+}
+
 // A fetch verdict arrived on the isolate's JS thread: compile + register the
 // module, then walk its requests. Runs outside any V8 scope, so it enters the
 // isolate the same way other cross-thread callbacks do.
@@ -2132,6 +2276,13 @@ static void AsyncGraphOnFetchCompleted(
   v8::Locker locker(isolate);
   v8::Isolate::Scope isolate_scope(isolate);
   v8::HandleScope handle_scope(isolate);
+  if (auto* state = ModuleLoaderStateFor(isolate);
+      state != nullptr && ShouldParkWalk(*state, *load)) {
+    state->parkedWalks.emplace_back([load, url, fetched, ticket]() {
+      AsyncGraphOnFetchCompleted(load, url, fetched, ticket);
+    });
+    return;
+  }
   std::unique_ptr<StreamedModuleCompile> streamed =
       TakeStreamedCompile(isolate, ticket.get());
   const bool streamedRan = streamed != nullptr && ticket->ran;
@@ -2140,6 +2291,7 @@ static void AsyncGraphOnFetchCompleted(
   v8::Context::Scope context_scope(context);
 
   load->pendingFetches--;
+  load->pendingHttpFetches--;
 
   const std::string key = CanonicalizeNormalizedHttpUrlKey(url);
   const bool isRoot = (key == load->rootKey);
@@ -2224,12 +2376,12 @@ static void AsyncGraphOnFetchCompleted(
   isolate->PerformMicrotaskCheckpoint();
 }
 
-// A local edge: read + compile + register it inline, then keep walking. No
-// thread hop — the bytes are already on disk, and a hop would only reorder
-// discovery. A compile failure is deliberately swallowed here: the walk is a
-// discovery optimization, and the resolver (or LoadESModule, for the root)
-// owns the error message for a module that will not compile. Leaving it
-// unregistered is exactly what makes those paths run and report.
+// A local edge below the off-thread thresholds (DispatchFileModuleJob): read +
+// compile + register it inline, then keep walking. A compile failure is
+// deliberately swallowed here: the walk is a discovery optimization, and the
+// resolver (or LoadESModule, for the root) owns the error message for a module
+// that will not compile. Leaving it unregistered is exactly what makes those
+// paths run and report.
 static void AsyncGraphCompileLocalModule(
     const std::shared_ptr<AsyncGraphLoad>& load, v8::Local<v8::Context> context,
     const ModuleResolution& resolution) {
@@ -2264,6 +2416,360 @@ static void AsyncGraphCompileLocalModule(
   IndexRegisteredModule(*moduleState, key, mod);
   load->compiledCount++;
   AsyncGraphWalkModuleRequests(load, context, mod, key);
+}
+
+// Pool thread, inside the gate. Reads the source, then consumes the code cache
+// or runs the streamed compile. Leaves `ran` false when neither happened, and
+// the isolate thread then compiles `body` itself.
+static void RunFileModuleJob(FileModuleJob& job) {
+  job.body = job.runtime->ReadFileText(job.path, job.readOk);
+  if (!job.readOk) {
+    return;
+  }
+  job.ascii = IsAscii(job.body);
+  FileModuleCompile& compile = *job.compile;
+  if (job.mode == FileModuleJob::Mode::kConsume) {
+    struct stat st;
+    job.cacheMatchesBody =
+        stat(job.path.c_str(), &st) == 0 && st.st_mtime == job.sourceModifiedTime;
+    if (!job.cacheMatchesBody) {
+      return;
+    }
+    int length = 0;
+    auto* data = static_cast<uint8_t*>(File::ReadBinary(job.cachePath, length));
+    if (data == nullptr) {
+      return;
+    }
+    auto cached = std::make_unique<v8::ScriptCompiler::CachedData>(
+        data, length, v8::ScriptCompiler::CachedData::BufferOwned);
+    compile.consumeTask.reset(
+        v8::ScriptCompiler::StartConsumingCodeCacheOnBackground(job.isolate, std::move(cached)));
+    if (compile.consumeTask != nullptr) {
+      compile.consumeTask->Run();
+      job.ran = true;
+    }
+    return;
+  }
+  // The stream skips a leading UTF-8 BOM that the full source string keeps,
+  // which would shift every position the finalized module reports.
+  if (compile.streamTask == nullptr || StartsWith(job.body, "\xEF\xBB\xBF")) {
+    return;
+  }
+  std::unique_ptr<uint8_t[]> chunk(new uint8_t[job.body.size()]);
+  memcpy(chunk.get(), job.body.data(), job.body.size());
+  compile.stream->Feed(std::move(chunk), job.body.size());
+  compile.streamTask->Run();
+  job.ran = true;
+}
+
+static void OnFileModuleJobCompleted(const std::shared_ptr<FileModuleJob>& job);
+
+// Whether a walk on the calling thread may wait for a file job. Without a loop
+// the completion could not be delivered, and the walk would wait for it
+// forever. Off the home thread (multithreaded JavaScript), a synchronous wait
+// would hold the Locker the loop needs to deliver it.
+static bool CanWaitForFileJobs(v8::Isolate* isolate) {
+  Runtime* runtime = Runtime::TryGetRuntime(isolate);
+  std::shared_ptr<EventLoop> loop = runtime != nullptr ? runtime->GetEventLoop() : nullptr;
+  return loop != nullptr && loop->IsOnHomeThread();
+}
+
+// Isolate thread. Starts loading the file module `resolution` names on the
+// StreamCompilePool and records the job under its key, or returns null when
+// the file is to be compiled inline: too small to be worth the hop, not an
+// .mjs file (other extensions go through the CommonJS reader), or no thread
+// available. Callers check CanWaitForFileJobs first.
+static std::shared_ptr<FileModuleJob> DispatchFileModuleJob(v8::Isolate* isolate,
+                                                            ModuleLoaderState& state,
+                                                            const ModuleResolution& resolution) {
+  const std::string& path = resolution.path;
+  if (!EndsWith(path, ".mjs")) {
+    return nullptr;
+  }
+  struct stat st;
+  if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+      static_cast<size_t>(st.st_size) < kStreamingCompileThresholdBytes) {
+    return nullptr;
+  }
+  const std::string cachePath = tns::ModuleInternal::FreshScriptCachePath(
+      path, tns::ModuleInternal::ScriptCacheKind::Module, st.st_mtime);
+  if (!cachePath.empty() &&
+      static_cast<size_t>(st.st_size) < kOffThreadCacheConsumeThresholdBytes) {
+    return nullptr;
+  }
+  Runtime* runtime = Runtime::TryGetRuntime(isolate);
+
+  auto job = std::make_shared<FileModuleJob>();
+  job->isolate = isolate;
+  job->runtime = runtime;
+  job->gate = state.streamGate;
+  job->signal = state.fileJobSignal;
+  job->path = path;
+  job->key = resolution.key;
+  job->query = resolution.query;
+  job->sourceModifiedTime = st.st_mtime;
+  job->cachePath = cachePath;
+
+  auto compile = std::make_unique<FileModuleCompile>();
+  if (!job->cachePath.empty()) {
+    job->mode = FileModuleJob::Mode::kConsume;
+  } else {
+    auto stream = std::make_unique<BodySourceStream>();
+    compile->stream = stream.get();
+    compile->source = std::make_unique<v8::ScriptCompiler::StreamedSource>(
+        std::move(stream), v8::ScriptCompiler::StreamedSource::UTF8);
+    // Streaming follows --lazy-streaming, not --lazy, so an app's --no-lazy has
+    // to be passed explicitly. Null when V8 declines to stream; the read still
+    // moves off-thread.
+    const auto options = g_eagerStreamedCompiles ? v8::ScriptCompiler::kEagerCompile
+                                                 : v8::ScriptCompiler::kNoCompileOptions;
+    compile->streamTask.reset(v8::ScriptCompiler::StartStreaming(isolate, compile->source.get(),
+                                                                 v8::ScriptType::kModule, options));
+  }
+  job->compile = compile.get();
+
+  if (!job->gate->TryEnter()) {
+    return nullptr;
+  }
+  job->id = state.nextFileJobId++;
+  state.fileCompiles.emplace(job->id, std::move(compile));
+  const bool posted = StreamCompilePool::Shared().Post([job]() mutable {
+    const std::shared_ptr<StreamCompileGate> gate = job->gate;
+    {
+      // Teardown waits on the gate and nothing else, so everything the job
+      // holds is released before Leave().
+      const std::shared_ptr<FileModuleJob> jobRef = std::move(job);
+      if (!gate->IsClosed()) {
+        RunFileModuleJob(*jobRef);
+        jobRef->ready.store(true, std::memory_order_release);
+        // Posted before Leave(): teardown stops the event loop only after the
+        // gate drains, so the isolate and its loop are still the job's own.
+        auto* platform = NativeScriptPlatform::Instance();
+        std::shared_ptr<EventLoop> loop =
+            platform != nullptr ? platform->LookupEventLoop(jobRef->isolate) : nullptr;
+        if (loop != nullptr) {
+          loop->PostV8Task(std::make_unique<FetchCompletionTask>(
+                               [jobRef]() { OnFileModuleJobCompleted(jobRef); }),
+                           /*nestable=*/true, /*delaySeconds=*/0);
+        }
+        jobRef->signal->Notify();
+      }
+    }
+    gate->Leave();
+  });
+  if (!posted) {
+    state.fileCompiles.erase(job->id);
+    job->gate->Leave();
+    return nullptr;
+  }
+  state.fileJobs[job->key] = job;
+  return job;
+}
+
+// Isolate thread, with the isolate entered and a HandleScope open; `job` has
+// finished on the pool (`ready`). Compiles and registers its module, unless
+// the key was invalidated meanwhile or something else registered it first.
+// A compile failure is swallowed like the inline walk's: the resolver (or
+// LoadESModule, for a root) compiles again and owns the error. Idempotent.
+static void FinalizeFileModuleJob(v8::Isolate* isolate, v8::Local<v8::Context> context,
+                                  ModuleLoaderState& state, FileModuleJob& job) {
+  if (job.finalized) {
+    return;
+  }
+  job.finalized = true;
+  std::unique_ptr<FileModuleCompile> compile;
+  auto compileIt = state.fileCompiles.find(job.id);
+  if (compileIt != state.fileCompiles.end()) {
+    compile = std::move(compileIt->second);
+    state.fileCompiles.erase(compileIt);
+  }
+  auto jobIt = state.fileJobs.find(job.key);
+  if (jobIt != state.fileJobs.end() && jobIt->second.get() == &job) {
+    state.fileJobs.erase(jobIt);
+  }
+  if (job.superseded || compile == nullptr || !job.readOk) {
+    return;
+  }
+  auto registered = state.registry.find(job.key);
+  if (registered != state.registry.end()) {
+    v8::Local<v8::Module> existing = registered->second.Get(isolate);
+    if (!existing.IsEmpty() && existing->GetStatus() != v8::Module::kErrored) {
+      return;
+    }
+  }
+
+  v8::TryCatch tc(isolate);
+  const std::string url = ReportedModuleUrl(job.path + job.query);
+  v8::Local<v8::String> urlString;
+  if (!v8::String::NewFromUtf8(isolate, url.c_str(), v8::NewStringType::kNormal)
+           .ToLocal(&urlString)) {
+    return;
+  }
+  v8::ScriptOrigin origin(urlString, 0, 0, false, -1, v8::Local<v8::Value>(), false, false, true);
+  v8::Local<v8::String> sourceText;
+  if (job.ascii) {
+    auto* resource = new OwnedAsciiSource(std::move(job.body), isolate);
+    if (!v8::String::NewExternalOneByte(isolate, resource).ToLocal(&sourceText)) {
+      delete resource;
+      return;
+    }
+    resource->Charge();
+  } else {
+    sourceText = ArgConverter::ConvertToV8String(isolate, job.body);
+    job.body = std::string();
+  }
+
+  v8::Local<v8::Module> mod;
+  bool compiled = false;
+  bool cacheConsumed = false;
+  if (job.ran && job.mode == FileModuleJob::Mode::kStream) {
+    compiled = v8::ScriptCompiler::CompileModule(context, compile->source.get(), sourceText, origin)
+                   .ToLocal(&mod);
+  } else if (job.ran && job.mode == FileModuleJob::Mode::kConsume) {
+    // V8 records the verdict in the Source's CachedData, so one is required
+    // even though the task carries the bytes. A rejected cache falls back to a
+    // full compile inside this call.
+    v8::ScriptCompiler::Source source(sourceText, origin, new v8::ScriptCompiler::CachedData(),
+                                      compile->consumeTask.release());
+    compiled =
+        v8::ScriptCompiler::CompileModule(isolate, &source, v8::ScriptCompiler::kConsumeCodeCache)
+            .ToLocal(&mod);
+    cacheConsumed = compiled && !source.GetCachedData()->rejected;
+  } else {
+    // A consume that did not run on the pool (no task from V8, or the read
+    // failed there) still uses the fresh cache instead of recreating it.
+    v8::ScriptCompiler::CachedData* cached = nullptr;
+    if (job.mode == FileModuleJob::Mode::kConsume && job.cacheMatchesBody) {
+      int length = 0;
+      auto* data = static_cast<uint8_t*>(File::ReadBinary(job.cachePath, length));
+      if (data != nullptr) {
+        cached = new v8::ScriptCompiler::CachedData(
+            data, length, v8::ScriptCompiler::CachedData::BufferOwned);
+      }
+    }
+    // Owns `cached`.
+    v8::ScriptCompiler::Source source(sourceText, origin, cached);
+    compiled = v8::ScriptCompiler::CompileModule(isolate, &source,
+                                                 cached != nullptr
+                                                     ? v8::ScriptCompiler::kConsumeCodeCache
+                                                     : v8::ScriptCompiler::kNoCompileOptions)
+                   .ToLocal(&mod);
+    cacheConsumed = compiled && cached != nullptr && !cached->rejected;
+  }
+  if (!compiled) {
+    TNS_DEBUG(Esm, "[graph][file-job-compile-fail] %s %s (left to the resolver)",
+              job.path.c_str(), DescribeCaughtError(isolate, context, tc).c_str());
+    return;
+  }
+  UnindexRegistryKey(state, isolate, job.key);
+  state.registry[job.key].Reset(isolate, mod);
+  IndexRegisteredModule(state, job.key, mod);
+  if (!cacheConsumed) {
+    tns::ModuleInternal::QueueScriptCache(isolate, mod->GetUnboundModuleScript(), job.path,
+                                          job.sourceModifiedTime);
+  }
+}
+
+// Isolate thread, isolate entered: the file module `key` that `load` waited
+// on has been finalized. Continues the walk through it.
+static void ContinueWalkAfterFileJob(v8::Isolate* isolate,
+                                     const std::shared_ptr<AsyncGraphLoad>& load,
+                                     const std::string& key) {
+  if (load->dead.load(std::memory_order_acquire) || load->completed) {
+    return;
+  }
+  auto* state = ModuleLoaderStateFor(isolate);
+  if (state == nullptr) {
+    return;
+  }
+  v8::HandleScope handle_scope(isolate);
+  v8::Local<v8::Context> context = load->context.Get(isolate);
+  if (context.IsEmpty()) {
+    return;
+  }
+  v8::Context::Scope context_scope(context);
+  load->pendingFetches--;
+  if (!load->failed) {
+    auto registered = state->registry.find(key);
+    v8::Local<v8::Module> mod;
+    if (registered != state->registry.end()) {
+      mod = registered->second.Get(isolate);
+    }
+    // Anything past kUninstantiated was linked by someone else, with its
+    // closure already resolved.
+    if (!mod.IsEmpty() && mod->GetStatus() == v8::Module::kUninstantiated) {
+      load->compiledCount++;
+      AsyncGraphWalkModuleRequests(load, context, mod, key);
+    }
+  }
+  AsyncGraphMaybeComplete(load, context);
+}
+
+// Isolate thread, from the event loop or a synchronous wait's pump: the job's
+// pool work is done. Finalizes it, then continues every walk waiting on it.
+static void OnFileModuleJobCompleted(const std::shared_ptr<FileModuleJob>& job) {
+  v8::Isolate* isolate = job->isolate;
+  Runtime* runtime = Runtime::TryGetRuntime(isolate);
+  if (runtime == nullptr) {
+    return;
+  }
+  v8::Locker locker(isolate);
+  v8::Isolate::Scope isolate_scope(isolate);
+  v8::HandleScope handle_scope(isolate);
+  auto* state = ModuleLoaderStateFor(isolate);
+  // The gate tells this isolate's loader from a later one at the same address.
+  if (state == nullptr || state->streamGate != job->gate) {
+    return;
+  }
+  v8::Local<v8::Context> context = runtime->GetContext();
+  if (context.IsEmpty()) {
+    return;
+  }
+  v8::Context::Scope context_scope(context);
+  FinalizeFileModuleJob(isolate, context, *state, *job);
+
+  std::vector<std::shared_ptr<AsyncGraphLoad>> waiters = std::move(job->waiters);
+  job->waiters.clear();
+  for (const std::shared_ptr<AsyncGraphLoad>& load : waiters) {
+    if (ShouldParkWalk(*state, *load)) {
+      state->parkedWalks.emplace_back(
+          [isolate, load, key = job->key]() { ContinueWalkAfterFileJob(isolate, load, key); });
+      continue;
+    }
+    ContinueWalkAfterFileJob(isolate, load, job->key);
+  }
+}
+
+// Isolate thread, as the outermost SyncModuleLoadScope exits: hands the walks
+// parked during it back to the event loop, as nestable tasks like the
+// completions they were parked from.
+static void ReleaseParkedWalks(v8::Isolate* isolate, ModuleLoaderState& state) {
+  if (state.parkedWalks.empty()) {
+    return;
+  }
+  auto* platform = NativeScriptPlatform::Instance();
+  std::shared_ptr<EventLoop> loop =
+      platform != nullptr ? platform->LookupEventLoop(isolate) : nullptr;
+  std::vector<std::function<void()>> parked = std::move(state.parkedWalks);
+  state.parkedWalks.clear();
+  if (loop == nullptr) {
+    return;
+  }
+  for (std::function<void()>& walk : parked) {
+    loop->PostV8Task(std::make_unique<FetchCompletionTask>([isolate, walk = std::move(walk)]() {
+                       auto* current = ModuleLoaderStateFor(isolate);
+                       if (current == nullptr) {
+                         return;
+                       }
+                       // A scope opened since started after every parked walk.
+                       if (current->syncLoadDepth > 0) {
+                         current->parkedWalks.push_back(walk);
+                         return;
+                       }
+                       walk();
+                     }),
+                     /*nestable=*/true, /*delaySeconds=*/0);
+  }
 }
 
 // Enqueue one resolved edge into the walk frontier. JS thread only.
@@ -2301,6 +2807,20 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
     // JSON carries no module requests, and it compiles through a different
     // path; there is nothing for the walk to discover in it.
     if (EndsWith(target, ".json")) return;
+    // Off the home thread an in-flight job is not waited for either: the
+    // inline compile registers first, and the job's finalize then defers to it.
+    std::shared_ptr<FileModuleJob> job;
+    if (CanWaitForFileJobs(isolate)) {
+      auto jobIt = moduleState->fileJobs.find(key);
+      job = jobIt != moduleState->fileJobs.end()
+                ? jobIt->second
+                : DispatchFileModuleJob(isolate, *moduleState, resolution);
+    }
+    if (job != nullptr) {
+      load->pendingFetches++;
+      job->waiters.push_back(load);
+      return;
+    }
     v8::Local<v8::Context> context = load->context.Get(isolate);
     if (!context.IsEmpty()) {
       AsyncGraphCompileLocalModule(load, context, resolution);
@@ -2309,6 +2829,7 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
   }
 
   load->pendingFetches++;
+  load->pendingHttpFetches++;
   std::shared_ptr<AsyncGraphLoad> loadRef = load;
   const std::string url = target;
   std::shared_ptr<StreamTicket> ticket = BeginStreamedCompile(isolate, *moduleState);
@@ -2366,7 +2887,7 @@ static ModuleResolution ResolutionForRoot(const std::string& root) {
   return resolution;
 }
 
-void StartModuleGraphLoad(
+static std::shared_ptr<AsyncGraphLoad> BeginModuleGraphLoad(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
     const std::string& root, ModuleFetchDeadline fetchDeadline,
     std::function<void(bool ok, const std::string& errorMessage,
@@ -2375,6 +2896,9 @@ void StartModuleGraphLoad(
   const ModuleResolution rootResolution = ResolutionForRoot(root);
   auto load = std::make_shared<AsyncGraphLoad>();
   load->isolate = isolate;
+  if (auto* state = ModuleLoaderStateFor(isolate)) {
+    load->seq = state->nextWalkSeq++;
+  }
   load->context.Reset(isolate, context);
   load->rootKey = rootResolution.kind == ModuleResolution::Kind::kHttp
                       ? CanonicalizeNormalizedHttpUrlKey(rootResolution.url)
@@ -2393,9 +2917,35 @@ void StartModuleGraphLoad(
   if (rootResolution.kind != ModuleResolution::Kind::kUnresolved) {
     AsyncGraphEnqueue(load, rootResolution);
   }
-  // Nothing left pending (a disk-only graph finishes entirely here): complete
-  // inline, so the pumped runner below never enters its wait loop.
+  // Nothing left pending (a graph of small local files finishes entirely
+  // here): complete inline, so the pumped runner below never enters its wait
+  // loop.
   AsyncGraphMaybeComplete(load, context);
+  return load;
+}
+
+void StartModuleGraphLoad(
+    v8::Isolate* isolate, v8::Local<v8::Context> context,
+    const std::string& root, ModuleFetchDeadline fetchDeadline,
+    std::function<void(bool ok, const std::string& errorMessage,
+                       v8::Local<v8::Context> context)>
+        onComplete) {
+  BeginModuleGraphLoad(isolate, context, root, fetchDeadline, std::move(onComplete));
+}
+
+SyncModuleLoadScope::SyncModuleLoadScope(v8::Isolate* isolate) : isolate_(isolate) {
+  if (auto* state = ModuleLoaderStateFor(isolate)) {
+    if (state->syncLoadDepth++ == 0) {
+      state->parkWalksBefore = state->nextWalkSeq;
+    }
+  }
+}
+
+SyncModuleLoadScope::~SyncModuleLoadScope() {
+  auto* state = ModuleLoaderStateFor(isolate_);
+  if (state != nullptr && --state->syncLoadDepth == 0) {
+    ReleaseParkedWalks(isolate_, *state);
+  }
 }
 
 bool RunModuleGraphLoadPumped(v8::Isolate* isolate,
@@ -2409,28 +2959,54 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate,
       std::chrono::duration_cast<std::chrono::steady_clock::duration>(
           std::chrono::duration<double>(timeoutSeconds));
   auto done = std::make_shared<bool>(false);
-  StartModuleGraphLoad(isolate, context, root, deadline,
-                       [done](bool /*ok*/, const std::string& /*errorMessage*/,
-                              v8::Local<v8::Context>) { *done = true; });
+  SyncModuleLoadScope syncLoad(isolate);
+  const std::shared_ptr<AsyncGraphLoad> load =
+      BeginModuleGraphLoad(isolate, context, root, deadline,
+                           [done](bool /*ok*/, const std::string& /*errorMessage*/,
+                                  v8::Local<v8::Context>) { *done = true; });
+  auto* moduleState = ModuleLoaderStateFor(isolate);
+  const std::shared_ptr<FileJobSignal> fileJobSignal =
+      moduleState != nullptr ? moduleState->fileJobSignal : nullptr;
 
-  // Fetch completions are nestable v8 foreground tasks on the isolate's event
-  // loop, which the pump drains directly. A graph with no HTTP edges is
-  // already done here, so the pump never runs. The walk always takes the
-  // looper-equivalent drain — it stands where iOS pumps its runloop, so a
+  // Completions are nestable v8 foreground tasks on the isolate's event loop,
+  // which the pumps drain directly. A graph of small local files is already
+  // done here, so no pump runs. With an HTTP fetch outstanding the walk takes
+  // the looper-equivalent drain — it stands where iOS pumps its runloop, so a
   // fetch that needs a timer or a worker reply to complete still progresses.
+  // While only background file loads are outstanding it sleeps on their
+  // signal instead, which keeps timers, promise jobs and other event-loop
+  // work out of a synchronous require(). A landed file can reveal HTTP edges,
+  // so the mode is chosen again each time the other one settles.
   Runtime* runtime = Runtime::TryGetRuntime(isolate);
   std::shared_ptr<EventLoop> eventLoop =
       runtime != nullptr ? runtime->GetEventLoop() : nullptr;
-  if (!*done && eventLoop != nullptr) {
+  while (!*done && eventLoop != nullptr) {
     const double remainingSeconds =
         std::chrono::duration<double>(deadline - std::chrono::steady_clock::now()).count();
-    if (eventLoop->PumpUntil(remainingSeconds, [&]() { return *done; },
-                             /*drainLooperWork=*/true) ==
-        EventLoop::PumpResult::kTerminated) {
+    EventLoop::PumpResult result;
+    if (load->pendingHttpFetches > 0 || fileJobSignal == nullptr) {
+      result = eventLoop->PumpUntil(
+          remainingSeconds, [&]() { return *done || load->pendingHttpFetches == 0; },
+          /*drainLooperWork=*/true);
+    } else {
+      // Taken before each drain, so a completion posted while the pump drains
+      // ends the next wait at once.
+      uint64_t seen = fileJobSignal->Generation();
+      result = eventLoop->PumpNestableV8TasksUntil(
+          remainingSeconds, [&]() { return *done || load->pendingHttpFetches > 0; },
+          [&fileJobSignal, &seen](int timeoutMs) {
+            fileJobSignal->WaitForChange(seen, std::chrono::milliseconds(timeoutMs));
+            seen = fileJobSignal->Generation();
+          });
+    }
+    if (result == EventLoop::PumpResult::kTerminated) {
       // terminating isolate or stopped loop: nothing can complete the walk,
       // and the sync takeover below must not start a blocking fetch
       TNS_DEBUG(Esm, "[graph][pumped][terminated] root=%s", root.c_str());
       return *done;
+    }
+    if (result == EventLoop::PumpResult::kDeadline) {
+      break;
     }
   }
   if (!*done) {
@@ -2469,6 +3045,14 @@ void RemoveModuleFromRegistry(v8::Isolate* isolate,
   if (moduleState == nullptr) return;
   auto& registry = moduleState->registry;
   const std::string registryKey = CanonicalizeRegistryKey(canonicalPath);
+
+  // A load in flight read the file before this invalidation; its result must
+  // not be registered once it lands.
+  auto jobIt = moduleState->fileJobs.find(registryKey);
+  if (jobIt != moduleState->fileJobs.end()) {
+    jobIt->second->superseded = true;
+    moduleState->fileJobs.erase(jobIt);
+  }
 
   const LoaderVocabulary& vocabulary = moduleState->vocabulary;
   auto classify = [&vocabulary](const std::string& s) -> const char* {
@@ -2952,6 +3536,25 @@ static v8::MaybeLocal<v8::Module> LoadResolvedModule(
     RemoveModuleFromRegistry(isolate, registryKey);
   }
 
+  // A background load of this module that has finished is finalized here.
+  // One still running is not waited for: this may be V8's resolve callback,
+  // which cannot pump the loop, and a compile on the pool can block on a GC
+  // only this thread performs. The module is compiled inline instead, and the
+  // job's result is dropped in favor of this registration when it lands.
+  auto jobIt = moduleState->fileJobs.find(registryKey);
+  if (jobIt != moduleState->fileJobs.end() &&
+      jobIt->second->ready.load(std::memory_order_acquire)) {
+    const std::shared_ptr<FileModuleJob> job = jobIt->second;
+    FinalizeFileModuleJob(isolate, context, *moduleState, *job);
+    auto finalized = registry.find(registryKey);
+    if (finalized != registry.end()) {
+      v8::Local<v8::Module> mod = finalized->second.Get(isolate);
+      if (!mod.IsEmpty() && mod->GetStatus() != v8::Module::kErrored) {
+        return v8::MaybeLocal<v8::Module>(mod);
+      }
+    }
+  }
+
   // Compile + register only — never instantiate or evaluate here. V8 is
   // instantiating the importer and continues the graph walk by resolving this
   // module's own requests next; evaluating inside the resolver would run
@@ -3119,6 +3722,201 @@ static void FinishHttpDynamicImport(v8::Isolate* isolate,
                 isolate, "HTTP fetch/compile failed: " + requestUrl));
   tcLoad.Reset();
   RejectHttpDynamicWaiters(isolate, context, key, reason);
+}
+
+// Links and evaluates the module `resolution` names for an import() and
+// settles `resolver` with the outcome. For a file module this runs once its
+// graph walk has ended; the walk leaves JSON, and any module it could not
+// compile, to the load below, which also replaces an errored registry entry,
+// and a compile failure is what the promise rejects with.
+static void SettleDynamicImport(v8::Isolate* isolate, v8::Local<v8::Context> context,
+                                const ModuleResolution& resolution,
+                                v8::Local<v8::Promise::Resolver> resolver,
+                                const std::string& rawSpec,
+                                const std::string& normalizedSpec) {
+  v8::HandleScope handleScope(isolate);
+  try {
+    v8::TryCatch resolveTc(isolate);
+    v8::MaybeLocal<v8::Module> maybeModule =
+        LoadResolvedModule(isolate, context, resolution);
+    TNS_DEBUG(Esm, "[dyn-import][resolver-call] raw=%s resolved=%s",
+                   rawSpec.c_str(), normalizedSpec.c_str());
+    if (maybeModule.IsEmpty()) {
+      if (resolveTc.HasCaught()) {
+        v8::Local<v8::Value> resolveError = resolveTc.Exception();
+        resolveTc.Reset();
+        resolver->Reject(context, resolveError).FromMaybe(false);
+        return;
+      } else {
+        std::string msg = "Module resolution failed for dynamic import: ";
+        msg += normalizedSpec.empty() ? "<empty>" : normalizedSpec;
+        resolver
+            ->Reject(context, v8::Exception::Error(
+                                  ArgConverter::ConvertToV8String(isolate, msg)))
+            .FromMaybe(false);
+        return;
+      }
+    }
+
+    v8::Local<v8::Module> module = maybeModule.ToLocalChecked();
+
+    if (module->GetStatus() == v8::Module::kUninstantiated) {
+      v8::TryCatch ictc(isolate);
+      if (!module->InstantiateModule(context, &ResolveModuleCallback)
+               .FromMaybe(false)) {
+        TNS_DEBUG(Esm, "[dyn-import] instantiate failed %s",
+                       normalizedSpec.c_str());
+        std::string msg =
+            std::string("Failed to instantiate module: ") + normalizedSpec;
+        if (ictc.HasCaught()) {
+          std::string exStr = ArgConverter::ToString(isolate, ictc.Exception());
+          if (!exStr.empty()) {
+            msg.append(" — ");
+            msg.append(exStr);
+          }
+        }
+        ictc.Reset();
+        resolver
+            ->Reject(context, v8::Exception::Error(
+                                  ArgConverter::ConvertToV8String(isolate, msg)))
+            .FromMaybe(false);
+        return;
+      }
+    }
+
+    // Evaluate() even when V8 reports kEvaluated: a module whose top-level
+    // await is still pending reports that too, and Evaluate() hands back its
+    // existing top-level capability, so this import settles with the
+    // in-flight evaluation rather than ahead of it.
+    {
+      v8::Local<v8::Value> evalResult;
+      if (!module->Evaluate(context).ToLocal(&evalResult)) {
+        TNS_DEBUG(Esm, "[dyn-import] evaluation failed %s",
+                       normalizedSpec.c_str());
+        v8::Local<v8::Value> ex = BuildModuleFailureReason(
+            isolate, resolveTc, "Evaluation failed for module", normalizedSpec);
+        resolveTc.Reset();
+        resolver->Reject(context, ex).FromMaybe(false);
+        return;
+      }
+      if (!evalResult.IsEmpty() && evalResult->IsPromise()) {
+        v8::Local<v8::Promise> p = evalResult.As<v8::Promise>();
+        struct DynEvalData {
+          v8::Global<v8::Context> ctx;
+          v8::Global<v8::Module> mod;
+          v8::Global<v8::Promise::Resolver> res;
+        };
+        auto* d = new DynEvalData{
+            v8::Global<v8::Context>(isolate, context),
+            v8::Global<v8::Module>(isolate, module),
+            v8::Global<v8::Promise::Resolver>(isolate, resolver)};
+        auto onFulfilled = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+          v8::Isolate* iso = info.GetIsolate();
+          v8::HandleScope hs(iso);
+          if (!info.Data()->IsExternal()) return;
+          auto* d = static_cast<DynEvalData*>(
+              info.Data().As<v8::External>()->Value(
+                  v8::kExternalPointerTypeTagDefault));
+          v8::Local<v8::Context> ctx = d->ctx.Get(iso);
+          v8::Local<v8::Module> modLocal = d->mod.Get(iso);
+          v8::Local<v8::Promise::Resolver> res = d->res.Get(iso);
+          TNS_DEBUG(Esm, "[dyn-import][tla] fulfilled, resolving namespace");
+          if (!res.IsEmpty())
+            res->Resolve(ctx, modLocal->GetModuleNamespace()).FromMaybe(false);
+          delete d;
+        };
+        auto onRejected = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+          v8::Isolate* iso = info.GetIsolate();
+          v8::HandleScope hs(iso);
+          if (!info.Data()->IsExternal()) return;
+          auto* d = static_cast<DynEvalData*>(
+              info.Data().As<v8::External>()->Value(
+                  v8::kExternalPointerTypeTagDefault));
+          v8::Local<v8::Context> ctx = d->ctx.Get(iso);
+          v8::Local<v8::Promise::Resolver> res = d->res.Get(iso);
+          v8::Local<v8::Value> reason =
+              (info.Length() > 0)
+                  ? info[0]
+                  : v8::Exception::Error(ArgConverter::ConvertToV8String(
+                        iso, "Evaluation failed (TLA)"));
+          if (LogCategoryEnabled(LogCategory::Esm)) {
+            v8::String::Utf8Value r(iso, reason);
+            if (*r) {
+              TNS_DEBUG(Esm, "[dyn-import][tla] rejected: %s", *r);
+            }
+          }
+          if (!res.IsEmpty()) res->Reject(ctx, reason).FromMaybe(false);
+          delete d;
+        };
+        v8::Local<v8::FunctionTemplate> fulfillTpl = v8::FunctionTemplate::New(
+            isolate, onFulfilled,
+            v8::External::New(isolate, d, v8::kExternalPointerTypeTagDefault));
+        v8::Local<v8::Function> fulfill =
+            fulfillTpl->GetFunction(context).ToLocalChecked();
+        v8::Local<v8::FunctionTemplate> rejectTpl = v8::FunctionTemplate::New(
+            isolate, onRejected,
+            v8::External::New(isolate, d, v8::kExternalPointerTypeTagDefault));
+        v8::Local<v8::Function> reject =
+            rejectTpl->GetFunction(context).ToLocalChecked();
+        p->Then(context, fulfill, reject).FromMaybe(v8::Local<v8::Promise>());
+        return;
+      }
+    }
+
+    // Final verify before resolving for non-HTTP paths.
+    v8::Local<v8::Value> nsFinal = module->GetModuleNamespace();
+    if (nsFinal->IsObject()) {
+      v8::Local<v8::Object> o = nsFinal.As<v8::Object>();
+      v8::TryCatch tc3(isolate);
+      v8::Local<v8::Value> defVal;
+      if (!o->Get(context, ArgConverter::ConvertToV8String(isolate, "default"))
+               .ToLocal(&defVal)) {
+        TNS_DEBUG(Esm,
+               "[dyn-import][verify] ns.default threw after eval (generic) %s",
+               normalizedSpec.c_str());
+        v8::Local<v8::Value> tdzError =
+            tc3.HasCaught()
+                ? tc3.Exception()
+                : v8::Exception::Error(ArgConverter::ConvertToV8String(
+                      isolate, "TDZ on default after eval (generic)"));
+        tc3.Reset();
+        resolver->Reject(context, tdzError).FromMaybe(false);
+        return;
+      }
+    }
+    {
+      // Resolving reads `then` off the namespace; a module exporting `then`
+      // can make that read throw (TDZ in a cycle) — that is the importer's
+      // rejection, never a CHECK.
+      v8::TryCatch tcResolve(isolate);
+      if (resolver->Resolve(context, module->GetModuleNamespace()).IsNothing()) {
+        v8::Local<v8::Value> reason =
+            tcResolve.HasCaught()
+                ? tcResolve.Exception()
+                : v8::Exception::Error(ArgConverter::ConvertToV8String(
+                      isolate,
+                      "Cannot resolve the namespace of " + normalizedSpec));
+        tcResolve.Reset();
+        resolver->Reject(context, reason).FromMaybe(false);
+        return;
+      }
+    }
+    TNS_DEBUG(Esm, "[dyn-import] resolved %s", normalizedSpec.c_str());
+  } catch (NativeScriptException& ex) {
+    TNS_DEBUG(Esm, "[dyn-import] native failed %s", normalizedSpec.c_str());
+    // The failure is delivered through the promise, so it must not also be
+    // left pending on the isolate: the exception is caught back out of
+    // ReThrowToV8 and becomes the rejection reason instead.
+    v8::TryCatch nativeTc(isolate);
+    ex.ReThrowToV8();
+    v8::Local<v8::Value> error =
+        nativeTc.HasCaught()
+            ? nativeTc.Exception()
+            : v8::Exception::Error(ArgConverter::ConvertToV8String(
+                  isolate, "Native error during dynamic import"));
+    nativeTc.Reset();
+    resolver->Reject(context, error).FromMaybe(false);
+  }
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -3821,182 +4619,51 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
     }
 
     // ── Local path ──
-    // Discovery pre-pass, the same one the static path runs: a local graph can
-    // reach HTTP edges, and without the walk those meet the resolver cold and
-    // fetch serially, one blocking round trip each. A graph with no HTTP edges
-    // settles inside the call, so a local-only dynamic import is unchanged —
-    // it neither waits nor touches the looper.
+    // A file module goes through the discovery pre-pass, the same one the
+    // static path runs: it loads modules of kStreamingCompileThresholdBytes or
+    // more off-thread, and reaches the HTTP edges a local graph can have, which
+    // would otherwise meet the resolver cold and fetch serially. A graph of
+    // small local files settles inside this call, and the import is linked and
+    // evaluated before it returns; otherwise that happens on the event loop
+    // once the walk ends.
     if (dynamicResolution.kind == ModuleResolution::Kind::kFile) {
-      RunModuleGraphLoadPumped(isolate, context, dynamicResolution.key,
-                               kModuleEvaluateDeadlineSeconds);
-    }
-
-    v8::TryCatch resolveTc(isolate);
-    v8::MaybeLocal<v8::Module> maybeModule =
-        LoadResolvedModule(isolate, context, dynamicResolution);
-    TNS_DEBUG(Esm, "[dyn-import][resolver-call] raw=%s resolved=%s",
-                   rawSpec.c_str(), normalizedSpec.c_str());
-    if (maybeModule.IsEmpty()) {
-      if (resolveTc.HasCaught()) {
-        v8::Local<v8::Value> resolveError = resolveTc.Exception();
-        resolveTc.Reset();
-        resolver->Reject(context, resolveError).FromMaybe(false);
-        return scope.Escape(resolver->GetPromise());
-      } else {
-        std::string msg = "Module resolution failed for dynamic import: ";
-        msg += normalizedSpec.empty() ? "<empty>" : normalizedSpec;
-        resolver
-            ->Reject(context, v8::Exception::Error(
-                                  ArgConverter::ConvertToV8String(isolate, msg)))
-            .FromMaybe(false);
-        return scope.Escape(resolver->GetPromise());
-      }
-    }
-
-    v8::Local<v8::Module> module = maybeModule.ToLocalChecked();
-
-    if (module->GetStatus() == v8::Module::kUninstantiated) {
-      v8::TryCatch ictc(isolate);
-      if (!module->InstantiateModule(context, &ResolveModuleCallback)
-               .FromMaybe(false)) {
-        TNS_DEBUG(Esm, "[dyn-import] instantiate failed %s",
-                       normalizedSpec.c_str());
-        std::string msg =
-            std::string("Failed to instantiate module: ") + normalizedSpec;
-        if (ictc.HasCaught()) {
-          std::string exStr = ArgConverter::ToString(isolate, ictc.Exception());
-          if (!exStr.empty()) {
-            msg.append(" — ");
-            msg.append(exStr);
-          }
-        }
-        ictc.Reset();
-        resolver
-            ->Reject(context, v8::Exception::Error(
-                                  ArgConverter::ConvertToV8String(isolate, msg)))
-            .FromMaybe(false);
-        return scope.Escape(resolver->GetPromise());
-      }
-    }
-
-    // A kEvaluating module (TLA in flight, or a cycle re-entry) falls through
-    // deliberately: Evaluate() on an already-evaluating module returns its
-    // existing top-level capability promise, so the TLA chain below coalesces
-    // this import with the in-flight evaluation.
-    if (module->GetStatus() != v8::Module::kEvaluated) {
-      v8::Local<v8::Value> evalResult;
-      if (!module->Evaluate(context).ToLocal(&evalResult)) {
-        TNS_DEBUG(Esm, "[dyn-import] evaluation failed %s",
-                       normalizedSpec.c_str());
-        v8::Local<v8::Value> ex = BuildModuleFailureReason(
-            isolate, resolveTc, "Evaluation failed for module", normalizedSpec);
-        resolveTc.Reset();
-        resolver->Reject(context, ex).FromMaybe(false);
-        return scope.Escape(resolver->GetPromise());
-      }
-      if (!evalResult.IsEmpty() && evalResult->IsPromise()) {
-        v8::Local<v8::Promise> p = evalResult.As<v8::Promise>();
-        struct DynEvalData {
-          v8::Global<v8::Context> ctx;
-          v8::Global<v8::Module> mod;
-          v8::Global<v8::Promise::Resolver> res;
-        };
-        auto* d = new DynEvalData{
-            v8::Global<v8::Context>(isolate, context),
-            v8::Global<v8::Module>(isolate, module),
-            v8::Global<v8::Promise::Resolver>(isolate, resolver)};
-        auto onFulfilled = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
-          v8::Isolate* iso = info.GetIsolate();
-          v8::HandleScope hs(iso);
-          if (!info.Data()->IsExternal()) return;
-          auto* d = static_cast<DynEvalData*>(
-              info.Data().As<v8::External>()->Value(
-                  v8::kExternalPointerTypeTagDefault));
-          v8::Local<v8::Context> ctx = d->ctx.Get(iso);
-          v8::Local<v8::Module> modLocal = d->mod.Get(iso);
-          v8::Local<v8::Promise::Resolver> res = d->res.Get(iso);
-          TNS_DEBUG(Esm, "[dyn-import][tla] fulfilled, resolving namespace");
-          if (!res.IsEmpty())
-            res->Resolve(ctx, modLocal->GetModuleNamespace()).FromMaybe(false);
-          delete d;
-        };
-        auto onRejected = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
-          v8::Isolate* iso = info.GetIsolate();
-          v8::HandleScope hs(iso);
-          if (!info.Data()->IsExternal()) return;
-          auto* d = static_cast<DynEvalData*>(
-              info.Data().As<v8::External>()->Value(
-                  v8::kExternalPointerTypeTagDefault));
-          v8::Local<v8::Context> ctx = d->ctx.Get(iso);
-          v8::Local<v8::Promise::Resolver> res = d->res.Get(iso);
-          v8::Local<v8::Value> reason =
-              (info.Length() > 0)
-                  ? info[0]
-                  : v8::Exception::Error(ArgConverter::ConvertToV8String(
-                        iso, "Evaluation failed (TLA)"));
-          if (LogCategoryEnabled(LogCategory::Esm)) {
-            v8::String::Utf8Value r(iso, reason);
-            if (*r) {
-              TNS_DEBUG(Esm, "[dyn-import][tla] rejected: %s", *r);
+      const uint64_t importId = moduleState->nextFileDynamicImportId++;
+      moduleState->fileDynamicImports[importId].Reset(isolate, resolver);
+      const auto deadline =
+          std::chrono::steady_clock::now() +
+          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+              std::chrono::duration<double>(kModuleEvaluateDeadlineSeconds));
+      StartModuleGraphLoad(
+          isolate, context, dynamicResolution.key, deadline,
+          [isolate, importId, dynamicResolution, rawSpec, normalizedSpec](
+              bool ok, const std::string& errorMessage,
+              v8::Local<v8::Context> completionContext) {
+            auto* state = ModuleLoaderStateFor(isolate);
+            if (state == nullptr) {
+              return;
             }
-          }
-          if (!res.IsEmpty()) res->Reject(ctx, reason).FromMaybe(false);
-          delete d;
-        };
-        v8::Local<v8::FunctionTemplate> fulfillTpl = v8::FunctionTemplate::New(
-            isolate, onFulfilled,
-            v8::External::New(isolate, d, v8::kExternalPointerTypeTagDefault));
-        v8::Local<v8::Function> fulfill =
-            fulfillTpl->GetFunction(context).ToLocalChecked();
-        v8::Local<v8::FunctionTemplate> rejectTpl = v8::FunctionTemplate::New(
-            isolate, onRejected,
-            v8::External::New(isolate, d, v8::kExternalPointerTypeTagDefault));
-        v8::Local<v8::Function> reject =
-            rejectTpl->GetFunction(context).ToLocalChecked();
-        p->Then(context, fulfill, reject).FromMaybe(v8::Local<v8::Promise>());
-        return scope.Escape(resolver->GetPromise());
-      }
+            auto pending = state->fileDynamicImports.find(importId);
+            if (pending == state->fileDynamicImports.end()) {
+              return;
+            }
+            v8::HandleScope handleScope(isolate);
+            v8::Local<v8::Promise::Resolver> pendingResolver = pending->second.Get(isolate);
+            state->fileDynamicImports.erase(pending);
+            if (!ok) {
+              pendingResolver
+                  ->Reject(completionContext,
+                           v8::Exception::Error(
+                               ArgConverter::ConvertToV8String(isolate, errorMessage)))
+                  .FromMaybe(false);
+              return;
+            }
+            SettleDynamicImport(isolate, completionContext, dynamicResolution, pendingResolver,
+                                rawSpec, normalizedSpec);
+          });
+      return scope.Escape(resolver->GetPromise());
     }
 
-    // Final verify before resolving for non-HTTP paths.
-    v8::Local<v8::Value> nsFinal = module->GetModuleNamespace();
-    if (nsFinal->IsObject()) {
-      v8::Local<v8::Object> o = nsFinal.As<v8::Object>();
-      v8::TryCatch tc3(isolate);
-      v8::Local<v8::Value> defVal;
-      if (!o->Get(context, ArgConverter::ConvertToV8String(isolate, "default"))
-               .ToLocal(&defVal)) {
-        TNS_DEBUG(Esm,
-               "[dyn-import][verify] ns.default threw after eval (generic) %s",
-               normalizedSpec.c_str());
-        v8::Local<v8::Value> tdzError =
-            tc3.HasCaught()
-                ? tc3.Exception()
-                : v8::Exception::Error(ArgConverter::ConvertToV8String(
-                      isolate, "TDZ on default after eval (generic)"));
-        tc3.Reset();
-        resolver->Reject(context, tdzError).FromMaybe(false);
-        return scope.Escape(resolver->GetPromise());
-      }
-    }
-    {
-      // Resolving reads `then` off the namespace; a module exporting `then`
-      // can make that read throw (TDZ in a cycle) — that is the importer's
-      // rejection, never a CHECK.
-      v8::TryCatch tcResolve(isolate);
-      if (resolver->Resolve(context, module->GetModuleNamespace()).IsNothing()) {
-        v8::Local<v8::Value> reason =
-            tcResolve.HasCaught()
-                ? tcResolve.Exception()
-                : v8::Exception::Error(ArgConverter::ConvertToV8String(
-                      isolate,
-                      "Cannot resolve the namespace of " + normalizedSpec));
-        tcResolve.Reset();
-        resolver->Reject(context, reason).FromMaybe(false);
-        return scope.Escape(resolver->GetPromise());
-      }
-    }
-    TNS_DEBUG(Esm, "[dyn-import] resolved %s", normalizedSpec.c_str());
+    SettleDynamicImport(isolate, context, dynamicResolution, resolver, rawSpec, normalizedSpec);
   } catch (NativeScriptException& ex) {
     TNS_DEBUG(Esm, "[dyn-import] native failed %s", normalizedSpec.c_str());
     // v8-callbacks.h: this callback must reject the promise it returns and
