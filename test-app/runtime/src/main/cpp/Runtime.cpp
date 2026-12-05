@@ -21,7 +21,6 @@
 #include "ErrorEvents.h"
 #include "EventLoop.h"
 #include "Events.h"
-#include "File.h"
 #include "FrameCallbacks.h"
 #include "HttpLoader.h"
 #include "IsolateTracked.h"

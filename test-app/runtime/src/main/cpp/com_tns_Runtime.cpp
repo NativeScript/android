@@ -12,6 +12,7 @@
 #include "ModuleInternal.h"
 #include "EventLoop.h"
 #include "ns/JsError.h"
+#include "ns/loader/CodeCacheQueue.h"
 #include <cstring>
 #include <optional>
 #include <sstream>
@@ -481,12 +482,9 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_ResetDateTimeConfigurationCache(J
 
 extern "C" JNIEXPORT void Java_com_tns_Runtime_flushScriptCachesNative(JNIEnv* _env, jclass clazz) {
     Runtime* runtime = Runtime::GetCurrentRuntime();
-    std::shared_ptr<EventLoop> loop = runtime != nullptr ? runtime->GetEventLoop() : nullptr;
-    if (loop == nullptr) {
-        return;
+    if (runtime != nullptr) {
+        nativescript::common::loader::NotifyAppBackgrounded(runtime->GetIsolate());
     }
-    v8::Isolate* isolate = runtime->GetIsolate();
-    loop->PostInternal([isolate]() { ModuleInternal::FlushScriptCaches(isolate); });
 }
 
 extern "C" JNIEXPORT void Java_com_tns_Runtime_initContentKeyedBindings(JNIEnv* _env, jclass clazz, jobjectArray collisions) {

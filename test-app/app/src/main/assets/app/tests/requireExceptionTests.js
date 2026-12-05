@@ -161,4 +161,28 @@ describe("Tests require exceptions ", function () {
 		
 		expect(exceptionCaught).toBe(false);
 	});
+
+	it("throws when a script that exists cannot be read", function () {
+		var name = "unreadable-" + Date.now() + ".js";
+		var path = __dirname + "/" + name;
+		var file = new java.io.File(path);
+		var writer = new java.io.FileWriter(file);
+		try {
+			writer.write("module.exports = { loaded: true };");
+		} finally {
+			writer.close();
+		}
+		file.setReadable(false, false);
+		var message;
+		try {
+			require(path);
+			message = "loaded";
+		} catch (e) {
+			message = String(e.message || e);
+		} finally {
+			file.delete();
+		}
+		expect(message).toContain("Cannot read module ");
+		expect(message).toContain(name);
+	});
 });

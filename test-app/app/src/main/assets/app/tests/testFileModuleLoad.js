@@ -18,6 +18,7 @@ describe("Large file modules", function () {
     // Debuggable builds are the development flavor: no code caches.
     var isDebugBuild = typeof require("ns:module").canonicalizeHttpUrlKey === "function";
     var origin = "http://127.0.0.1:" + com.tns.tests.ModuleTestServer.ensureStarted();
+    var codeCaches = require("./codeCacheFiles");
     var originalTimeout;
 
     function writeModule(name, body) {
@@ -100,21 +101,13 @@ describe("Large file modules", function () {
         return name + String((error && error.message) || error);
     }
 
-    function modifiedSeconds(path) {
-        var file = new java.io.File(path);
-        return file.exists() ? Math.floor(file.lastModified() / 1000) : -1;
-    }
-
-    // Resolves once a code cache stamped with `path`'s current modification
-    // time exists, the one the runtime treats as fresh.
+    // Resolves once a code cache for `path` as it is now exists, the one the
+    // runtime treats as fresh.
     function freshCodeCache(path) {
         var deadline = Date.now() + 5000;
         return new Promise(function (resolve, reject) {
             (function poll() {
-                var source = modifiedSeconds(path);
-                if (codeCacheEntries(path).some(function (entry) {
-                        return modifiedSeconds(entry) === source;
-                    })) {
+                if (codeCaches.isFresh(codeCacheFile(path), path)) {
                     resolve();
                 } else if (Date.now() > deadline) {
                     reject(new Error("no fresh code cache for " + path));
@@ -165,9 +158,9 @@ describe("Large file modules", function () {
         });
     }
 
-    // `path`'s module code cache, which the runtime keeps beside the source.
-    function codeCacheEntries(path) {
-        return new java.io.File(path + ".mcache").exists() ? [path + ".mcache"] : [];
+    // `path`'s module code cache.
+    function codeCacheFile(path) {
+        return codeCaches.fileFor(path, "module");
     }
 
     beforeAll(function () {
@@ -558,22 +551,23 @@ describe("Large file modules", function () {
         var firstSource;
         import(spec + "?v=1").then(function (mod) {
             expectWholeBody(mod, "file-edited-1", CONSUME_LINES);
-            firstSource = modifiedSeconds(module.path);
+            firstSource = codeCaches.sourceToken(module.path);
             return isDebugBuild ? undefined : freshCodeCache(module.path);
         }).then(function () {
             var edited = bigModule("file-edited-2", CONSUME_LINES + 7).body;
             expect(edited.length).toBeGreaterThan(CACHE_CONSUME_THRESHOLD);
             writeModule("edited", edited);
-            // Freshness is compared in whole seconds, so an edit within the
-            // first source's second would leave the old cache looking fresh.
-            if (modifiedSeconds(module.path) === firstSource) {
-                new java.io.File(module.path).setLastModified((firstSource + 2) * 1000);
+            // On a file system with coarse timestamps the edit could keep the
+            // first source's mtime, and with it the old cache's freshness token.
+            if (codeCaches.sourceToken(module.path) === firstSource) {
+                var source = new java.io.File(module.path);
+                source.setLastModified(source.lastModified() + 2000);
             }
             if (!isDebugBuild) {
-                var stale = codeCacheEntries(module.path);
-                expect(stale.length).toBe(1);
-                expect(modifiedSeconds(stale[0])).toBe(firstSource);
-                expect(modifiedSeconds(module.path)).not.toBe(firstSource);
+                var stale = codeCaches.readHeader(codeCacheFile(module.path));
+                expect(stale !== null).toBe(true);
+                expect(stale && stale.token).toBe(firstSource);
+                expect(codeCaches.sourceToken(module.path)).not.toBe(firstSource);
             }
             return import(spec + "?v=2");
         }).then(function (mod) {
@@ -593,12 +587,10 @@ describe("Large file modules", function () {
             expectWholeBody(mod, "file-cache-probe", LINES);
             var deadline = Date.now() + 5000;
             function poll() {
-                var entries = codeCacheEntries(module.path);
-                if (entries.length > 0 || Date.now() > deadline) {
-                    expect(entries.length).toBe(isDebugBuild ? 0 : 1);
-                    for (var i = 0; i < entries.length; i++) {
-                        new java.io.File(entries[i]).delete();
-                    }
+                var cache = new java.io.File(codeCacheFile(module.path));
+                if (cache.exists() || Date.now() > deadline) {
+                    expect(cache.exists()).toBe(!isDebugBuild);
+                    cache.delete();
                     done();
                     return;
                 }
@@ -616,31 +608,25 @@ describe("Large file modules", function () {
         }
         var module = writeBig("corrupt-cache", "file-corrupt-cache", CONSUME_LINES);
         expect(module.body.length).toBeGreaterThan(CACHE_CONSUME_THRESHOLD);
-        var cachePath = module.path + ".mcache";
-        var garbage = "not a code cache";
+        var cachePath = codeCacheFile(module.path);
         import(module.spec + "?v=1").then(function (mod) {
             expectWholeBody(mod, "file-corrupt-cache", CONSUME_LINES);
             return freshCodeCache(module.path);
         }).then(function () {
-            var cacheFile = new java.io.File(cachePath);
-            var stamp = cacheFile.lastModified();
-            var out = new java.io.FileOutputStream(cacheFile);
-            try {
-                out.write(new java.lang.String(garbage).getBytes("UTF-8"));
-            } finally {
-                out.close();
-            }
-            cacheFile.setLastModified(stamp);
-            // Still looks fresh, so the next load consumes it.
-            expect(modifiedSeconds(cachePath)).toBe(modifiedSeconds(module.path));
+            // The header still matches, so the next load hands the zeroed
+            // payload to V8, which rejects it.
+            codeCaches.zeroPayload(cachePath);
+            expect(codeCaches.isFresh(cachePath, module.path)).toBe(true);
+            expect(codeCaches.readHeader(cachePath).zeroPayload).toBe(true);
             return import(module.spec + "?v=2");
         }).then(function (mod) {
             expectWholeBody(mod, "file-corrupt-cache", CONSUME_LINES, 2);
             var deadline = Date.now() + 5000;
             return new Promise(function (resolve, reject) {
                 (function poll() {
-                    if (new java.io.File(cachePath).length() > garbage.length &&
-                        modifiedSeconds(cachePath) === modifiedSeconds(module.path)) {
+                    var header = codeCaches.readHeader(cachePath);
+                    if (header !== null && !header.zeroPayload &&
+                        codeCaches.isFresh(cachePath, module.path)) {
                         resolve();
                     } else if (Date.now() > deadline) {
                         reject(new Error("the corrupt cache was not rewritten"));

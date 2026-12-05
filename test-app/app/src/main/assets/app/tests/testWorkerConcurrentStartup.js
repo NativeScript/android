@@ -14,8 +14,12 @@ describe("Script code caches with workers starting together", function () {
         expected[name] = require("./concurrentStartup/" + name).value;
     });
 
+    var codeCaches = require("./codeCacheFiles");
+    var sourcePath = function (name) {
+        return fixtureDir + "/" + name + ".js";
+    };
     var cacheFile = function (name) {
-        return new java.io.File(fixtureDir, name + ".js.cache");
+        return new java.io.File(codeCaches.fileFor(sourcePath(name), "script"));
     };
 
     var dropCaches = function () {
@@ -99,7 +103,7 @@ describe("Script code caches with workers starting together", function () {
         expectValues(await runBatch());
     }, 120000);
 
-    it("publishes caches stamped with their source's mtime and leaves no temporaries", async function () {
+    it("publishes caches for their source's current mtime and leaves no temporaries", async function () {
         if (!cachesEnabled) {
             pending("code caches are off: debuggable build or no \"codeCache\": true");
         }
@@ -114,21 +118,12 @@ describe("Script code caches with workers starting together", function () {
             });
         }
 
-        moduleNames.forEach(function (name) {
-            var cache = cacheFile(name);
-            var source = new java.io.File(fixtureDir, name + ".js");
-            expect(name + ": " + cache.exists()).toBe(name + ": true");
-            expect(Math.floor(cache.lastModified() / 1000))
-                .toBe(Math.floor(source.lastModified() / 1000));
-        });
-
-        var names = new java.io.File(fixtureDir).list();
         var leftovers = [];
-        for (var i = 0; i < names.length; i++) {
-            if (String(names[i]).indexOf(".cache.") !== -1) {
-                leftovers.push(String(names[i]));
-            }
-        }
+        moduleNames.forEach(function (name) {
+            var cache = String(cacheFile(name).getAbsolutePath());
+            expect(name + ": " + codeCaches.isFresh(cache, sourcePath(name))).toBe(name + ": true");
+            leftovers = leftovers.concat(codeCaches.temporariesOf(cache));
+        });
         expect(leftovers).toEqual([]);
     }, 60000);
 });
