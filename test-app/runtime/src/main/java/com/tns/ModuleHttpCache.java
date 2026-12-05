@@ -6,14 +6,15 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.HttpURLConnection;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
 /**
  * The HTTP module loader's cache controls on the Java side: the startup state
- * (app config + launch options), wiping the cache, and the Clear-Site-Data
- * response header. The live on/off switch is native (HttpLoader.cpp), which
- * reads {@link #isEnabledAtStartup()} once.
+ * (app config + launch options) and clearing the cache. The live on/off switch
+ * and Clear-Site-Data are native; the loader reads {@link #isEnabledAtStartup()}
+ * once.
  *
  * Only the OkHttp transport has a cache. Wipes still clear the on-disk
  * directory when OkHttp is absent or its client was never created, since an
@@ -88,7 +89,7 @@ final class ModuleHttpCache {
     /** Wipes the whole module cache. Durable once this returns. */
     static void clear() throws IOException {
         synchronized (LOCK) {
-            if (OkHttpModuleFetcher.isAvailable() && OkHttpModuleFetcher.clearClientCache(null)) {
+            if (OkHttpModuleFetcher.isAvailable() && OkHttpModuleFetcher.clearClientCache()) {
                 return;
             }
             File dir = Runtime.getModuleHttpCacheDir();
@@ -99,69 +100,30 @@ final class ModuleHttpCache {
     }
 
     /**
-     * Clears what the cache holds for {@code url}'s origin, or the whole cache
-     * when there is no open cache to pick one origin's entries from.
+     * Removes what the open cache holds for {@code origin} (a WHATWG origin such
+     * as {@code https://example.com:8443}). Durable once this returns. Without an
+     * open cache there is nothing to remove.
      */
-    static void clearOrigin(String url) throws IOException {
+    static void clearOrigin(String origin) throws IOException {
         synchronized (LOCK) {
-            if (OkHttpModuleFetcher.isAvailable() && OkHttpModuleFetcher.clearClientCache(url)) {
-                return;
+            if (OkHttpModuleFetcher.isAvailable()) {
+                OkHttpModuleFetcher.clearClientCacheOrigin(origin);
             }
-            clear();
         }
     }
 
-    /**
-     * Honours Clear-Site-Data on a module response. Call once the response body
-     * was read and closed: the cache commits an entry when its body closes, and
-     * the carrier's own entry must not survive, or every hit on it would clear
-     * the cache again.
-     */
-    static void onClearSiteData(List<String> headerValues, String responseUrl) {
-        if (!clearSiteDataClearsCache(headerValues)) {
-            return;
-        }
-        try {
-            clearOrigin(responseUrl);
-        } catch (IOException | RuntimeException e) {
-            Log.w("JS", "HTTP modules: could not honour Clear-Site-Data from " + responseUrl + ": " + e);
-        }
-    }
-
-    /** {@link #onClearSiteData} for the platform transport. */
-    static void onPlatformResponse(HttpURLConnection connection) {
+    /** Every Clear-Site-Data value of the platform transport's response, unparsed. */
+    static String[] clearSiteDataValues(HttpURLConnection connection) {
+        List<String> values = new ArrayList<>();
         Map<String, List<String>> fields = connection.getHeaderFields();
-        if (fields == null) {
-            return;
-        }
-        for (Map.Entry<String, List<String>> field : fields.entrySet()) {
-            if ("Clear-Site-Data".equalsIgnoreCase(field.getKey())) {
-                onClearSiteData(field.getValue(), connection.getURL().toString());
-            }
-        }
-    }
-
-    /**
-     * Whether Clear-Site-Data header lines name the {@code "cache"} or
-     * {@code "*"} type. Types are quoted strings; an unquoted one is ignored,
-     * as browsers do.
-     */
-    static boolean clearSiteDataClearsCache(List<String> values) {
-        if (values == null) {
-            return false;
-        }
-        for (String value : values) {
-            if (value == null) {
-                continue;
-            }
-            for (String type : value.split(",")) {
-                String trimmed = type.trim();
-                if (trimmed.equals("\"cache\"") || trimmed.equals("\"*\"")) {
-                    return true;
+        if (fields != null) {
+            for (Map.Entry<String, List<String>> field : fields.entrySet()) {
+                if ("Clear-Site-Data".equalsIgnoreCase(field.getKey()) && field.getValue() != null) {
+                    values.addAll(field.getValue());
                 }
             }
         }
-        return false;
+        return values.toArray(new String[0]);
     }
 
     private static void deleteContents(File dir) throws IOException {

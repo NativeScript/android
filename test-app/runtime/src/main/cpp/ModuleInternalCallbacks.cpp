@@ -5054,7 +5054,7 @@ void HttpFetchDiagnosticsCallback(const v8::FunctionCallbackInfo<v8::Value>& inf
             ModuleFetchHostClassOf(ArgConverter::ToString(isolate, info[0]));
     v8::Local<v8::Object> result = v8::Object::New(isolate);
     if (!result->CreateDataProperty(context, ToV8String(isolate, "transport"),
-                                    ToV8String(isolate, ActiveModuleTransportName()))
+                                    ToV8String(isolate, nativescript::common::platform::HttpTransport().Name()))
                  .FromMaybe(false) ||
         !result->CreateDataProperty(context, ToV8String(isolate, "hostClass"),
                                     ToV8String(isolate, ModuleFetchHostClassName(hostClass)))
@@ -5091,16 +5091,12 @@ void SetHttpCacheEnabledCallback(const v8::FunctionCallbackInfo<v8::Value>& info
 }
 
 void ClearHttpCacheCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
-    try {
-        ClearModuleHttpCache();
-    } catch (NativeScriptException& e) {
-        e.ReThrowToV8();
-    } catch (std::exception& e) {
-        NativeScriptException nsEx(std::string("Error: c++ exception: ") + e.what() + "\n");
-        nsEx.ReThrowToV8();
-    } catch (...) {
-        NativeScriptException nsEx(std::string("Error: c++ exception!"));
-        nsEx.ReThrowToV8();
+    const CacheOpResult cleared = ClearModuleHttpCache();
+    if (!cleared.ok) {
+        v8::Isolate* isolate = info.GetIsolate();
+        isolate->ThrowException(v8::Exception::Error(ToV8String(
+                isolate, cleared.error.empty() ? "Could not clear the HTTP module cache"
+                                               : cleared.error)));
     }
 }
 

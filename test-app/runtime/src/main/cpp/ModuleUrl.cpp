@@ -52,6 +52,14 @@ bool IsHttpRegistryKey(const std::string& key) {
   return key.compare(schemeEnd, 3, "://") == 0;
 }
 
+std::string HttpUrlOrigin(const std::string& url) {
+  auto parsed = ada::parse<ada::url_aggregator>(url, nullptr);
+  if (!parsed || !HasHttpScheme(*parsed)) {
+    return std::string();
+  }
+  return parsed->get_origin();
+}
+
 ModuleUrl ParseModuleUrl(const std::string& input, const std::string& base) {
   ModuleUrl result;
   ada::result<ada::url_aggregator> url;

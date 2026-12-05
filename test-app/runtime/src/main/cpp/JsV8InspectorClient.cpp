@@ -835,16 +835,13 @@ bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message
 }
 
 std::optional<std::string> JsV8InspectorClient::ClearModuleHttpCacheFromInspector() {
-    std::string failure = "Could not clear the HTTP module cache";
-    try {
-        ClearModuleHttpCache();
+    const CacheOpResult cleared = ClearModuleHttpCache();
+    if (cleared.ok) {
         return std::nullopt;
-    } catch (NativeScriptException& e) {
-        const std::string detail = e.GetErrorMessage();
-        if (!detail.empty()) {
-            failure += ": " + detail;
-        }
-    } catch (...) {
+    }
+    std::string failure = "Could not clear the HTTP module cache";
+    if (!cleared.error.empty()) {
+        failure += ": " + cleared.error;
     }
     DEBUG_WRITE_FORCE("Network.clearBrowserCache: %s", failure.c_str());
     return failure;
@@ -854,21 +851,26 @@ void JsV8InspectorClient::SetCacheDisabledBy(jobject socket, bool cacheDisabled)
     if (socket == nullptr) {
         return;
     }
+    // Unique per process, as the core's holder set is.
+    static std::atomic<uint64_t> nextCacheHolderId{1};
     JEnv env;
     std::lock_guard<std::mutex> lock(connectionMutex_);
     auto holder = std::find_if(cacheDisabledBy_.begin(), cacheDisabledBy_.end(),
-                               [&](jobject held) { return env.isSameObject(held, socket); });
+                               [&](const CacheHolder& held) {
+                                   return env.isSameObject(held.socket, socket);
+                               });
     const bool holds = holder != cacheDisabledBy_.end();
     if (cacheDisabled == holds) {
         return;
     }
     if (cacheDisabled) {
-        cacheDisabledBy_.push_back(env.NewGlobalRef(socket));
-        AddModuleHttpCacheInspectorDisable(1);
+        const uint64_t id = nextCacheHolderId.fetch_add(1, std::memory_order_relaxed);
+        cacheDisabledBy_.push_back({env.NewGlobalRef(socket), id});
+        SetModuleHttpCacheDisabledBy(id, true);
     } else {
-        env.DeleteGlobalRef(*holder);
+        SetModuleHttpCacheDisabledBy(holder->id, false);
+        env.DeleteGlobalRef(holder->socket);
         cacheDisabledBy_.erase(holder);
-        AddModuleHttpCacheInspectorDisable(-1);
     }
 }
 
