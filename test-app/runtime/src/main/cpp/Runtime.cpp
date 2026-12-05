@@ -374,12 +374,14 @@ static void HoldBootBackstop(v8::Isolate* isolate, const std::string& entryPath)
     // iOS pumps its runloop, and Java Handler messages cannot dispatch while
     // this frame holds the launching thread — so an entry parked on a JS
     // timer or a worker reply settles here.
-    const EventLoop::PumpResult result = eventLoop->PumpUntil(
-            deadlineSeconds,
+    const nativescript::common::PumpResult result = eventLoop->PumpUntil(
+            nativescript::common::DeadlineAfterSeconds(deadlineSeconds),
             [&]() {
               if (entryPending) {
-                EntryEvaluationState state = ModuleInternal::PollEntryEvaluation(
-                        isolate, entryPath, &entryRejectionReason);
+                // No reason here: stringifying it can run JS, which a pump's
+                // predicate must not.
+                EntryEvaluationState state =
+                        ModuleInternal::PollEntryEvaluation(isolate, entryPath, nullptr);
                 // Once it settles, stop probing for good.
                 entryPending = state == EntryEvaluationState::kPending;
                 entryRejected = state == EntryEvaluationState::kRejected;
@@ -387,11 +389,14 @@ static void HoldBootBackstop(v8::Isolate* isolate, const std::string& entryPath)
               return entryRejected ||
                      (!entryPending && !tns::HasPendingAsyncModuleGraphWork());
             },
-            /*drainLooperWork=*/true);
-    if (result == EventLoop::PumpResult::kTerminated && !entryRejected) {
+            nativescript::common::PumpMode::kPlatformWork);
+    if (result == nativescript::common::PumpResult::kTerminated && !entryRejected) {
       // terminating isolate or stopped loop: no outcome to report, and no
       // timeout to mislabel it with
       return;
+    }
+    if (entryRejected) {
+      ModuleInternal::PollEntryEvaluation(isolate, entryPath, &entryRejectionReason);
     }
   }
 

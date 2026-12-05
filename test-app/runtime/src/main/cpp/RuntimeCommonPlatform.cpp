@@ -16,10 +16,12 @@
 #include "HttpLoader.h"
 #include "ModuleUrl.h"
 #include "NativeScriptAssert.h"
+#include "NativeScriptPlatform.h"
 #include "Runtime.h"
 #include "TraceLog.h"
 #include "ns/IsolateState.h"
 #include "ns/LoaderConfig.h"
+#include "ns/Loop.h"
 #include "ns/Platform.h"
 #include "ns/RuntimeAccess.h"
 #include "ns/Thread.h"
@@ -101,6 +103,11 @@ void ApplyThreadPriority(ThreadPriority priority) {
 
 void RunJob(const std::function<void()>& job) {
     job();
+}
+
+std::shared_ptr<Loop> LoopFor(v8::Isolate* isolate) {
+    tns::NativeScriptPlatform* nsPlatform = tns::NativeScriptPlatform::Instance();
+    return nsPlatform != nullptr ? nsPlatform->LookupEventLoop(isolate) : nullptr;
 }
 
 bool IsRuntimeAlive(v8::Isolate* isolate) {

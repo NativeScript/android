@@ -2882,10 +2882,8 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate,
   if (timeoutSeconds <= 0.0) timeoutSeconds = kModuleEvaluateDeadlineSeconds;
   // Taken before the walk starts: local modules compile inline inside
   // StartModuleGraphLoad, and that time spends the same budget.
-  const auto deadline =
-      std::chrono::steady_clock::now() +
-      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-          std::chrono::duration<double>(timeoutSeconds));
+  const nativescript::common::Deadline deadline =
+      nativescript::common::DeadlineAfterSeconds(timeoutSeconds);
   auto done = std::make_shared<bool>(false);
   SyncModuleLoadScope syncLoad(isolate);
   const std::shared_ptr<AsyncGraphLoad> load =
@@ -2909,31 +2907,30 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate,
   std::shared_ptr<EventLoop> eventLoop =
       runtime != nullptr ? runtime->GetEventLoop() : nullptr;
   while (!*done && eventLoop != nullptr) {
-    const double remainingSeconds =
-        std::chrono::duration<double>(deadline - std::chrono::steady_clock::now()).count();
-    EventLoop::PumpResult result;
+    nativescript::common::PumpResult result;
     if (load->pendingHttpFetches > 0 || fileJobSignal == nullptr) {
       result = eventLoop->PumpUntil(
-          remainingSeconds, [&]() { return *done || load->pendingHttpFetches == 0; },
-          /*drainLooperWork=*/true);
+          deadline, [&]() { return *done || load->pendingHttpFetches == 0; },
+          nativescript::common::PumpMode::kPlatformWork);
     } else {
       // Taken before each drain, so a completion posted while the pump drains
       // ends the next wait at once.
       uint64_t seen = fileJobSignal->Generation();
-      result = eventLoop->PumpNestableV8TasksUntil(
-          remainingSeconds, [&]() { return *done || load->pendingHttpFetches > 0; },
-          [&fileJobSignal, &seen](int timeoutMs) {
-            fileJobSignal->WaitForChange(seen, std::chrono::milliseconds(timeoutMs));
+      result = eventLoop->PumpUntil(
+          deadline, [&]() { return *done || load->pendingHttpFetches > 0; },
+          nativescript::common::PumpMode::kNestableOnly,
+          [&fileJobSignal, &seen](int waitMs) {
+            fileJobSignal->WaitForChange(seen, std::chrono::milliseconds(waitMs));
             seen = fileJobSignal->Generation();
           });
     }
-    if (result == EventLoop::PumpResult::kTerminated) {
+    if (result == nativescript::common::PumpResult::kTerminated) {
       // terminating isolate or stopped loop: nothing can complete the walk,
       // and the sync takeover below must not start a blocking fetch
       TNS_DEBUG(Esm, "[graph][pumped][terminated] root=%s", root.c_str());
       return *done;
     }
-    if (result == EventLoop::PumpResult::kDeadline) {
+    if (result == nativescript::common::PumpResult::kDeadline) {
       break;
     }
   }

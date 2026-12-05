@@ -1363,8 +1363,11 @@ MaybeLocal<Promise> tns::EvaluateModuleGraph(Isolate* isolate, Local<Context> co
     };
 
     if (!probe() && eventLoop != nullptr) {
-        if (eventLoop->PumpUntil(options.deadlineSeconds, probe, options.pumpRunLoop) ==
-            EventLoop::PumpResult::kTerminated) {
+        if (eventLoop->PumpUntil(nativescript::common::DeadlineAfterSeconds(options.deadlineSeconds),
+                                 probe,
+                                 options.pumpRunLoop ? nativescript::common::PumpMode::kPlatformWork
+                                                     : nativescript::common::PumpMode::kV8Tasks) ==
+            nativescript::common::PumpResult::kTerminated) {
             // terminating isolate (worker.terminate) or a stopped loop: no
             // outcome to report, and no timeout to mislabel it with
             return MaybeLocal<Promise>();
