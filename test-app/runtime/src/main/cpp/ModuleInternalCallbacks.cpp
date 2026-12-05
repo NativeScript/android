@@ -336,6 +336,10 @@ struct FileModuleJob {
   std::string query;
   // kConsume: the fresh code cache found at dispatch.
   std::string cachePath;
+  // kConsume: the source still had the dispatch-time mtime after `body` was
+  // read, so `cachePath` describes `body`. V8 only checks a cache against the
+  // source's length.
+  bool cacheMatchesBody = false;
   time_t sourceModifiedTime = 0;
   // Valid between gate->TryEnter() and Leave() on the pool thread.
   FileModuleCompile* compile = nullptr;
@@ -2425,6 +2429,12 @@ static void RunFileModuleJob(FileModuleJob& job) {
   job.ascii = IsAscii(job.body);
   FileModuleCompile& compile = *job.compile;
   if (job.mode == FileModuleJob::Mode::kConsume) {
+    struct stat st;
+    job.cacheMatchesBody =
+        stat(job.path.c_str(), &st) == 0 && st.st_mtime == job.sourceModifiedTime;
+    if (!job.cacheMatchesBody) {
+      return;
+    }
     int length = 0;
     auto* data = static_cast<uint8_t*>(File::ReadBinary(job.cachePath, length));
     if (data == nullptr) {
@@ -2629,7 +2639,7 @@ static void FinalizeFileModuleJob(v8::Isolate* isolate, v8::Local<v8::Context> c
     // A consume that did not run on the pool (no task from V8, or the read
     // failed there) still uses the fresh cache instead of recreating it.
     v8::ScriptCompiler::CachedData* cached = nullptr;
-    if (job.mode == FileModuleJob::Mode::kConsume) {
+    if (job.mode == FileModuleJob::Mode::kConsume && job.cacheMatchesBody) {
       int length = 0;
       auto* data = static_cast<uint8_t*>(File::ReadBinary(job.cachePath, length));
       if (data != nullptr) {
