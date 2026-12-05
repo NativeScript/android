@@ -210,7 +210,8 @@ class SyncModuleLoadScope {
 // it runs kNestableOnly, which runs no timers or other JS. A graph of small local files completes entirely inside
 // StartModuleGraphLoad, so this returns without entering a pump at all.
 // Returns true when the walk completed (regardless of root success — the
-// caller's own load path reports root failures).
+// caller's own load path reports root failures); false when it timed out or
+// the isolate is terminating, which the caller tells apart.
 bool RunModuleGraphLoadPumped(v8::Isolate* isolate,
                               v8::Local<v8::Context> context,
                               const std::string& root, double timeoutSeconds);

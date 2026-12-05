@@ -2925,10 +2925,10 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate,
           });
     }
     if (result == nativescript::common::PumpResult::kTerminated) {
-      // terminating isolate or stopped loop: nothing can complete the walk,
-      // and the sync takeover below must not start a blocking fetch
+      // terminating isolate or stopped loop: a walk that finished in the
+      // same slice still counts as interrupted
       TNS_DEBUG(Esm, "[graph][pumped][terminated] root=%s", root.c_str());
-      return *done;
+      return false;
     }
     if (result == nativescript::common::PumpResult::kDeadline) {
       break;
