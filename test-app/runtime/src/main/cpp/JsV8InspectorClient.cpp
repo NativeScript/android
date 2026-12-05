@@ -20,7 +20,7 @@
 #include "Constants.h"
 #include "File.h"
 #include "HttpLoader.h"
-#include "ModuleUrl.h"
+#include "ns/loader/ModuleIdentity.h"
 #include "Util.h"
 #include "Utils.h"
 #include "WorkerInspectorClient.h"
@@ -53,6 +53,13 @@ namespace {
 // machine, which cannot see files on the device. Any other scheme is fetched
 // with Network.loadNetworkResource, which we answer from disk.
 constexpr const char* kSourceMapScheme = "nsruntime://";
+
+// The path a file: script URL names, read the way the runtime wrote it (a '%'
+// is not an escape under legacy origins); empty when it names none.
+std::string ScriptUrlPath(const std::string& url) {
+    return nativescript::common::loader::OriginToPath(url, nativescript::common::platform::Loader())
+            .value_or(std::string());
+}
 
 std::string JsonDump(const json& value) {
     // replace invalid UTF-8 instead of throwing across the JNI boundary
@@ -317,7 +324,7 @@ std::string MaybeRewriteSourceMapURL(const std::string& message) {
 
     std::string path;
     if (sourceMapURL.rfind("file://", 0) == 0) {
-        path = FileModulePath(sourceMapURL);
+        path = ScriptUrlPath(sourceMapURL);
     } else if (sourceMapURL[0] == '/') {
         path = sourceMapURL;
     } else {
@@ -326,7 +333,7 @@ std::string MaybeRewriteSourceMapURL(const std::string& message) {
         if (scriptUrl.rfind("file://", 0) != 0) {
             return message;
         }
-        std::string scriptPath = FileModulePath(scriptUrl);
+        std::string scriptPath = ScriptUrlPath(scriptUrl);
         auto lastSlash = scriptPath.rfind('/');
         if (lastSlash == std::string::npos) {
             return message;
@@ -998,7 +1005,7 @@ std::string JsV8InspectorClient::HandleLoadNetworkResource(long long msgId, cons
     if (url.rfind(kSourceMapScheme, 0) == 0) {
         path = url.substr(strlen(kSourceMapScheme));
     } else if (url.rfind("file://", 0) == 0) {
-        path = FileModulePath(url);
+        path = ScriptUrlPath(url);
     } else {
         // Reply with a protocol error (not success:false) so DevTools falls
         // back to loading the resource from the frontend host, which is the

@@ -385,6 +385,21 @@ describe("file module instances per query", function () {
         }).catch(fail(done));
     });
 
+    it("invalidates through the file:///app/ and file:///android_asset/app/ spellings", function (done) {
+        var specs = ["./counted.mjs?v=virtual-app", "./counted.mjs?v=virtual-asset"];
+        var virtualUrls = ["file:///app/esm/query-identity/counted.mjs?v=virtual-app",
+                           "file:///android_asset/app/esm/query-identity/counted.mjs?v=virtual-asset"];
+        Promise.all(specs.map(load)).then(function (first) {
+            nsModule.invalidateModules(virtualUrls);
+            return Promise.all(specs.map(load)).then(function (second) {
+                expect([first[0] === second[0], first[1] === second[1]]).toEqual([false, false]);
+                expect([evaluations(urlBase + "counted.mjs?v=virtual-app"),
+                        evaluations(urlBase + "counted.mjs?v=virtual-asset")]).toEqual([2, 2]);
+                done();
+            });
+        }).catch(fail(done));
+    });
+
     describe("inside a module imported with a query containing '/', '..' and '://'", function () {
         var query = "?a=/../../y&u=http://h/z";
         var probe;

@@ -242,7 +242,7 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
     v8::Local<v8::FixedArray> import_assertions);
 
 // Host callback for import.meta initialization — Android-specific. Populates
-// `import.meta.url` and `import.meta.dirname`. Kept here (not on iOS) because
+// `import.meta` from loader::ImportMetaFor. Kept here (not on iOS) because
 // Runtime.cpp installs it via SetHostInitializeImportMetaObjectCallback. No
 // `import.meta.hot` — that surface is JS policy, not native.
 void InitializeImportMetaObject(v8::Local<v8::Context> context,

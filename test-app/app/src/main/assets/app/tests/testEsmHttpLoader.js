@@ -481,6 +481,18 @@ describe("HTTP ESM Loader", function () {
             });
         });
 
+        // A served module has no directory on the device.
+        it("gives a served module no import.meta.dirname", function (done) {
+            var url = origin + "/esm/resolve/meta/x.mjs";
+            import(url).then(function (ns) {
+                expect(ns.url).toBe(url);
+                expect(ns.hasDirname).toBe(false);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
         it("imports one module for every spelling of its URL from a static import", function (done) {
             function staticImporter(spec) {
                 return import(origin + "/esm/resolve/static.mjs?spec=" + encodeURIComponent(spec));

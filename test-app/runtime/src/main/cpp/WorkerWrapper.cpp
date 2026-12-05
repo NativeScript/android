@@ -15,13 +15,13 @@
 #include "JEnv.h"
 #include "JniLocalRef.h"
 #include "ModuleInternal.h"
-#include "ModuleUrl.h"
 #include "NativeScriptAssert.h"
 #include "NativeScriptException.h"
 #include "NativeScriptPlatform.h"
 #include "Runtime.h"
 #include "WorkerEvents.h"
 #include "ns/JsError.h"
+#include "ns/loader/ModuleIdentity.h"
 
 #include <unistd.h>
 
@@ -979,7 +979,8 @@ void WorkerWrapper::CreateInspector(Isolate* isolate) {
     }
 
     // Same url the module loader reports in Debugger.scriptParsed.
-    std::string url = ReportedModuleUrl(workerPath_);
+    std::string url = nativescript::common::loader::ReportedModuleUrl(
+            workerPath_, nativescript::common::platform::Loader());
 
     auto* client = new WorkerInspectorClient(workerId_, isolate, ALooper_forThread(), url);
     {

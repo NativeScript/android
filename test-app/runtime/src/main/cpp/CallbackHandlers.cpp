@@ -20,6 +20,7 @@
 #include <chrono>
 #include "HttpLoader.h"
 #include "ModuleUrl.h"
+#include "ns/loader/ModuleIdentity.h"
 #include "MethodCache.h"
 #include "ModuleInternal.h"
 #include "SimpleProfiler.h"
@@ -1796,9 +1797,12 @@ void CallbackHandlers::NewThreadCallback(const v8::FunctionCallbackInfo<v8::Valu
                     currentExecutingScriptName);
             // A file module's script URL carries its query, whose slashes are
             // not path syntax.
-            const std::string callerPath = FileModulePath(currentExecutingScriptNameStr);
-            if (!callerPath.empty()) {
-                currentExecutingScriptNameStr = callerPath;
+            const std::optional<std::string> callerPath =
+                    nativescript::common::loader::OriginToPath(
+                            currentExecutingScriptNameStr,
+                            nativescript::common::platform::Loader());
+            if (callerPath) {
+                currentExecutingScriptNameStr = *callerPath;
             }
             auto lastForwardSlash = currentExecutingScriptNameStr.find_last_of("/");
             if (lastForwardSlash != std::string::npos) {

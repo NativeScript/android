@@ -416,7 +416,8 @@ public final class ModuleTestServer {
             } else {
                 body = "export const path = \"" + jsStringLiteral(path) + "\";\n"
                         + "export const query = \"" + jsStringLiteral(query) + "\";\n"
-                        + "export const url = import.meta.url;\n";
+                        + "export const url = import.meta.url;\n"
+                        + "export const hasDirname = \"dirname\" in import.meta;\n";
             }
             respond(socket, "200 OK", JS_MIME, body.getBytes(UTF8));
             return;

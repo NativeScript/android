@@ -43,14 +43,23 @@
 #include "robin_hood.h"
 #include "ns/AppFiles.h"
 #include "ns/JsError.h"
+#include "ns/LoaderConfig.h"
 #include "ns/V8Flags.h"
 #include "ns/loader/CodeCache.h"
 #include "ns/loader/CodeCacheQueue.h"
 #include "ns/loader/FileCompile.h"
+#include "ns/loader/ModuleIdentity.h"
 
 using namespace v8;
 using namespace std;
 using namespace tns;
+using nativescript::common::loader::HasUrlScheme;
+using nativescript::common::loader::IsHttpRegistryKey;
+using nativescript::common::loader::KeyPath;
+using nativescript::common::loader::ModuleQuery;
+using nativescript::common::loader::NormalizePath;
+namespace loader = nativescript::common::loader;
+namespace platform = nativescript::common::platform;
 
 namespace tns {
 
@@ -114,38 +123,11 @@ static std::string GetApplicationPath() {
   return cached;
 }
 
-// Collapse "." and ".." segments, preserving a leading "/".
-static std::string NormalizeDotSegments(const std::string& path) {
-  std::vector<std::string> stack;
-  bool absolute = !path.empty() && path[0] == '/';
-  size_t i = 0;
-  while (i <= path.size()) {
-    size_t j = path.find('/', i);
-    std::string seg = (j == std::string::npos) ? path.substr(i) : path.substr(i, j - i);
-    if (seg.empty() || seg == ".") {
-      // skip
-    } else if (seg == "..") {
-      if (!stack.empty()) stack.pop_back();
-    } else {
-      stack.push_back(std::move(seg));
-    }
-    if (j == std::string::npos) break;
-    i = j + 1;
-  }
-  std::string norm = absolute ? "/" : std::string();
-  for (size_t k = 0; k < stack.size(); k++) {
-    if (k > 0) norm += "/";
-    norm += stack[k];
-  }
-  return norm;
-}
-
-// Normalize a filesystem path: collapse duplicate slashes, "./" and "../"
-// segments. Same intent as iOS's `stringByStandardizingPath`, minus the
-// Foundation dependency (no HOME expansion, which we never used anyway).
-static std::string NormalizePath(const std::string& path) {
-  if (path.empty()) return path;
-  return NormalizeDotSegments(path);
+// The path of a file module's registry key: empty for a key that names no file
+// (http(s), blob:, builtins).
+static std::string FileKeyPath(const std::string& key) {
+  if (HasUrlScheme(key) || IsHttpRegistryKey(key)) return std::string();
+  return std::string(KeyPath(key));
 }
 
 // Forward declarations for helpers referenced before their definitions.
@@ -898,54 +880,20 @@ static LoaderVocabulary* VocabularyForCurrentIsolate() {
 }
 
 std::string CanonicalizeRegistryKey(const std::string& key) {
-  if (key.empty()) return key;
+  return loader::CanonicalizeModuleKey(
+      key, platform::Loader(), CanonicalizationConfigForCurrentIsolate());
+}
 
-  std::string registryKey;
-  const char* classification = "path";
-  bool traceEvenWithoutChange = false;
-
-  // Before any other scheme test: an http(s) URL in a spelling other than the
-  // key's (`HTTP://`, `http:/host`) must not fall through as a custom scheme
-  // and give the module a second identity.
-  const std::string httpUrl = NormalizeHttpModuleUrl(key);
-  if (!httpUrl.empty()) {
-    registryKey = CanonicalizeNormalizedHttpUrlKey(httpUrl);
-    classification = "http";
-  } else if (StartsWith(key, "file://")) {
-    // The path is spelled verbatim, so a '#' before the query is part of it;
-    // only after the query does one start a fragment.
-    const size_t queryAt = key.find('?');
-    registryKey = NormalizePath(FileModulePath(key)) +
-                  (queryAt == std::string::npos ? std::string()
-                                                : ModuleQuery(key.substr(queryAt)));
-    classification = "file-url";
-  } else if (StartsWith(key, "blob:")) {
-    registryKey = key;
-    classification = "blob";
-    traceEvenWithoutChange = true;
-  } else {
-    // Preserve non-filesystem module namespaces such as node:
-    // so synthetic/in-memory modules keep their exact registry identity.
-    size_t schemePos = key.find(':');
-    size_t slashPos = key.find('/');
-    if (schemePos != std::string::npos &&
-        (slashPos == std::string::npos || schemePos < slashPos)) {
-      registryKey = key;
-      classification = "custom-scheme";
-      traceEvenWithoutChange = true;
-    } else {
-      // A file module key is its path plus a query; the query's slashes and
-      // dot segments are not path syntax.
-      const std::string path = FileModulePath(key);
-      registryKey = NormalizePath(path) + key.substr(path.size());
-    }
-  }
-
-  if (traceEvenWithoutChange || registryKey != key) {
-    TNS_DEBUG(Esm, "[resolver][registry-key][%s] raw=%s key=%s", classification,
-                   key.c_str(), registryKey.c_str());
-  }
-  return registryKey;
+// The registry key of the module or script whose origin is `origin`. A file's
+// origin was written by ReportedModuleUrl and is read back as written, never
+// as a URL from outside: under legacy origins a '#' or '%' in the path is part
+// of the file name.
+static std::string ReferrerKeyFromOrigin(const std::string& origin) {
+  const std::optional<std::string> path =
+      loader::OriginToPath(origin, platform::Loader());
+  if (!path) return CanonicalizeRegistryKey(origin);
+  const size_t query = origin.find('?');
+  return query == std::string::npos ? *path : *path + origin.substr(query);
 }
 
 v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(v8::Isolate* isolate,
@@ -1374,7 +1322,7 @@ static std::string LookupInEntries(const ImportMapEntries& entries,
 static std::string LookupImportMap(const LoaderVocabulary& vocabulary,
                                    const std::string& specifier,
                                    const std::string& importerKey) {
-  const std::string importerPath = FileModulePath(importerKey);
+  const std::string importerPath = FileKeyPath(importerKey);
   const std::string& referrerKey = importerPath.empty() ? importerKey : importerPath;
   for (const auto& scope : vocabulary.importMap.scopes) {
     const std::string& prefix = scope.first;
@@ -1574,7 +1522,7 @@ static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
 
   const bool specIsRelative = spec[0] == '.';
   const bool specIsRootAbs = spec[0] == '/';
-  const std::string referrerPath = FileModulePath(referrerKey);
+  const std::string referrerPath = FileKeyPath(referrerKey);
   std::string referrer = referrerPath.empty() ? referrerKey : referrerPath;
   if (referrer.empty() && specIsRelative) {
     TNS_DEBUG(Esm, "[resolver] No referrer for relative '%s' - assuming app root",
@@ -2522,7 +2470,8 @@ static void FinalizeFileModuleJob(v8::Isolate* isolate, v8::Local<v8::Context> c
   }
 
   v8::TryCatch tc(isolate);
-  const std::string url = ReportedModuleUrl(job.path + job.query);
+  const std::string url =
+      loader::ReportedModuleUrl(job.path + job.query, platform::Loader());
   v8::Local<v8::String> urlString;
   if (!v8::String::NewFromUtf8(isolate, url.c_str(), v8::NewStringType::kNormal)
            .ToLocal(&urlString)) {
@@ -2794,7 +2743,7 @@ static ModuleResolution ResolutionForRoot(const std::string& root) {
   ModuleResolution resolution;
   resolution.specifier = root;
   const std::string httpUrl = NormalizeHttpModuleUrl(root);
-  const std::string path = FileModulePath(root);
+  const std::string path = FileKeyPath(root);
   if (!httpUrl.empty()) {
     resolution.kind = ModuleResolution::Kind::kHttp;
     resolution.url = httpUrl;
@@ -3027,7 +2976,7 @@ std::vector<std::string> GetLoadedModuleUrls() {
   for (const auto& entry : registry) {
     const std::string& key = entry.first;
     // A file module's key is a path, whatever its query contains.
-    if (key.empty() || !FileModulePath(key).empty()) continue;
+    if (key.empty() || !FileKeyPath(key).empty()) continue;
     if (StartsWith(key, "blob:") || key.find("://") != std::string::npos) {
       urls.push_back(key);
     }
@@ -3348,8 +3297,9 @@ static v8::MaybeLocal<v8::Module> CompileJsonAsEsModule(
     return v8::MaybeLocal<v8::Module>();
   }
   const std::string jsonText = runtime->ReadFileText(absPath);
-  return CompileJsonTextAsEsModule(isolate, context, jsonText, registryKey,
-                                   ReportedModuleUrl(registryKey));
+  return CompileJsonTextAsEsModule(
+      isolate, context, jsonText, registryKey,
+      loader::ReportedModuleUrl(registryKey, platform::Loader()));
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -3954,7 +3904,7 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
   if (!resource_name.IsEmpty() && resource_name->IsString()) {
     v8::String::Utf8Value resourceUtf8(isolate, resource_name);
     if (*resourceUtf8) {
-      dynamicReferrerKey = CanonicalizeRegistryKey(*resourceUtf8);
+      dynamicReferrerKey = ReferrerKeyFromOrigin(*resourceUtf8);
     }
   }
   const ModuleResolution dynamicResolution =
@@ -4639,8 +4589,9 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
 }
 
 // ─────────────────────────────────────────────────────────────
-// InitializeImportMetaObject — populates `import.meta.url` and
-// `import.meta.dirname`. `import.meta.hot` is JS policy and is deliberately
+// InitializeImportMetaObject — populates `import.meta.url` and, for a module
+// loaded from the file system, `import.meta.dirname` (and `filename` once
+// origins are not legacy). `import.meta.hot` is JS policy and is deliberately
 // NOT set here (matches the port spec).
 void InitializeImportMetaObject(v8::Local<v8::Context> context,
                                 v8::Local<v8::Module> module,
@@ -4649,44 +4600,19 @@ void InitializeImportMetaObject(v8::Local<v8::Context> context,
   auto* moduleState = ModuleLoaderStateFor(isolate);
   if (moduleState == nullptr) return;
 
-  const std::string modulePath = FindKeyForModule(*moduleState, isolate, module);
+  const std::string moduleKey = FindKeyForModule(*moduleState, isolate, module);
+  const loader::ImportMetaStrings strings =
+      loader::ImportMetaFor(moduleKey, std::string_view(), platform::Loader());
 
-  const std::string moduleUrl = ReportedModuleUrl(modulePath);
-
-  // `dirname` is a filesystem notion; a URL-backed module has no directory, so
-  // it gets the URL with its last path segment stripped — stable and useful in
-  // a log line. A key with no path beyond the host or scheme body has nothing
-  // to strip and keeps its identity.
-  std::string moduleDirname;
-  if (modulePath.empty()) {
-    moduleDirname = "/app";
-  } else if (HasUrlScheme(modulePath)) {
-    size_t schemeEnd = modulePath.find("://");
-    size_t pathStart = (schemeEnd == std::string::npos)
-                           ? std::string::npos
-                           : modulePath.find('/', schemeEnd + 3);
-    size_t lastSlash = modulePath.find_last_of('/');
-    if (pathStart != std::string::npos && lastSlash != std::string::npos &&
-        lastSlash > pathStart) {
-      moduleDirname = modulePath.substr(0, lastSlash);
-    } else {
-      moduleDirname = modulePath;
-    }
-  } else {
-    const std::string path = FileModulePath(modulePath);
-    size_t lastSlash = path.find_last_of("/\\");
-    moduleDirname =
-        lastSlash == std::string::npos ? "/app" : path.substr(0, lastSlash);
-  }
-
-  meta->CreateDataProperty(
-          context, ArgConverter::ConvertToV8String(isolate, "url"),
-          ArgConverter::ConvertToV8String(isolate, moduleUrl))
-      .FromMaybe(false);
-  meta->CreateDataProperty(
-          context, ArgConverter::ConvertToV8String(isolate, "dirname"),
-          ArgConverter::ConvertToV8String(isolate, moduleDirname))
-      .FromMaybe(false);
+  auto set = [&](const char* name, const std::string& value) {
+    meta->CreateDataProperty(context,
+                             ArgConverter::ConvertToV8String(isolate, name),
+                             ArgConverter::ConvertToV8String(isolate, value))
+        .FromMaybe(false);
+  };
+  set("url", strings.url);
+  if (strings.filename) set("filename", *strings.filename);
+  if (strings.dirname) set("dirname", *strings.dirname);
 }
 
 
