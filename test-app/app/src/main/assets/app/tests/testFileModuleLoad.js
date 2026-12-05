@@ -505,6 +505,51 @@ describe("Large file modules", function () {
         }).catch(failWith(done));
     });
 
+    it("throws a syntax error from require() with the text a small module produces", function () {
+        var small = writeBig("require-syntax-small", "file-require-syntax-small", 0, { error: true });
+        var large = writeBig("require-syntax-large", "file-require-syntax-large", LINES, { error: true });
+        function errorOf(module) {
+            try {
+                require(module.path);
+                return "returned";
+            } catch (e) {
+                return formatError(e).split(module.path).join("<path>");
+            }
+        }
+        var texts = [errorOf(small), errorOf(large)];
+        expect(texts[0]).toContain("SyntaxError");
+        expect(texts[1]).toBe(texts[0]);
+    });
+
+    it("loads a cycle between two large modules once each", function (done) {
+        // Each side reads the other through a function, after both evaluated.
+        function writeCycle(prefix) {
+            ["a", "b"].forEach(function (side) {
+                var peer = side === "a" ? "b" : "a";
+                var k = "file-" + prefix + "-" + side;
+                var body = "import * as peer from \"./" + prefix + "-" + peer + ".mjs\";\n" +
+                           "export function peerId() { return peer.id; }\n" +
+                           bigModule(k, LINES).body;
+                expect(body.length).toBeGreaterThan(STREAMING_THRESHOLD);
+                writeModule(prefix + "-" + side, body);
+            });
+        }
+        writeCycle("cycle-import");
+        writeCycle("cycle-require");
+        var required = require(fixtureDir + "/cycle-require-a.mjs");
+        expectWholeBody(required, "file-cycle-require-a", LINES);
+        expect(required.peerId()).toBe("file-cycle-require-b");
+        expect(evaluations("file-cycle-require-b")).toBe(1);
+        Promise.all([import(fixtureSpec + "/cycle-import-a.mjs"),
+                     import(fixtureSpec + "/cycle-import-b.mjs")]).then(function (mods) {
+            expectWholeBody(mods[0], "file-cycle-import-a", LINES);
+            expectWholeBody(mods[1], "file-cycle-import-b", LINES);
+            expect(mods[0].peerId()).toBe("file-cycle-import-b");
+            expect(mods[1].peerId()).toBe("file-cycle-import-a");
+            done();
+        }).catch(failWith(done));
+    });
+
     // Large enough that, outside the development flavor, the third load
     // consumes the code cache the second one left, on a background thread.
     it("loads an edited file's new source under a new query", function (done) {
@@ -560,6 +605,55 @@ describe("Large file modules", function () {
                 setTimeout(poll, isDebugBuild ? 1000 : 100);
             }
             poll();
+        }).catch(failWith(done));
+    });
+
+    it("recompiles over a corrupt code cache and rewrites it", function (done) {
+        if (isDebugBuild) {
+            pending("debuggable builds read no code caches");
+            done();
+            return;
+        }
+        var module = writeBig("corrupt-cache", "file-corrupt-cache", CONSUME_LINES);
+        expect(module.body.length).toBeGreaterThan(CACHE_CONSUME_THRESHOLD);
+        var cachePath = module.path + ".mcache";
+        var garbage = "not a code cache";
+        import(module.spec + "?v=1").then(function (mod) {
+            expectWholeBody(mod, "file-corrupt-cache", CONSUME_LINES);
+            return freshCodeCache(module.path);
+        }).then(function () {
+            var cacheFile = new java.io.File(cachePath);
+            var stamp = cacheFile.lastModified();
+            var out = new java.io.FileOutputStream(cacheFile);
+            try {
+                out.write(new java.lang.String(garbage).getBytes("UTF-8"));
+            } finally {
+                out.close();
+            }
+            cacheFile.setLastModified(stamp);
+            // Still looks fresh, so the next load consumes it.
+            expect(modifiedSeconds(cachePath)).toBe(modifiedSeconds(module.path));
+            return import(module.spec + "?v=2");
+        }).then(function (mod) {
+            expectWholeBody(mod, "file-corrupt-cache", CONSUME_LINES, 2);
+            var deadline = Date.now() + 5000;
+            return new Promise(function (resolve, reject) {
+                (function poll() {
+                    if (new java.io.File(cachePath).length() > garbage.length &&
+                        modifiedSeconds(cachePath) === modifiedSeconds(module.path)) {
+                        resolve();
+                    } else if (Date.now() > deadline) {
+                        reject(new Error("the corrupt cache was not rewritten"));
+                    } else {
+                        setTimeout(poll, 100);
+                    }
+                })();
+            });
+        }).then(function () {
+            return import(module.spec + "?v=3");
+        }).then(function (mod) {
+            expectWholeBody(mod, "file-corrupt-cache", CONSUME_LINES, 3);
+            done();
         }).catch(failWith(done));
     });
 

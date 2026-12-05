@@ -2117,6 +2117,8 @@ static void KillAsyncGraphLoadsForIsolate(v8::Isolate* isolate) {
   }
   state->asyncGraphLoads.clear();
   for (auto& entry : state->fileJobs) {
+    // The teardown drain can still run a queued completion.
+    entry.second->superseded = true;
     entry.second->waiters.clear();
   }
   state->fileJobs.clear();
@@ -2624,8 +2626,25 @@ static void FinalizeFileModuleJob(v8::Isolate* isolate, v8::Local<v8::Context> c
             .ToLocal(&mod);
     cacheConsumed = compiled && !source.GetCachedData()->rejected;
   } else {
-    v8::ScriptCompiler::Source source(sourceText, origin);
-    compiled = v8::ScriptCompiler::CompileModule(isolate, &source).ToLocal(&mod);
+    // A consume that did not run on the pool (no task from V8, or the read
+    // failed there) still uses the fresh cache instead of recreating it.
+    v8::ScriptCompiler::CachedData* cached = nullptr;
+    if (job.mode == FileModuleJob::Mode::kConsume) {
+      int length = 0;
+      auto* data = static_cast<uint8_t*>(File::ReadBinary(job.cachePath, length));
+      if (data != nullptr) {
+        cached = new v8::ScriptCompiler::CachedData(
+            data, length, v8::ScriptCompiler::CachedData::BufferOwned);
+      }
+    }
+    // Owns `cached`.
+    v8::ScriptCompiler::Source source(sourceText, origin, cached);
+    compiled = v8::ScriptCompiler::CompileModule(isolate, &source,
+                                                 cached != nullptr
+                                                     ? v8::ScriptCompiler::kConsumeCodeCache
+                                                     : v8::ScriptCompiler::kNoCompileOptions)
+                   .ToLocal(&mod);
+    cacheConsumed = compiled && cached != nullptr && !cached->rejected;
   }
   if (!compiled) {
     TNS_DEBUG(Esm, "[graph][file-job-compile-fail] %s %s (left to the resolver)",
