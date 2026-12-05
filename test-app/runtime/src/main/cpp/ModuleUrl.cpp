@@ -42,6 +42,31 @@ std::string_view WrittenAuthority(std::string_view url) {
   return authority;
 }
 
+// A fast reject before the parse, which allocates: whether `input` starts
+// with "blob:" as the parser reads a scheme, after leading C0 controls and
+// spaces, in any ASCII case, with tabs and newlines anywhere ignored.
+bool StartsWithBlobScheme(std::string_view input) {
+  size_t i = 0;
+  while (i < input.size() && static_cast<unsigned char>(input[i]) <= 0x20) {
+    i++;
+  }
+  for (const char want : std::string_view("blob:")) {
+    while (i < input.size() &&
+           (input[i] == '\t' || input[i] == '\n' || input[i] == '\r')) {
+      i++;
+    }
+    if (i == input.size()) {
+      return false;
+    }
+    const char c = input[i++];
+    if ((c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c) !=
+        want) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 namespace nativescript::common::platform {
@@ -92,13 +117,7 @@ ModuleUrl ParseModuleUrl(std::string_view input, std::string_view base) {
 }
 
 std::string BlobStoreUrl(std::string_view input) {
-  // Fast reject only: the parser drops leading C0 controls and spaces.
-  size_t first = 0;
-  while (first < input.size() &&
-         static_cast<unsigned char>(input[first]) <= 0x20) {
-    first++;
-  }
-  if (first == input.size() || (input[first] != 'b' && input[first] != 'B')) {
+  if (!StartsWithBlobScheme(input)) {
     return std::string();
   }
   auto url = ada::parse<ada::url_aggregator>(input, nullptr);
