@@ -748,6 +748,7 @@ public class Runtime {
         WorkThreadScheduler mainThreadScheduler = new WorkThreadScheduler(new Handler(Looper.myLooper()));
         DynamicConfiguration dynamicConfiguration = new DynamicConfiguration(0, mainThreadScheduler, null);
         Runtime runtime = initRuntime(dynamicConfiguration);
+        LegacyCodeCaches.removeOnce(config.appDir, config.logger);
         return runtime;
     }
 
