@@ -45,6 +45,9 @@ describe("module and script URLs of files with unusual names", function () {
     var appRoot = __dirname.slice(0, __dirname.length - "/tests".length);
     var fixtureDir = appRoot + "/esm/ident ö";
     var outsidePath = appRoot.slice(0, appRoot.lastIndexOf("/")) + "/ident-outside ö.mjs";
+    var queryDir = fixtureDir + "/q?dir";
+    var siblingRoot = appRoot + "x";
+    var nsModule = require("ns:module");
     var metaBody =
         "export const url = import.meta.url;\n" +
         "export const dirname = import.meta.dirname;\n" +
@@ -82,17 +85,26 @@ describe("module and script URLs of files with unusual names", function () {
         writeFile(fixtureDir + "/h#.mjs", metaBody);
         writeFile(fixtureDir + "/cjs.js", "exports.fail = function () { throw new Error(\"ident\"); };\n");
         writeFile(outsidePath, metaBody);
+        new java.io.File(queryDir).mkdirs();
+        writeFile(queryDir + "/m.mjs", metaBody + "export { url as siblingUrl } from \"./sibling.mjs\";\n");
+        writeFile(queryDir + "/sibling.mjs", "export const url = import.meta.url;\n");
+        new java.io.File(siblingRoot).mkdirs();
+        writeFile(siblingRoot + "/y.mjs", metaBody);
     });
 
-    afterAll(function () {
-        var dirFile = new java.io.File(fixtureDir);
-        var names = dirFile.list();
-        if (names !== null) {
-            for (var i = 0; i < names.length; i++) {
-                new java.io.File(dirFile, names[i]).delete();
+    function deleteTree(file) {
+        var children = file.listFiles();
+        if (children !== null) {
+            for (var i = 0; i < children.length; i++) {
+                deleteTree(children[i]);
             }
         }
-        dirFile.delete();
+        file.delete();
+    }
+
+    afterAll(function () {
+        deleteTree(new java.io.File(fixtureDir));
+        deleteTree(new java.io.File(siblingRoot));
         new java.io.File(outsidePath).delete();
     });
 
@@ -126,6 +138,66 @@ describe("module and script URLs of files with unusual names", function () {
         var m = require(fixtureDir + "/h#.mjs");
         expect(m.url).toBe("file://" + fixtureDir + "/h#.mjs");
         expect(stackOf(m.fail)).toContain("(file://" + fixtureDir + "/h#.mjs:3:");
+    });
+
+    it("invalidates a '%' file name through its own import.meta.url", function (done) {
+        import("~/esm/ident ö/pct%41.mjs").then(function (first) {
+            nsModule.invalidateModules([first.url]);
+            return import("~/esm/ident ö/pct%41.mjs").then(function (second) {
+                expect(second).not.toBe(first);
+                expect(second.url).toBe(first.url);
+                done();
+            });
+        }).catch(rejected(done));
+    });
+
+    it("imports a '#' file name through a file: URL and invalidates it through its import.meta.url", function (done) {
+        var spec = "file://" + fixtureDir + "/h%23.mjs";
+        import(spec).then(function (first) {
+            expect(first.url).toBe("file://" + fixtureDir + "/h#.mjs");
+            nsModule.invalidateModules([first.url]);
+            return import(spec).then(function (second) {
+                expect(second).not.toBe(first);
+                expect(second.url).toBe(first.url);
+                done();
+            });
+        }).catch(rejected(done));
+    });
+
+    it("resolves inside a directory whose name has '?'", function (done) {
+        import("file://" + fixtureDir + "/q%3Fdir/m.mjs").then(function (m) {
+            expect(m.url).toBe("file://" + queryDir + "/m.mjs");
+            expect(m.dirname).toBe(queryDir);
+            expect(m.siblingUrl).toBe("file://" + queryDir + "/sibling.mjs");
+            done();
+        }, rejected(done));
+    });
+
+    // A root-absolute specifier is used as written only when it is under the
+    // app root by whole path segments, after "." and ".." are folded.
+    it("looks up a root-absolute path beside the app root under the app root", function (done) {
+        import(siblingRoot + "/y.mjs").then(function () {
+            expect("resolved").toBe("rejected");
+            done();
+        }, function (e) {
+            expect(e.message).toBe("Cannot find module '" + siblingRoot + "/y.mjs' (tried " +
+                                   appRoot + siblingRoot + "/y.mjs)");
+            return import("file://" + siblingRoot + "/y.mjs").then(function (m) {
+                expect(m.url).toBe("file://" + siblingRoot + "/y.mjs");
+                done();
+            });
+        }).catch(rejected(done));
+    });
+
+    it("does not let '..' in a root-absolute path leave the app root", function (done) {
+        import(appRoot + "/../ident-outside ö.mjs").then(function () {
+            expect("resolved").toBe("rejected");
+            done();
+        }, function (e) {
+            expect(e.message).toBe("Cannot find module '" + appRoot + "/../ident-outside ö.mjs' (tried " +
+                                   appRoot + outsidePath + ")");
+            done();
+        });
     });
 
     it("spells a file outside the app root the same way", function (done) {
