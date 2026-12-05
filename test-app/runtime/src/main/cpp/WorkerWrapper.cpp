@@ -21,6 +21,7 @@
 #include "NativeScriptPlatform.h"
 #include "Runtime.h"
 #include "WorkerEvents.h"
+#include "ns/JsError.h"
 
 #include <unistd.h>
 
@@ -250,15 +251,16 @@ void WorkerWrapper::Terminate() {
         std::lock_guard<std::mutex> lock(workerIsolateMutex_);
         Isolate* isolate = workerIsolate_.load();
         if (isolate != nullptr) {
-            // Legal from any thread: interrupts any JS currently running on the
-            // worker (e.g. a busy loop, including one that follows close()).
-            isolate->TerminateExecution();
             // A pump parked with nothing queued runs no JS, so the interrupt
-            // above never materializes for it - the loop's own flag ends it.
+            // below never materializes for it - the loop's own flag ends it.
+            // Set first, so whatever observes the interrupt also sees the flag.
             auto loop = NativeScriptPlatform::Instance()->LookupEventLoop(isolate);
             if (loop != nullptr) {
                 loop->NoteTerminationRequested();
             }
+            // Legal from any thread: interrupts any JS currently running on the
+            // worker (e.g. a busy loop, including one that follows close()).
+            isolate->TerminateExecution();
         }
     }
 
@@ -302,6 +304,10 @@ size_t WorkerWrapper::OnNearHeapLimit(void* data, size_t currentHeapLimit,
     // before that. The isolate being collected is the one to interrupt.
     Isolate* isolate = Isolate::GetCurrent();
     if (isolate != nullptr) {
+        auto loop = NativeScriptPlatform::Instance()->LookupEventLoop(isolate);
+        if (loop != nullptr) {
+            loop->NoteTerminationRequested();
+        }
         isolate->TerminateExecution();
     }
     worker->Terminate();
@@ -697,6 +703,17 @@ void WorkerWrapper::BackgroundLooper(std::shared_ptr<WorkerWrapper> self) {
         }
         if (!isTerminating_) {
             PassUncaughtExceptionFromWorkerToParent(ex.GetErrorMessage(), workerPath_, "", 0);
+        }
+    } catch (nativescript::common::JsError& ex) {
+        if (jniEnv->ExceptionCheck()) {
+            jniEnv->ExceptionClear();
+        }
+        if (!isTerminating_) {
+            PassUncaughtExceptionFromWorkerToParent(ex.message(), workerPath_, "", 0);
+        }
+    } catch (nativescript::common::Terminated&) {
+        if (jniEnv->ExceptionCheck()) {
+            jniEnv->ExceptionClear();
         }
     } catch (std::exception& ex) {
         DEBUG_WRITE_FORCE("Worker(id=%d) error: c++ exception: %s", workerId_, ex.what());

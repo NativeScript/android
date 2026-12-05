@@ -17,6 +17,7 @@
 #include "JniLocalRef.h"
 #include "NativeScriptAssert.h"
 #include "NativeScriptException.h"
+#include "ns/JsError.h"
 
 using namespace v8;
 
@@ -46,6 +47,10 @@ void RunGuarded(F&& body) {
         body();
     } catch (tns::NativeScriptException& ex) {
         ex.ReThrowToJava();
+    } catch (nativescript::common::JsError& ex) {
+        // No isolate scope is open here to build its JS value in.
+        tns::NativeScriptException(ex.message()).ReThrowToJava();
+    } catch (nativescript::common::Terminated&) {
     } catch (std::exception& ex) {
         DEBUG_WRITE_FORCE("Error: c++ exception in event loop task: %s", ex.what());
     } catch (...) {
@@ -266,20 +271,22 @@ void EventLoop::PostOrderedLocked(Entry entry, double delayMs) {
     }
 }
 
-void EventLoop::PostInternal(std::function<void()> fn) {
+bool EventLoop::PostInternal(std::function<void()> fn) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (stopped_) {
-        return;
+        return false;
     }
     PostInternalLocked(Entry{nullptr, std::move(fn), true, false, 0}, 0);
+    return true;
 }
 
-void EventLoop::PostInternalDelayed(std::function<void()> fn, double delayMs) {
+bool EventLoop::PostInternalDelayed(std::function<void()> fn, double delayMs) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (stopped_) {
-        return;
+        return false;
     }
     PostInternalLocked(Entry{nullptr, std::move(fn), true, false, 0}, delayMs);
+    return true;
 }
 
 void EventLoop::PostInternalBare(std::function<void()> fn) {
@@ -614,6 +621,9 @@ void EventLoop::GuardEntryRun(const std::function<void()>& body) {
         // what() may read a JNI local ref that cannot outlive this dispatch,
         // so only its text is carried
         DeferJavaThrow(std::make_shared<NativeScriptException>(std::string(ex.what())));
+    } catch (nativescript::common::JsError& ex) {
+        DeferJavaThrow(std::make_shared<NativeScriptException>(ex.message()));
+    } catch (nativescript::common::Terminated&) {
     } catch (std::exception& ex) {
         DEBUG_WRITE_FORCE("Error: c++ exception in event loop task: %s", ex.what());
     } catch (...) {
@@ -735,37 +745,54 @@ int EventLoop::RunDueOrderedEntries() {
     return ran;
 }
 
-EventLoop::PumpResult EventLoop::PumpUntil(double deadlineSeconds,
-                                           const std::function<bool()>& settled,
-                                           bool drainLooperWork) {
+nativescript::common::PumpResult EventLoop::PumpUntil(
+        const nativescript::common::Deadline& deadline, const std::function<bool()>& settled,
+        nativescript::common::PumpMode mode, const std::function<void(int waitMs)>& idle) {
+    using nativescript::common::PumpMode;
+    using nativescript::common::PumpResult;
     // home thread only: the drains below take ordered/timer slots and eventfd
     // units that the looper's own dispatch owns on that thread
     NS_DCHECK(looper_ == nullptr || ALooper_forThread() == looper_);
     PumpScope pumpScope;
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::duration<double>(deadlineSeconds);
+    const bool platformWork = mode == PumpMode::kPlatformWork;
     for (;;) {
-        // Both probes: IsExecutionTerminating is true only while JS frames
-        // unwind with the termination exception active, so a pump parked with
-        // nothing queued would never observe TerminateExecution through it.
-        // Termination outranks settlement: consuming a settled result means
-        // running more JS, which a terminating isolate must not do.
-        if (terminationRequested_.load(std::memory_order_acquire) ||
-            isolate_->IsExecutionTerminating()) {
+        // IsExecutionTerminating is true only while JS frames unwind with the
+        // termination exception active, so a pump parked with nothing queued
+        // would never observe TerminateExecution through it; the flag covers
+        // that. A stopped loop drops every post, so nothing can settle
+        // anymore. Termination outranks settlement: consuming a settled
+        // result means running more JS, which a terminating isolate must not
+        // do.
+        if (TerminationRequested() || isolate_->IsExecutionTerminating() || IsStopped()) {
             return PumpResult::kTerminated;
         }
         if (settled()) {
             return PumpResult::kSettled;
         }
-        if (IsStopped()) {
-            // a stopped loop drops every post, so nothing can settle anymore
-            return PumpResult::kTerminated;
-        }
-        if (std::chrono::steady_clock::now() >= deadline) {
+        if (nativescript::common::DeadlinePassed(deadline)) {
             return PumpResult::kDeadline;
         }
-        RunDueInternalWork(drainLooperWork ? DrainFilter::kPumpDeliverable
-                                           : DrainFilter::kNestableV8);
+        if (mode == PumpMode::kNestableOnly) {
+            {
+                v8::Locker locker(isolate_);
+                v8::Isolate::Scope isolateScope(isolate_);
+                v8::Isolate::SuppressMicrotaskExecutionScope noMicrotasks(isolate_);
+                RunDueInternalWork(DrainFilter::kNestableV8);
+            }
+            if (settled()) {
+                // back through the loop head, where termination outranks the
+                // settlement this drain produced
+                continue;
+            }
+            if (idle != nullptr) {
+                idle(kQuietPumpPollMs);
+            } else {
+                WaitForInternalWork(kQuietPumpPollMs);
+            }
+            continue;
+        }
+        RunDueInternalWork(platformWork ? DrainFilter::kPumpDeliverable
+                                        : DrainFilter::kNestableV8);
         {
             // work may enqueue microtasks without entering JS; scopes are
             // re-entrant, so callers already holding them pay nothing
@@ -775,54 +802,18 @@ EventLoop::PumpResult EventLoop::PumpUntil(double deadlineSeconds,
             isolate_->PerformMicrotaskCheckpoint();
         }
         int ranLooperWork = 0;
-        if (drainLooperWork) {
+        if (platformWork) {
             ranLooperWork = RunDueOrderedEntries();
             if (pumpDrainHook_ != nullptr) {
                 ranLooperWork += pumpDrainHook_();
             }
         }
         if (settled()) {
-            // back through the loop head, where termination outranks the
-            // settlement this drain produced
             continue;
         }
         if (ranLooperWork == 0) {
-            WaitForInternalWork(10, /*pumpDeliverable=*/drainLooperWork);
+            WaitForInternalWork(10, /*pumpDeliverable=*/platformWork);
         }
-    }
-}
-
-EventLoop::PumpResult EventLoop::PumpNestableV8TasksUntil(
-        double deadlineSeconds, const std::function<bool()>& settled,
-        const std::function<void(int timeoutMs)>& idle) {
-    NS_DCHECK(looper_ == nullptr || ALooper_forThread() == looper_);
-    PumpScope pumpScope;
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::duration<double>(deadlineSeconds);
-    for (;;) {
-        if (terminationRequested_.load(std::memory_order_acquire) ||
-            isolate_->IsExecutionTerminating()) {
-            return PumpResult::kTerminated;
-        }
-        if (settled()) {
-            return PumpResult::kSettled;
-        }
-        if (IsStopped()) {
-            return PumpResult::kTerminated;
-        }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            return PumpResult::kDeadline;
-        }
-        {
-            v8::Locker locker(isolate_);
-            v8::Isolate::Scope isolateScope(isolate_);
-            v8::Isolate::SuppressMicrotaskExecutionScope noMicrotasks(isolate_);
-            RunDueInternalWork(DrainFilter::kNestableV8);
-        }
-        if (settled()) {
-            continue;
-        }
-        idle(kQuietPumpPollMs);
     }
 }
 
@@ -946,6 +937,9 @@ extern "C" JNIEXPORT void JNICALL Java_com_tns_EventLoopHandler_nativeRunTask(
         loop->ReportDeferredJavaError();
     } catch (tns::NativeScriptException& e) {
         e.ReThrowToJava();
+    } catch (nativescript::common::JsError& e) {
+        tns::NativeScriptException(e.message()).ReThrowToJava();
+    } catch (nativescript::common::Terminated&) {
     } catch (std::exception& e) {
         std::string msg = std::string("Error: c++ exception: ") + e.what();
         tns::NativeScriptException nsEx(msg);

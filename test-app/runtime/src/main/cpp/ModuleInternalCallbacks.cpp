@@ -42,6 +42,8 @@
 #include "RuntimeState.h"
 #include "TraceLog.h"
 #include "robin_hood.h"
+#include "ns/JsError.h"
+#include "ns/V8Flags.h"
 
 using namespace v8;
 using namespace std;
@@ -1904,78 +1906,6 @@ class StreamCompilePool {
   unsigned maxThreads_ = 1;
 };
 
-// `flags` split the way V8's SetFlagsFromString splits them: on whitespace,
-// with nothing after a bare "--". V8 has no public flag getter.
-std::vector<std::string> V8FlagArgs(const std::string& flags) {
-  static constexpr const char* kSpace = " \t\n\v\f\r";
-  std::vector<std::string> args;
-  size_t pos = 0;
-  while (pos < flags.size()) {
-    const size_t start = flags.find_first_not_of(kSpace, pos);
-    if (start == std::string::npos) break;
-    size_t end = flags.find_first_of(kSpace, start);
-    if (end == std::string::npos) end = flags.size();
-    pos = end;
-    std::string arg = flags.substr(start, end - start);
-    if (arg == "--") break;
-    args.push_back(std::move(arg));
-  }
-  return args;
-}
-
-// Whether `flags` turn lazy compilation off, read the way V8 reads a bool
-// flag: an optional second dash, a "no"/"no-" negation, `_` and `-` alike, the
-// last occurrence winning.
-bool FlagsDisableLazyCompile(const std::string& flags) {
-  bool lazy = true;
-  for (std::string arg : V8FlagArgs(flags)) {
-    if (arg.size() < 2 || arg[0] != '-') continue;
-    std::replace(arg.begin(), arg.end(), '_', '-');
-    size_t name = arg[1] == '-' ? 2 : 1;
-    bool negated = false;
-    if (arg.compare(name, 2, "no") == 0) {
-      name += 2;
-      if (name < arg.size() && arg[name] == '-') name++;
-      negated = true;
-    }
-    if (arg.compare(name, std::string::npos, "lazy") == 0 ||
-        arg.compare(name, 5, "lazy=") == 0) {
-      lazy = !negated;
-    }
-  }
-  return !lazy;
-}
-
-// The --stack-size (in KB) that `flags` set, read the way V8 reads an int
-// flag: an optional second dash, `_` and `-` alike, the value after '=' or as
-// the next argument, the last occurrence winning. 0 when none is set.
-size_t FlagsStackSizeKb(const std::string& flags) {
-  const std::vector<std::string> args = V8FlagArgs(flags);
-  size_t kb = 0;
-  for (size_t i = 0; i < args.size(); i++) {
-    std::string arg = args[i];
-    if (arg.size() < 2 || arg[0] != '-') continue;
-    std::replace(arg.begin(), arg.end(), '_', '-');
-    const size_t name = arg[1] == '-' ? 2 : 1;
-    std::string value;
-    if (arg.compare(name, std::string::npos, "stack-size") == 0) {
-      if (i + 1 >= args.size()) break;
-      value = args[++i];
-    } else if (arg.compare(name, 11, "stack-size=") == 0) {
-      value = arg.substr(name + 11);
-    } else {
-      continue;
-    }
-    char* end = nullptr;
-    errno = 0;
-    const long long parsed = std::strtoll(value.c_str(), &end, 10);
-    if (errno == 0 && end != value.c_str() && *end == '\0' && parsed > 0) {
-      kb = static_cast<size_t>(parsed);
-    }
-  }
-  return kb;
-}
-
 // Isolate's Locker, at fetch issue. Null when V8 declines to stream; otherwise
 // the compile is parked in the loader state, its stream empty until the
 // transport feeds it.
@@ -2087,16 +2017,8 @@ bool DispatchStreamedCompile(const std::shared_ptr<AsyncGraphLoad>& load,
 }  // namespace
 
 void NoteAppliedV8Flags(const std::string& flags) {
-  g_eagerStreamedCompiles = FlagsDisableLazyCompile(flags);
-  // Room for the frames above Run() and the guard page, as the 2 MB floor
-  // leaves for V8's default --stack-size.
-  constexpr size_t kHeadroomBytes = 1024 * 1024;
-  constexpr size_t kMinStackBytes = 2 * 1024 * 1024;
-  const size_t stackKb = FlagsStackSizeKb(flags);
-  const size_t maxKb = (SIZE_MAX - kHeadroomBytes) / 1024;
-  g_streamCompileStackBytes =
-      stackKb == 0 ? kMinStackBytes
-                   : std::max(kMinStackBytes, std::min(stackKb, maxKb) * 1024 + kHeadroomBytes);
+  g_eagerStreamedCompiles = nativescript::common::V8FlagsDisableLazyCompile(flags);
+  g_streamCompileStackBytes = nativescript::common::BackgroundCompileStackBytes(flags);
 }
 
 bool HasPendingAsyncModuleGraphWork() {
@@ -2402,6 +2324,12 @@ static void AsyncGraphCompileLocalModule(
     } catch (NativeScriptException& ex) {
       TNS_DEBUG(Esm, "[graph][local-compile-fail] %s %s (left to the resolver)",
                      path.c_str(), ex.GetErrorMessage().c_str());
+      return;
+    } catch (nativescript::common::JsError& ex) {
+      TNS_DEBUG(Esm, "[graph][local-compile-fail] %s %s (left to the resolver)",
+                     path.c_str(), ex.what());
+      return;
+    } catch (nativescript::common::Terminated&) {
       return;
     }
     if (!compiled) {
@@ -2954,10 +2882,8 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate,
   if (timeoutSeconds <= 0.0) timeoutSeconds = kModuleEvaluateDeadlineSeconds;
   // Taken before the walk starts: local modules compile inline inside
   // StartModuleGraphLoad, and that time spends the same budget.
-  const auto deadline =
-      std::chrono::steady_clock::now() +
-      std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-          std::chrono::duration<double>(timeoutSeconds));
+  const nativescript::common::Deadline deadline =
+      nativescript::common::DeadlineAfterSeconds(timeoutSeconds);
   auto done = std::make_shared<bool>(false);
   SyncModuleLoadScope syncLoad(isolate);
   const std::shared_ptr<AsyncGraphLoad> load =
@@ -2981,31 +2907,30 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate,
   std::shared_ptr<EventLoop> eventLoop =
       runtime != nullptr ? runtime->GetEventLoop() : nullptr;
   while (!*done && eventLoop != nullptr) {
-    const double remainingSeconds =
-        std::chrono::duration<double>(deadline - std::chrono::steady_clock::now()).count();
-    EventLoop::PumpResult result;
+    nativescript::common::PumpResult result;
     if (load->pendingHttpFetches > 0 || fileJobSignal == nullptr) {
       result = eventLoop->PumpUntil(
-          remainingSeconds, [&]() { return *done || load->pendingHttpFetches == 0; },
-          /*drainLooperWork=*/true);
+          deadline, [&]() { return *done || load->pendingHttpFetches == 0; },
+          nativescript::common::PumpMode::kPlatformWork);
     } else {
       // Taken before each drain, so a completion posted while the pump drains
       // ends the next wait at once.
       uint64_t seen = fileJobSignal->Generation();
-      result = eventLoop->PumpNestableV8TasksUntil(
-          remainingSeconds, [&]() { return *done || load->pendingHttpFetches > 0; },
-          [&fileJobSignal, &seen](int timeoutMs) {
-            fileJobSignal->WaitForChange(seen, std::chrono::milliseconds(timeoutMs));
+      result = eventLoop->PumpUntil(
+          deadline, [&]() { return *done || load->pendingHttpFetches > 0; },
+          nativescript::common::PumpMode::kNestableOnly,
+          [&fileJobSignal, &seen](int waitMs) {
+            fileJobSignal->WaitForChange(seen, std::chrono::milliseconds(waitMs));
             seen = fileJobSignal->Generation();
           });
     }
-    if (result == EventLoop::PumpResult::kTerminated) {
-      // terminating isolate or stopped loop: nothing can complete the walk,
-      // and the sync takeover below must not start a blocking fetch
+    if (result == nativescript::common::PumpResult::kTerminated) {
+      // terminating isolate or stopped loop: a walk that finished in the
+      // same slice still counts as interrupted
       TNS_DEBUG(Esm, "[graph][pumped][terminated] root=%s", root.c_str());
-      return *done;
+      return false;
     }
-    if (result == EventLoop::PumpResult::kDeadline) {
+    if (result == nativescript::common::PumpResult::kDeadline) {
       break;
     }
   }
@@ -3577,6 +3502,14 @@ static v8::MaybeLocal<v8::Module> LoadResolvedModule(
               resolution.specifier.c_str(), absPath.c_str());
     ex.ReThrowToV8();
     return v8::MaybeLocal<v8::Module>();
+  } catch (nativescript::common::JsError& ex) {
+    TNS_DEBUG(Esm, "[resolver] failed to compile '%s' -> '%s'",
+              resolution.specifier.c_str(), absPath.c_str());
+    ex.ThrowToV8(isolate);
+    return v8::MaybeLocal<v8::Module>();
+  } catch (nativescript::common::Terminated& ex) {
+    ex.ThrowToV8(isolate);
+    return v8::MaybeLocal<v8::Module>();
   }
 }
 
@@ -3916,6 +3849,20 @@ static void SettleDynamicImport(v8::Isolate* isolate, v8::Local<v8::Context> con
                   isolate, "Native error during dynamic import"));
     nativeTc.Reset();
     resolver->Reject(context, error).FromMaybe(false);
+  } catch (nativescript::common::JsError& ex) {
+    TNS_DEBUG(Esm, "[dyn-import] native failed %s", normalizedSpec.c_str());
+    v8::Local<v8::Value> error = ex.ToV8(isolate);
+    if (!error.IsEmpty()) {
+      resolver->Reject(context, error).FromMaybe(false);
+    }
+  } catch (nativescript::common::Terminated& ex) {
+    v8::TryCatch terminatedTc(isolate);
+    ex.ThrowToV8(isolate);
+    if (terminatedTc.HasCaught()) {
+      v8::Local<v8::Value> error = terminatedTc.Exception();
+      terminatedTc.Reset();
+      resolver->Reject(context, error).FromMaybe(false);
+    }
   }
 }
 
@@ -4678,6 +4625,20 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
                   isolate, "Native error during dynamic import"));
     nativeTc.Reset();
     resolver->Reject(context, error).FromMaybe(false);
+  } catch (nativescript::common::JsError& ex) {
+    TNS_DEBUG(Esm, "[dyn-import] native failed %s", normalizedSpec.c_str());
+    v8::Local<v8::Value> error = ex.ToV8(isolate);
+    if (!error.IsEmpty()) {
+      resolver->Reject(context, error).FromMaybe(false);
+    }
+  } catch (nativescript::common::Terminated& ex) {
+    v8::TryCatch terminatedTc(isolate);
+    ex.ThrowToV8(isolate);
+    if (terminatedTc.HasCaught()) {
+      v8::Local<v8::Value> error = terminatedTc.Exception();
+      terminatedTc.Reset();
+      resolver->Reject(context, error).FromMaybe(false);
+    }
   }
 
   return scope.Escape(resolver->GetPromise());
@@ -4951,6 +4912,10 @@ void ConfigureLoaderCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
         }
     } catch (NativeScriptException& e) {
         e.ReThrowToV8();
+    } catch (nativescript::common::JsError& e) {
+        e.ThrowToV8(isolate);
+    } catch (nativescript::common::Terminated& e) {
+        e.ThrowToV8(isolate);
     } catch (std::exception& e) {
         NativeScriptException nsEx(std::string("Error: c++ exception: ") + e.what() + "\n");
         nsEx.ReThrowToV8();
@@ -5006,6 +4971,10 @@ void InvalidateModulesCallback(const v8::FunctionCallbackInfo<v8::Value>& info) 
         tns::InvalidateModules(isolate, ctx, urls);
     } catch (NativeScriptException& e) {
         e.ReThrowToV8();
+    } catch (nativescript::common::JsError& e) {
+        e.ThrowToV8(isolate);
+    } catch (nativescript::common::Terminated& e) {
+        e.ThrowToV8(isolate);
     } catch (std::exception& e) {
         NativeScriptException nsEx(std::string("Error: c++ exception: ") + e.what() + "\n");
         nsEx.ReThrowToV8();
@@ -5031,6 +5000,10 @@ void GetLoadedModuleUrlsCallback(const v8::FunctionCallbackInfo<v8::Value>& info
         info.GetReturnValue().Set(result);
     } catch (NativeScriptException& e) {
         e.ReThrowToV8();
+    } catch (nativescript::common::JsError& e) {
+        e.ThrowToV8(isolate);
+    } catch (nativescript::common::Terminated& e) {
+        e.ThrowToV8(isolate);
     } catch (std::exception& e) {
         NativeScriptException nsEx(std::string("Error: c++ exception: ") + e.what() + "\n");
         nsEx.ReThrowToV8();
@@ -5054,7 +5027,7 @@ void HttpFetchDiagnosticsCallback(const v8::FunctionCallbackInfo<v8::Value>& inf
             ModuleFetchHostClassOf(ArgConverter::ToString(isolate, info[0]));
     v8::Local<v8::Object> result = v8::Object::New(isolate);
     if (!result->CreateDataProperty(context, ToV8String(isolate, "transport"),
-                                    ToV8String(isolate, ActiveModuleTransportName()))
+                                    ToV8String(isolate, nativescript::common::platform::HttpTransport().Name()))
                  .FromMaybe(false) ||
         !result->CreateDataProperty(context, ToV8String(isolate, "hostClass"),
                                     ToV8String(isolate, ModuleFetchHostClassName(hostClass)))
@@ -5091,16 +5064,12 @@ void SetHttpCacheEnabledCallback(const v8::FunctionCallbackInfo<v8::Value>& info
 }
 
 void ClearHttpCacheCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
-    try {
-        ClearModuleHttpCache();
-    } catch (NativeScriptException& e) {
-        e.ReThrowToV8();
-    } catch (std::exception& e) {
-        NativeScriptException nsEx(std::string("Error: c++ exception: ") + e.what() + "\n");
-        nsEx.ReThrowToV8();
-    } catch (...) {
-        NativeScriptException nsEx(std::string("Error: c++ exception!"));
-        nsEx.ReThrowToV8();
+    const CacheOpResult cleared = ClearModuleHttpCache();
+    if (!cleared.ok) {
+        v8::Isolate* isolate = info.GetIsolate();
+        isolate->ThrowException(v8::Exception::Error(ToV8String(
+                isolate, cleared.error.empty() ? "Could not clear the HTTP module cache"
+                                               : cleared.error)));
     }
 }
 
@@ -5139,6 +5108,10 @@ bool BuildNsModuleBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> 
                 info.GetReturnValue().Set(ToV8String(iso, key));
             } catch (NativeScriptException& e) {
                 e.ReThrowToV8();
+            } catch (nativescript::common::JsError& e) {
+                e.ThrowToV8(iso);
+            } catch (nativescript::common::Terminated& e) {
+                e.ThrowToV8(iso);
             } catch (std::exception& e) {
                 NativeScriptException nsEx(std::string("Error: c++ exception: ") + e.what() +
                                            "\n");

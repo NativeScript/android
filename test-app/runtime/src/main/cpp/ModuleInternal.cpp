@@ -26,6 +26,7 @@
 #include "Runtime.h"
 #include "RuntimeState.h"
 #include "TraceLog.h"
+#include "ns/JsError.h"
 #include <sstream>
 #include <libgen.h>
 #include <dlfcn.h>
@@ -455,6 +456,10 @@ void ModuleInternal::DispatchRequire(const v8::FunctionCallbackInfo<v8::Value>& 
         thiz->RequireCallbackImpl(args, honorEvaluationOptions);
     } catch (NativeScriptException& e) {
         e.ReThrowToV8();
+    } catch (nativescript::common::JsError& e) {
+        e.ThrowToV8(isolate);
+    } catch (nativescript::common::Terminated& e) {
+        e.ThrowToV8(isolate);
     } catch (std::exception e) {
         stringstream ss;
         ss << "Error: c++ exception: " << e.what() << endl;
@@ -602,7 +607,11 @@ void ModuleInternal::Load(Local<Context> context, const string& path) {
         }
         // The entry runs before this thread's event loop does, so its graph can
         // only make progress from the pump inside LoadESModule.
-        LoadESModule(isolate, path, BootEntryEvaluationOptions(isHttpModule));
+        Local<Value> moduleNamespace =
+                LoadESModule(isolate, path, BootEntryEvaluationOptions(isHttpModule));
+        if (moduleNamespace.IsEmpty()) {
+            throw NativeScriptException("ES module load returned no namespace for entry " + path);
+        }
         if (isHttpModule) {
             TNS_DEBUG(Esm, "run-module http-esm ok %s", NormalizeHttpModuleUrl(path).c_str());
         }
@@ -631,6 +640,10 @@ void ModuleInternal::LoadWorker(Local<Context> context, const string& path) {
         Load(context, path);
     } catch (NativeScriptException& e) {
         e.ReThrowToV8();
+    } catch (nativescript::common::JsError& e) {
+        e.ThrowToV8(isolate);
+    } catch (nativescript::common::Terminated&) {
+        // A terminating worker reports nothing to its onerror.
     }
 
     if (tc.HasCaught()) {
@@ -1220,6 +1233,25 @@ namespace {
             "loop cannot be pumped re-entrantly. Call it from a task context, or use import().");
 }
 
+// Whether the isolate must not load anything more: V8 is unwinding a
+// termination, one was requested of the isolate's loop (V8 reports it only
+// once JS runs again), or the loop has stopped and can deliver nothing.
+bool LoadInterruptedByTermination(Isolate* isolate) {
+    if (isolate->IsExecutionTerminating()) {
+        return true;
+    }
+    Runtime* runtime = Runtime::TryGetRuntime(isolate);
+    std::shared_ptr<EventLoop> loop = runtime != nullptr ? runtime->GetEventLoop() : nullptr;
+    return loop != nullptr && (loop->TerminationRequested() || loop->IsStopped());
+}
+
+// No V8 error can be built on a terminating isolate; each boundary decides
+// what the interruption means.
+[[noreturn]] void ThrowLoadTerminated(const std::string& canonicalPath, const char* phase) {
+    LogEsmPhase(canonicalPath, phase, "terminated");
+    throw nativescript::common::Terminated();
+}
+
 // Evicts the module and surfaces the rejection reason. Always throws, in every
 // build — the reason has to reach the boundary handler that reports it.
 [[noreturn]] void ThrowModuleEvaluationRejection(Isolate* isolate, Local<Promise> promise,
@@ -1334,9 +1366,11 @@ MaybeLocal<Promise> tns::EvaluateModuleGraph(Isolate* isolate, Local<Context> co
     std::shared_ptr<EventLoop> eventLoop = runtime != nullptr ? runtime->GetEventLoop() : nullptr;
 
     bool settled = false;
+    bool rejected = false;
     // Probed before the first pump iteration: a synchronous graph's evaluation
     // promise is already settled when Evaluate() returns, so it never pays for
-    // a pump slice.
+    // a pump slice. It only records the outcome: a rejection is thrown once the
+    // pump has returned, so a termination in the same slice outranks it.
     const auto probe = [&]() {
         if (promiseTc.HasCaught()) {
             return true;
@@ -1346,20 +1380,30 @@ MaybeLocal<Promise> tns::EvaluateModuleGraph(Isolate* isolate, Local<Context> co
             return false;
         }
         settled = true;
-        if (state == Promise::kRejected) {
-            ThrowModuleEvaluationRejection(isolate, promise, promiseTc, canonicalPath);
-        }
-        LogEsmPhase(canonicalPath, "evaluate", "promise-resolved");
+        rejected = state == Promise::kRejected;
         return true;
     };
 
     if (!probe() && eventLoop != nullptr) {
-        if (eventLoop->PumpUntil(options.deadlineSeconds, probe, options.pumpRunLoop) ==
-            EventLoop::PumpResult::kTerminated) {
-            // terminating isolate (worker.terminate) or a stopped loop: no
-            // outcome to report, and no timeout to mislabel it with
-            return MaybeLocal<Promise>();
+        if (eventLoop->PumpUntil(nativescript::common::DeadlineAfterSeconds(options.deadlineSeconds),
+                                 probe,
+                                 options.pumpRunLoop ? nativescript::common::PumpMode::kPlatformWork
+                                                     : nativescript::common::PumpMode::kV8Tasks) ==
+            nativescript::common::PumpResult::kTerminated) {
+            // Only a still-pending promise leaves a half-evaluated module in
+            // the registry; one that settled is complete and stays.
+            if (promise->State() == Promise::kPending) {
+                RemoveModuleFromRegistry(isolate, canonicalPath);
+            }
+            ThrowLoadTerminated(canonicalPath, "evaluate");
         }
+    }
+
+    if (rejected) {
+        ThrowModuleEvaluationRejection(isolate, promise, promiseTc, canonicalPath);
+    }
+    if (settled) {
+        LogEsmPhase(canonicalPath, "evaluate", "promise-resolved");
     }
 
     if (!settled && promise->State() == Promise::kPending) {
@@ -1476,10 +1520,10 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
     if (isHttpModule) {
         logPhase("compile", "delegate-http");
         RunModuleGraphLoadPumped(isolate, context, requestPath, kModuleEvaluateDeadlineSeconds);
-        if (isolate->IsExecutionTerminating()) {
-            // no outcome to report, and the sync loader below must not start
-            // a blocking fetch on a terminating isolate
-            return Local<Value>();
+        if (LoadInterruptedByTermination(isolate)) {
+            // the sync loader below must not start a blocking fetch on a
+            // terminating isolate
+            ThrowLoadTerminated(canonicalPath, "load");
         }
         // The loader throws the classifier's reason (status, MIME or
         // transport); catch it so it lands in the message instead of staying
@@ -1554,10 +1598,10 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
             // no timers or other JS.
             RunModuleGraphLoadPumped(isolate, context, canonicalPath,
                                      kModuleEvaluateDeadlineSeconds);
-            if (isolate->IsExecutionTerminating()) {
+            if (LoadInterruptedByTermination(isolate)) {
                 // a background job may not have registered the root yet, and
                 // the inline fallback must not compile on a terminating isolate
-                return Local<Value>();
+                ThrowLoadTerminated(canonicalPath, "load");
             }
             auto walkedIt = registry.find(canonicalPath);
             if (walkedIt != registry.end()) {

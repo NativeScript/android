@@ -174,12 +174,16 @@ class JsV8InspectorClient : V8InspectorClient, v8_inspector::V8Inspector::Channe
         // memory location with the bitfields above, which the main thread
         // writes.
         std::atomic<bool> isConnected_;
-        // Global refs to the websockets whose frontend has the HTTP module cache
-        // disabled, each holding one AddModuleHttpCacheInspectorDisable count
-        // until it re-enables it or its socket closes. A replaced frontend's
-        // socket can outlive connection_, so this is not tied to it. Guarded by
-        // connectionMutex_.
-        std::vector<jobject> cacheDisabledBy_;
+        // The websockets whose frontend has the HTTP module cache disabled,
+        // each a global ref and the holder id it disables the cache under
+        // (SetModuleHttpCacheDisabledBy) until it re-enables it or its socket
+        // closes. A replaced frontend's socket can outlive connection_, so this
+        // is not tied to it. Guarded by connectionMutex_.
+        struct CacheHolder {
+            jobject socket;
+            uint64_t id;
+        };
+        std::vector<CacheHolder> cacheDisabledBy_;
 
 
     // {N} specific helpers

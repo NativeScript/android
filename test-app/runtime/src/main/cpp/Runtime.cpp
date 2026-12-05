@@ -37,6 +37,7 @@
 #include "NativeScriptAssert.h"
 #include "NativeScriptException.h"
 #include "NativeScriptPlatform.h"
+#include "RuntimeCommonPlatform.h"
 #include "RuntimeState.h"
 #include "napi/NapiEnv.h"
 #include "Performance.h"
@@ -147,6 +148,7 @@ Runtime::Runtime(JNIEnv* env, jobject runtime, int id)
   m_runtime = env->NewGlobalRef(runtime);
   m_objectManager = new ObjectManager(m_runtime);
   m_state = std::make_unique<RuntimeState>();
+  m_stateBag = std::make_unique<nativescript::common::IsolateStateBag>();
   RuntimeGates::Open(id, this);
   {
     std::lock_guard<std::mutex> lock(s_runtimeCacheMutex);
@@ -233,6 +235,7 @@ void Runtime::Init(JNIEnv* env, jstring filesPath, jstring nativeLibDir,
   Constants::APP_ROOT_FOLDER_PATH = filesRoot + "/app/";
   Constants::V8_STARTUP_FLAGS = options.v8Flags;
   Constants::V8_CACHE_COMPILED_CODE = options.codeCache;
+  InitLoaderConfig(filesRoot + "/app");
   m_discardUncaughtJsExceptions = options.discardUncaughtJsExceptions;
   // AppConfig validates and warns about unknown values; anything that is not
   // "throw" behaves as the default.
@@ -371,12 +374,14 @@ static void HoldBootBackstop(v8::Isolate* isolate, const std::string& entryPath)
     // iOS pumps its runloop, and Java Handler messages cannot dispatch while
     // this frame holds the launching thread — so an entry parked on a JS
     // timer or a worker reply settles here.
-    const EventLoop::PumpResult result = eventLoop->PumpUntil(
-            deadlineSeconds,
+    const nativescript::common::PumpResult result = eventLoop->PumpUntil(
+            nativescript::common::DeadlineAfterSeconds(deadlineSeconds),
             [&]() {
               if (entryPending) {
-                EntryEvaluationState state = ModuleInternal::PollEntryEvaluation(
-                        isolate, entryPath, &entryRejectionReason);
+                // No reason here: stringifying it can run JS, which a pump's
+                // predicate must not.
+                EntryEvaluationState state =
+                        ModuleInternal::PollEntryEvaluation(isolate, entryPath, nullptr);
                 // Once it settles, stop probing for good.
                 entryPending = state == EntryEvaluationState::kPending;
                 entryRejected = state == EntryEvaluationState::kRejected;
@@ -384,11 +389,14 @@ static void HoldBootBackstop(v8::Isolate* isolate, const std::string& entryPath)
               return entryRejected ||
                      (!entryPending && !tns::HasPendingAsyncModuleGraphWork());
             },
-            /*drainLooperWork=*/true);
-    if (result == EventLoop::PumpResult::kTerminated && !entryRejected) {
+            nativescript::common::PumpMode::kPlatformWork);
+    if (result == nativescript::common::PumpResult::kTerminated && !entryRejected) {
       // terminating isolate or stopped loop: no outcome to report, and no
       // timeout to mislabel it with
       return;
+    }
+    if (entryRejected) {
+      ModuleInternal::PollEntryEvaluation(isolate, entryPath, &entryRejectionReason);
     }
   }
 
@@ -1370,6 +1378,9 @@ void Runtime::DestroyRuntime() {
   // v8::Persistents, which have to be released while the isolate is alive.
   if (m_state != nullptr) {
     m_state->Clear();
+  }
+  if (m_stateBag != nullptr) {
+    m_stateBag->Close();
   }
 
   // New pins are refused from here on; the isolate is disposed only once the

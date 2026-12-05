@@ -34,6 +34,11 @@ ModuleUrl ParseModuleUrl(const std::string& input, const std::string& base);
 // not an http(s) URL.
 std::string NormalizeHttpModuleUrl(const std::string& input);
 
+// The WHATWG origin (`scheme://host[:port]`, default port omitted, host
+// lowercased) of an absolute http(s) URL; empty for anything else. Never part
+// of a module's identity, which keeps the authority as written.
+std::string HttpUrlOrigin(const std::string& url);
+
 // The key the blob URL store is looked up by for `input`, per the File API's
 // blob URL resolution: the URL serialized without its fragment, a query kept.
 // Empty when `input` is not an absolute blob: URL.

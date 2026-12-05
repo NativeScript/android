@@ -205,13 +205,13 @@ class SyncModuleLoadScope {
 // Synchronous wrapper for callers that need the graph ready before
 // continuing: starts the walk, then pumps the isolate's event loop in place
 // until it settles or `timeoutSeconds` elapses; the same deadline bounds the
-// walk's fetches. With an http(s) fetch outstanding the pump is
-// EventLoop::PumpUntil's looper-equivalent drain; while only background file
-// loads are outstanding it is PumpNestableV8TasksUntil, which runs no timers or
-// other JS. A graph of small local files completes entirely inside
+// walk's fetches. With an http(s) fetch outstanding the pump runs
+// PumpMode::kPlatformWork; while only background file loads are outstanding
+// it runs kNestableOnly, which runs no timers or other JS. A graph of small local files completes entirely inside
 // StartModuleGraphLoad, so this returns without entering a pump at all.
 // Returns true when the walk completed (regardless of root success — the
-// caller's own load path reports root failures).
+// caller's own load path reports root failures); false when it timed out or
+// the isolate is terminating, which the caller tells apart.
 bool RunModuleGraphLoadPumped(v8::Isolate* isolate,
                               v8::Local<v8::Context> context,
                               const std::string& root, double timeoutSeconds);
