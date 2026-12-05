@@ -25,6 +25,7 @@
 #include "NativeScriptPlatform.h"
 #include "Runtime.h"
 #include "TraceLog.h"
+#include "ada/ada.h"
 #include "ns/AppFiles.h"
 #include "ns/IsolateState.h"
 #include "ns/LoaderConfig.h"
@@ -79,6 +80,9 @@ void InitLoaderConfig(std::string appRoot, std::string codeCacheDir) {
     std::call_once(once, [&appRoot, &codeCacheDir] {
         nativescript::common::LoaderConfig config;
         config.appRoot = std::move(appRoot);
+        config.appRootOrigin = "file://" + config.appRoot;
+        config.legacyOrigins = true;
+        config.virtualFileRoots = {"/app", "/android_asset/app"};
         config.isDebug = IsDebuggable();
         config.codeCacheEnabled = Constants::V8_CACHE_COMPILED_CODE && !config.isDebug;
         config.codeCacheDir = std::move(codeCacheDir);
@@ -139,6 +143,32 @@ std::string NormalizeHttpModuleUrl(const std::string& input) {
 
 std::string HttpUrlOrigin(const std::string& url) {
     return tns::HttpUrlOrigin(url);
+}
+
+std::optional<UrlParts> ParseUrl(std::string_view input, std::string_view base) {
+    ada::result<ada::url_aggregator> url;
+    if (base.empty()) {
+        url = ada::parse<ada::url_aggregator>(input, nullptr);
+    } else {
+        auto baseUrl = ada::parse<ada::url_aggregator>(base, nullptr);
+        if (!baseUrl) {
+            return std::nullopt;
+        }
+        url = ada::parse<ada::url_aggregator>(input, &baseUrl.value());
+    }
+    if (!url) {
+        return std::nullopt;
+    }
+    UrlParts parts;
+    parts.href = std::string(url->get_href());
+    parts.protocol = std::string(url->get_protocol());
+    parts.host = std::string(url->get_host());
+    parts.pathname = std::string(url->get_pathname());
+    if (url->has_search()) {
+        const std::string_view search = url->get_search();
+        parts.query = search.empty() ? std::string() : std::string(search.substr(1));
+    }
+    return parts;
 }
 
 const LoaderConfig& Loader() {
