@@ -73,9 +73,6 @@ v8::Local<v8::FunctionTemplate> URLImpl::GetCtor(v8::Isolate *isolate) {
             ArgConverter::ConvertToV8String(isolate, "host"),
             GetHost, SetHost);
     tmpl->SetNativeDataProperty(
-            ArgConverter::ConvertToV8String(isolate, "hash"),
-            GetHash, SetHash);
-    tmpl->SetNativeDataProperty(
             ArgConverter::ConvertToV8String(isolate, "hostname"),
             GetHostName, SetHostName);
     tmpl->SetNativeDataProperty(
