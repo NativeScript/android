@@ -17,6 +17,7 @@
 #include "JniLocalRef.h"
 #include "NativeScriptAssert.h"
 #include "NativeScriptException.h"
+#include "ns/JsError.h"
 
 using namespace v8;
 
@@ -46,6 +47,10 @@ void RunGuarded(F&& body) {
         body();
     } catch (tns::NativeScriptException& ex) {
         ex.ReThrowToJava();
+    } catch (nativescript::common::JsError& ex) {
+        // No isolate scope is open here to build its JS value in.
+        tns::NativeScriptException(ex.message()).ReThrowToJava();
+    } catch (nativescript::common::Terminated&) {
     } catch (std::exception& ex) {
         DEBUG_WRITE_FORCE("Error: c++ exception in event loop task: %s", ex.what());
     } catch (...) {
@@ -614,6 +619,9 @@ void EventLoop::GuardEntryRun(const std::function<void()>& body) {
         // what() may read a JNI local ref that cannot outlive this dispatch,
         // so only its text is carried
         DeferJavaThrow(std::make_shared<NativeScriptException>(std::string(ex.what())));
+    } catch (nativescript::common::JsError& ex) {
+        DeferJavaThrow(std::make_shared<NativeScriptException>(ex.message()));
+    } catch (nativescript::common::Terminated&) {
     } catch (std::exception& ex) {
         DEBUG_WRITE_FORCE("Error: c++ exception in event loop task: %s", ex.what());
     } catch (...) {
@@ -946,6 +954,9 @@ extern "C" JNIEXPORT void JNICALL Java_com_tns_EventLoopHandler_nativeRunTask(
         loop->ReportDeferredJavaError();
     } catch (tns::NativeScriptException& e) {
         e.ReThrowToJava();
+    } catch (nativescript::common::JsError& e) {
+        tns::NativeScriptException(e.message()).ReThrowToJava();
+    } catch (nativescript::common::Terminated&) {
     } catch (std::exception& e) {
         std::string msg = std::string("Error: c++ exception: ") + e.what();
         tns::NativeScriptException nsEx(msg);

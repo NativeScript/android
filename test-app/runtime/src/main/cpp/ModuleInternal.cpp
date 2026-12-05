@@ -26,6 +26,7 @@
 #include "Runtime.h"
 #include "RuntimeState.h"
 #include "TraceLog.h"
+#include "ns/JsError.h"
 #include <sstream>
 #include <libgen.h>
 #include <dlfcn.h>
@@ -455,6 +456,10 @@ void ModuleInternal::DispatchRequire(const v8::FunctionCallbackInfo<v8::Value>& 
         thiz->RequireCallbackImpl(args, honorEvaluationOptions);
     } catch (NativeScriptException& e) {
         e.ReThrowToV8();
+    } catch (nativescript::common::JsError& e) {
+        e.ThrowToV8(isolate);
+    } catch (nativescript::common::Terminated&) {
+        // The isolate is going away; there is nothing for JS to observe.
     } catch (std::exception e) {
         stringstream ss;
         ss << "Error: c++ exception: " << e.what() << endl;
@@ -631,6 +636,10 @@ void ModuleInternal::LoadWorker(Local<Context> context, const string& path) {
         Load(context, path);
     } catch (NativeScriptException& e) {
         e.ReThrowToV8();
+    } catch (nativescript::common::JsError& e) {
+        e.ThrowToV8(isolate);
+    } catch (nativescript::common::Terminated&) {
+        // A terminating worker reports nothing to its onerror.
     }
 
     if (tc.HasCaught()) {

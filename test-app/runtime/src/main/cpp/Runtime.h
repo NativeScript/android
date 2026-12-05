@@ -14,6 +14,7 @@
 #include "Timers.h"
 #include "EventLoop.h"
 #include "AdmissionGate.h"
+#include "ns/IsolateStateBag.h"
 #include <atomic>
 #include <condition_variable>
 #include <optional>
@@ -181,6 +182,14 @@ class Runtime {
          */
         RuntimeState* GetState() const {
             return m_state.get();
+        }
+
+        /*
+         * The shared core's per-isolate state (ns/IsolateState.h). Closed in
+         * DestroyRuntime after RuntimeState, while the isolate is still alive.
+         */
+        nativescript::common::IsolateStateBag* GetStateBag() const {
+            return m_stateBag.get();
         }
 
         bool IsMainThread() const {
@@ -420,6 +429,8 @@ class Runtime {
         std::shared_ptr<EventLoop> m_eventLoop;
 
         std::unique_ptr<RuntimeState> m_state;
+
+        std::unique_ptr<nativescript::common::IsolateStateBag> m_stateBag;
 
         napi_env m_napiEnv = nullptr;
 

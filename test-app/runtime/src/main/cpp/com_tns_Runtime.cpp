@@ -11,6 +11,7 @@
 #include "ModuleUrl.h"
 #include "ModuleInternal.h"
 #include "EventLoop.h"
+#include "ns/JsError.h"
 #include <cstring>
 #include <optional>
 #include <sstream>
@@ -232,6 +233,15 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_runModule(JNIEnv* _env, jobject o
         runtime->RunModule(_env, obj, scriptFile);
     } catch (NativeScriptException& e) {
         e.ReThrowToJava();
+    } catch (nativescript::common::JsError& e) {
+        v8::Local<v8::Value> error = e.ToV8(isolate);
+        if (error.IsEmpty()) {
+            NativeScriptException(e.message()).ReThrowToJava();
+        } else {
+            NativeScriptException(isolate, error, e.message()).ReThrowToJava();
+        }
+    } catch (nativescript::common::Terminated&) {
+        // A terminated boot has no outcome to report.
     } catch (std::exception e) {
         stringstream ss;
         ss << "Error: c++ exception: " << e.what() << endl;

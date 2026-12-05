@@ -21,6 +21,7 @@
 #include "NativeScriptPlatform.h"
 #include "Runtime.h"
 #include "WorkerEvents.h"
+#include "ns/JsError.h"
 
 #include <unistd.h>
 
@@ -697,6 +698,17 @@ void WorkerWrapper::BackgroundLooper(std::shared_ptr<WorkerWrapper> self) {
         }
         if (!isTerminating_) {
             PassUncaughtExceptionFromWorkerToParent(ex.GetErrorMessage(), workerPath_, "", 0);
+        }
+    } catch (nativescript::common::JsError& ex) {
+        if (jniEnv->ExceptionCheck()) {
+            jniEnv->ExceptionClear();
+        }
+        if (!isTerminating_) {
+            PassUncaughtExceptionFromWorkerToParent(ex.message(), workerPath_, "", 0);
+        }
+    } catch (nativescript::common::Terminated&) {
+        if (jniEnv->ExceptionCheck()) {
+            jniEnv->ExceptionClear();
         }
     } catch (std::exception& ex) {
         DEBUG_WRITE_FORCE("Worker(id=%d) error: c++ exception: %s", workerId_, ex.what());
