@@ -187,7 +187,7 @@ WorkerWrapper::WorkerWrapper(Isolate* parentIsolate, int workerId, std::string w
           priority_(priority),
           limits_(std::move(limits)),
           // Runs on the parent's thread, so this is the parent's live vocabulary.
-          inheritedVocabulary_(CaptureLoaderVocabulary(parentIsolate)),
+          inheritedVocabulary_(nativescript::common::loader::CaptureLoaderVocabulary(parentIsolate)),
           inheritedLoaderConfig_(
                   nativescript::common::loader::CaptureLoaderConfig(parentIsolate)),
           poWorker_(new Persistent<Object>(parentIsolate, workerObject)),
@@ -614,7 +614,7 @@ void WorkerWrapper::BackgroundLooper(std::shared_ptr<WorkerWrapper> self) {
                 Context::Scope context_scope(context);
 
                 // Before any module load runs in this isolate.
-                InstallLoaderVocabulary(isolate, inheritedVocabulary_);
+                nativescript::common::loader::InstallLoaderVocabulary(isolate, inheritedVocabulary_);
 
 #ifdef APPLICATION_IN_DEBUG
                 // Expose this worker to an attached Chrome DevTools frontend

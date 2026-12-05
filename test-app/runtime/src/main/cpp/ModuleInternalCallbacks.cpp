@@ -51,6 +51,8 @@
 #include "ns/loader/FileCompile.h"
 #include "ns/loader/LoaderState.h"
 #include "ns/loader/ModuleIdentity.h"
+#include "ns/loader/ModuleRegistry.h"
+#include "ns/loader/Resolver.h"
 
 using namespace v8;
 using namespace std;
@@ -58,10 +60,10 @@ using namespace tns;
 using nativescript::common::loader::HasUrlScheme;
 using nativescript::common::loader::IsHttpRegistryKey;
 using nativescript::common::loader::KeyPath;
-using nativescript::common::loader::ModuleQuery;
-using nativescript::common::loader::NormalizePath;
 namespace loader = nativescript::common::loader;
 namespace platform = nativescript::common::platform;
+using nativescript::common::loader::ModuleResolution;
+using nativescript::common::loader::UnresolvedModuleMessage;
 
 namespace tns {
 
@@ -97,34 +99,6 @@ static bool IsFile(const std::string& path) {
   return (st.st_mode & S_IFMT) == S_IFREG;
 }
 
-// Append `ext` if `path` doesn't already carry it.
-static std::string WithExtension(const std::string& path, const std::string& ext) {
-  if (path.size() >= ext.size() &&
-      path.compare(path.size() - ext.size(), ext.size(), ext) == 0) {
-    return path;
-  }
-  return path + ext;
-}
-
-// Application filesystem root for on-disk .mjs/.js resolution.
-// Mirrors Module.java's getApplicationFilesPath + "/app". Cached after first
-// JNI call — the value is process-stable, and re-entering JNI on every
-// resolver hit would add avoidable overhead to hot module-graph walks.
-static std::string GetApplicationPath() {
-  static std::string cached;
-  static std::once_flag flag;
-  std::call_once(flag, []() {
-    JEnv env;
-    jstring applicationFilesPath = (jstring)env.CallStaticObjectMethod(
-        ModuleInternal::MODULE_CLASS,
-        ModuleInternal::GET_APPLICATION_FILES_PATH_METHOD_ID);
-    if (applicationFilesPath != nullptr) {
-      cached = ArgConverter::jstringToString(applicationFilesPath) + "/app";
-    }
-  });
-  return cached;
-}
-
 // The path of a file module's registry key: empty for a key that names no file
 // (http(s), blob:, builtins).
 static std::string FileKeyPath(const std::string& key) {
@@ -139,20 +113,13 @@ static void DrainStreamedCompilesForIsolate(v8::Isolate* isolate);
 static v8::MaybeLocal<v8::Module> CompileJsonTextAsEsModule(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
     const std::string& jsonText, const std::string& registryAbsPath,
-    const std::string& displayUrl);
+    const std::string& filePath, const std::string& displayUrl);
 static void RejectAndClearInvalidatedModuleState(v8::Isolate* isolate,
                                                  v8::Local<v8::Context> context,
                                                  const std::string& registryKey);
 
 namespace {
 struct AsyncGraphLoad;
-
-// One require(esm) exports facade and the module it wraps. Held as a pair
-// because identity hashes collide: lookups compare the target handle.
-struct RequireFacadeEntry {
-  v8::Global<v8::Module> target;
-  v8::Global<v8::Module> facade;
-};
 
 // ─────────────────────────────────────────────────────────────
 // Off-thread compile of large HTTP module bodies
@@ -377,6 +344,10 @@ static size_t g_streamCompileStackBytes = 2 * 1024 * 1024;
 // read the cross-isolate export table and emit bogus errors like:
 //   SyntaxError: The requested module 'X' does not provide an export named 'Y'
 //
+// The registry, the vocabulary and the require(esm) facades are the shared
+// core's (ns/loader/ModuleRegistry.h, ns/loader/LoaderState.h); this state
+// holds what only this runtime's loading machinery needs.
+//
 // Lifetime: the state lives in a RuntimeState slot, so it is destroyed with
 // the runtime (Runtime::DestroyRuntime → RuntimeState::Clear), on the
 // runtime's own thread while the isolate is still alive — which lets the
@@ -384,12 +355,6 @@ static size_t g_streamCompileStackBytes = 2 * 1024 * 1024;
 // to static/thread destructors, where a post-disposal Reset would crash.
 // Access from the isolate's own thread only, per the slot contract.
 struct ModuleLoaderState {
-  ModuleHandleMap registry;  // canonical key -> compiled module
-
-  // What the dev client taught THIS isolate's loader: import map,
-  // canonicalization vocabulary, volatile patterns.
-  LoaderVocabulary vocabulary;
-
   // In-flight async graph walks; entries are weak so a finished load frees
   // itself. A pending background fetch completion can hold a load's
   // shared_ptr past teardown, so QuiesceModuleLoadsForIsolate must flag these
@@ -404,22 +369,6 @@ struct ModuleLoaderState {
   robin_hood::unordered_map<std::string,
                             std::vector<v8::Global<v8::Promise::Resolver>>>
       httpDynamicWaiters;
-
-  // Reverse index: v8::Module::GetIdentityHash() -> registry keys, so
-  // module→key lookups (resolver referrer discovery, import.meta) are O(1)
-  // instead of a scan of the whole registry. Hashes collide, so a bucket holds
-  // candidates; FindKeyForModule confirms each against the registry and prunes
-  // the ones it no longer backs, so a stale candidate can never answer a
-  // lookup.
-  robin_hood::unordered_map<int, std::vector<std::string>> keysByModuleHash;
-
-  // require(esm) facades, keyed by the TARGET module's identity hash — same
-  // bucket-plus-handle-compare shape as keysByModuleHash. Repeated require() of
-  // one ES module must hand back the identical exports object, and a facade
-  // must never outlive the module it re-exports (UnindexRegistryKey drops the
-  // entry as the target stops being the registry's answer for its key).
-  robin_hood::unordered_map<int, std::vector<RequireFacadeEntry>>
-      requireFacadesByTargetHash;
 
   // Holds the facade target across that facade's InstantiateModule and nothing
   // else — the facade's resolve callback is the only reader.
@@ -456,98 +405,19 @@ struct ModuleLoaderState {
   uint64_t nextFileDynamicImportId = 1;
 };
 
-// This isolate's loader state, or null once teardown has begun — callers must
-// bail, not recreate state.
+// This isolate's loader state, or null once loader::Quiesce ran — callers
+// must bail, not recreate state.
 ModuleLoaderState* ModuleLoaderStateFor(v8::Isolate* isolate) {
+  if (isolate == nullptr || loader::IsClosing(isolate)) return nullptr;
+  return RuntimeState::For<ModuleLoaderState>(isolate);
+}
+
+// Teardown only: the state past loader::Quiesce, so it can be drained.
+ModuleLoaderState* ExistingModuleLoaderStateFor(v8::Isolate* isolate) {
   if (isolate == nullptr) return nullptr;
   return RuntimeState::For<ModuleLoaderState>(isolate);
 }
 
-// Record `key` as a candidate for `mod`'s identity hash. Call alongside every
-// registry insert.
-void IndexRegisteredModule(ModuleLoaderState& state, const std::string& key,
-                           v8::Local<v8::Module> mod) {
-  if (mod.IsEmpty()) return;
-  auto& keys = state.keysByModuleHash[mod->GetIdentityHash()];
-  if (std::find(keys.begin(), keys.end(), key) == keys.end()) {
-    keys.push_back(key);
-  }
-}
-
-// Drop any facade wrapping `target`. Called as the target stops being the
-// registry's answer for its key: a facade whose re-export source is gone would
-// serve a dead namespace.
-void DropRequireFacadesForTarget(ModuleLoaderState& state, v8::Isolate* isolate,
-                                 v8::Local<v8::Module> target) {
-  if (target.IsEmpty()) return;
-  auto bucketIt = state.requireFacadesByTargetHash.find(target->GetIdentityHash());
-  if (bucketIt == state.requireFacadesByTargetHash.end()) return;
-  auto& entries = bucketIt->second;
-  for (auto it = entries.begin(); it != entries.end();) {
-    if (it->target.Get(isolate) == target) {
-      it = entries.erase(it);
-    } else {
-      ++it;
-    }
-  }
-  if (entries.empty()) {
-    state.requireFacadesByTargetHash.erase(bucketIt);
-  }
-}
-
-// Drop `key` from the bucket of whatever module the registry holds under it
-// right now. Call before replacing or erasing that entry, while the outgoing
-// handle is still reachable — afterwards its hash is unrecoverable.
-void UnindexRegistryKey(ModuleLoaderState& state, v8::Isolate* isolate,
-                        const std::string& key) {
-  auto regIt = state.registry.find(key);
-  if (regIt == state.registry.end() || regIt->second.IsEmpty()) return;
-  v8::Local<v8::Module> outgoing = regIt->second.Get(isolate);
-  if (outgoing.IsEmpty()) return;
-  DropRequireFacadesForTarget(state, isolate, outgoing);
-  auto bucketIt = state.keysByModuleHash.find(outgoing->GetIdentityHash());
-  if (bucketIt == state.keysByModuleHash.end()) return;
-  auto& keys = bucketIt->second;
-  keys.erase(std::remove(keys.begin(), keys.end(), key), keys.end());
-  if (keys.empty()) {
-    state.keysByModuleHash.erase(bucketIt);
-  }
-}
-
-// The registry key whose live entry is `mod`, or empty. Prunes candidates the
-// registry no longer confirms.
-std::string FindKeyForModule(ModuleLoaderState& state, v8::Isolate* isolate,
-                             v8::Local<v8::Module> mod) {
-  if (mod.IsEmpty()) return std::string();
-  auto bucketIt = state.keysByModuleHash.find(mod->GetIdentityHash());
-  if (bucketIt == state.keysByModuleHash.end()) return std::string();
-  auto& keys = bucketIt->second;
-  for (auto it = keys.begin(); it != keys.end();) {
-    auto regIt = state.registry.find(*it);
-    if (regIt == state.registry.end() || regIt->second.IsEmpty()) {
-      it = keys.erase(it);
-      continue;
-    }
-    if (regIt->second.Get(isolate) == mod) {
-      return *it;
-    }
-    ++it;
-  }
-  if (keys.empty()) {
-    state.keysByModuleHash.erase(bucketIt);
-  }
-  return std::string();
-}
-}  // namespace
-
-std::string LookupModuleKeyForModule(v8::Isolate* isolate,
-                                     v8::Local<v8::Module> mod) {
-  auto* state = ModuleLoaderStateFor(isolate);
-  if (state == nullptr) return std::string();
-  return FindKeyForModule(*state, isolate, mod);
-}
-
-namespace {
 // The single module request in the facade source, and the source itself. Both
 // match Node's required_module_facade_source_string so the semantics (live
 // bindings, enumerable re-exports, overridable __esModule) stay identical.
@@ -586,13 +456,9 @@ v8::MaybeLocal<v8::Module> GetOrCreateRequireFacade(
   auto* state = ModuleLoaderStateFor(isolate);
   if (state == nullptr) return v8::MaybeLocal<v8::Module>();
 
-  auto bucketIt = state->requireFacadesByTargetHash.find(target->GetIdentityHash());
-  if (bucketIt != state->requireFacadesByTargetHash.end()) {
-    for (auto& entry : bucketIt->second) {
-      if (entry.target.Get(isolate) == target) {
-        return v8::MaybeLocal<v8::Module>(entry.facade.Get(isolate));
-      }
-    }
+  v8::Local<v8::Module> cached = loader::FindRequireFacade(isolate, target);
+  if (!cached.IsEmpty()) {
+    return v8::MaybeLocal<v8::Module>(cached);
   }
 
   v8::EscapableHandleScope hs(isolate);
@@ -637,34 +503,13 @@ v8::MaybeLocal<v8::Module> GetOrCreateRequireFacade(
   evalOptions.policy = ModuleEvaluationPolicy::kSyncStrict;
   EvaluateModuleGraph(isolate, context, facade, facadeUrl, evalOptions);
 
-  // The facade is deliberately absent from the registry and the identity-hash
-  // index: nothing resolves to it by name, and its source has no import.meta or
-  // dynamic import, so no host callback ever needs to find it.
-  RequireFacadeEntry entry;
-  entry.target.Reset(isolate, target);
-  entry.facade.Reset(isolate, facade);
-  state->requireFacadesByTargetHash[target->GetIdentityHash()].push_back(
-      std::move(entry));
+  // The facade is deliberately absent from the registry: nothing resolves to
+  // it by name, and its source has no import.meta or dynamic import, so no
+  // host callback ever needs to find it.
+  loader::AddRequireFacade(isolate, target, facade);
 
   return hs.Escape(facade);
 }
-
-void IndexModuleForIsolate(v8::Isolate* isolate, const std::string& canonicalKey,
-                           v8::Local<v8::Module> mod) {
-  auto* state = ModuleLoaderStateFor(isolate);
-  if (state == nullptr) return;
-  IndexRegisteredModule(*state, canonicalKey, mod);
-}
-
-void UnindexModuleForIsolate(v8::Isolate* isolate,
-                             const std::string& canonicalKey) {
-  auto* state = ModuleLoaderStateFor(isolate);
-  if (state == nullptr) return;
-  UnindexRegistryKey(*state, isolate, canonicalKey);
-}
-
-static bool IsVolatileUrl(const LoaderVocabulary& vocabulary,
-                          const std::string& url);
 
 // ─────────────────────────────────────────────────────────────
 // AdoptThenable
@@ -742,17 +587,13 @@ static v8::MaybeLocal<v8::Module> CompileAndRegisterModule(
   if (moduleState == nullptr) {
     return v8::MaybeLocal<v8::Module>();
   }
-  auto& registry = moduleState->registry;
-  const std::string registryKey = CanonicalizeRegistryKey(urlStr);
+  const std::string registryKey = loader::RegistryKeyFor(isolate, urlStr);
 
   // Checked before compiling: recompiling a key that is already registered
   // would mint a second module identity while importers hold the first.
-  auto itExisting = registry.find(registryKey);
-  if (itExisting != registry.end()) {
-    v8::Local<v8::Module> existing = itExisting->second.Get(isolate);
-    if (!existing.IsEmpty()) {
-      return hs.Escape(existing);
-    }
+  v8::Local<v8::Module> existing = loader::FindRegisteredModule(isolate, registryKey);
+  if (!existing.IsEmpty()) {
+    return hs.Escape(existing);
   }
 
   v8::Local<v8::String> urlV8;
@@ -773,9 +614,7 @@ static v8::MaybeLocal<v8::Module> CompileAndRegisterModule(
       return v8::MaybeLocal<v8::Module>();
     }
   }
-  UnindexRegistryKey(*moduleState, isolate, registryKey);
-  registry[registryKey].Reset(isolate, mod);
-  IndexRegisteredModule(*moduleState, registryKey, mod);
+  loader::SetRegisteredModule(isolate, registryKey, mod);
   return hs.Escape(mod);
 }
 
@@ -859,42 +698,25 @@ static v8::MaybeLocal<v8::Module> CompileStreamedModuleRegisterOnly(
   return mod;
 }
 
-// Returns null once teardown has begun.
-ModuleHandleMap* ModuleRegistryFor(v8::Isolate* isolate) {
-  auto* state = ModuleLoaderStateFor(isolate);
-  return state == nullptr ? nullptr : &state->registry;
-}
-
 // Neutralize any in-flight async graph loads for `isolate`: their fetch
 // completions check the dead flag before touching V8, and their context
 // Globals are Reset here, while the isolate is still alive. Background compiles
 // are waited out for the same reason. The rest of the loader state is
 // destroyed with the isolate's RuntimeState.
 void QuiesceModuleLoadsForIsolate(v8::Isolate* isolate) {
+  loader::Quiesce(isolate);
   KillAsyncGraphLoadsForIsolate(isolate);
   DrainStreamedCompilesForIsolate(isolate);
-}
-
-// The calling isolate's vocabulary, or null once teardown has begun.
-static LoaderVocabulary* VocabularyForCurrentIsolate() {
-  auto* state = ModuleLoaderStateFor(v8::Isolate::TryGetCurrent());
-  return state != nullptr ? &state->vocabulary : nullptr;
-}
-
-std::string CanonicalizeRegistryKey(const std::string& key) {
-  return loader::CanonicalizeModuleKey(
-      key, loader::LoaderConfigFor(v8::Isolate::TryGetCurrent()),
-      CanonicalizationConfigForCurrentIsolate());
 }
 
 // The registry key of the module or script whose origin is `origin`. A file's
 // origin was written by ReportedModuleUrl and is read back as written, never
 // as a URL from outside: under legacy origins a '#' or '%' in the path is part
 // of the file name.
-static std::string ReferrerKeyFromOrigin(const std::string& origin) {
+static std::string ReferrerKeyFromOrigin(v8::Isolate* isolate, const std::string& origin) {
   const std::optional<std::string> path =
-      loader::OriginToPath(origin, loader::LoaderConfigFor(v8::Isolate::TryGetCurrent()));
-  if (!path) return CanonicalizeRegistryKey(origin);
+      loader::OriginToPath(origin, loader::LoaderConfigFor(isolate));
+  if (!path) return loader::RegistryKeyFor(isolate, origin);
   const size_t query = origin.find('?');
   return query == std::string::npos ? *path : *path + origin.substr(query);
 }
@@ -906,15 +728,13 @@ v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(v8::Isolate* isolate,
   if (moduleState == nullptr) {
     return v8::MaybeLocal<v8::Module>();
   }
-  auto& registry = moduleState->registry;
   const std::string registryKey = CanonicalizeNormalizedHttpUrlKey(requestedUrl);
 
   TNS_DEBUG(Esm, "[http-esm][load][begin] request=%s key=%s",
                  requestedUrl.c_str(), registryKey.c_str());
 
-  auto itExisting = registry.find(registryKey);
-  if (itExisting != registry.end()) {
-    v8::Local<v8::Module> existing = itExisting->second.Get(isolate);
+  if (loader::IsModuleRegistered(isolate, registryKey)) {
+    v8::Local<v8::Module> existing = loader::FindRegisteredModule(isolate, registryKey);
     if (!existing.IsEmpty() && existing->GetStatus() != v8::Module::kErrored) {
       TNS_DEBUG(Esm, "[http-esm][load][cache-hit] key=%s", registryKey.c_str());
       return v8::MaybeLocal<v8::Module>(existing);
@@ -948,7 +768,7 @@ v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(v8::Isolate* isolate,
 
   if (fetched.kind == ModuleResponseKind::kJson) {
     return CompileJsonTextAsEsModule(isolate, context, fetched.body, registryKey,
-                                     requestedUrl);
+                                     std::string(), requestedUrl);
   }
 
   v8::Local<v8::Module> loaded;
@@ -979,700 +799,6 @@ v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(v8::Isolate* isolate,
   return loaded;
 }
 
-// ─────────────────────────────────────────────────────────────
-// Import map helpers
-
-// Read one imports-shaped section. Every rejection names the offending key so
-// a bad map is fixable from the message alone.
-static bool ParseImportMapEntries(v8::Isolate* isolate, v8::Local<v8::Context> context,
-                                  v8::Local<v8::Object> source,
-                                  const std::string& sectionLabel,
-                                  ImportMapEntries* out, std::string* error) {
-  v8::Local<v8::Array> keys;
-  if (!source->GetOwnPropertyNames(context).ToLocal(&keys)) {
-    *error = sectionLabel + ": could not be read";
-    return false;
-  }
-  for (uint32_t i = 0; i < keys->Length(); i++) {
-    v8::Local<v8::Value> keyVal;
-    if (!keys->Get(context, i).ToLocal(&keyVal) || !keyVal->IsString()) {
-      *error = sectionLabel + ": every key must be a string";
-      return false;
-    }
-    // V8's JSON parser accepts lone surrogates, which have no UTF-8 form, so
-    // a key or target holding one is reported as not a string.
-    const std::optional<std::string> keyUtf8 = ToExactUtf8(isolate, keyVal.As<v8::String>());
-    if (!keyUtf8.has_value()) {
-      *error = sectionLabel + ": every key must be a string";
-      return false;
-    }
-    const std::string& specifier = *keyUtf8;
-    if (specifier.empty()) {
-      *error = sectionLabel + ": a specifier key must not be empty";
-      return false;
-    }
-
-    v8::Local<v8::Value> value;
-    if (!source->Get(context, keyVal).ToLocal(&value) || !value->IsString()) {
-      *error = sectionLabel + ": the target for '" + specifier + "' must be a string";
-      return false;
-    }
-    const std::optional<std::string> valueUtf8 = ToExactUtf8(isolate, value.As<v8::String>());
-    if (!valueUtf8.has_value()) {
-      *error = sectionLabel + ": the target for '" + specifier + "' must be a string";
-      return false;
-    }
-    const std::string& target = *valueUtf8;
-    if (target.empty()) {
-      *error = sectionLabel + ": the target for '" + specifier + "' must not be empty";
-      return false;
-    }
-    // A target resolves as a filesystem path or is fetched as a URL, and both
-    // go through C-string APIs that would end it at U+0000.
-    if (target.find('\0') != std::string::npos) {
-      *error = sectionLabel + ": the target for '" + specifier + "' must not contain U+0000";
-      return false;
-    }
-
-    // A trailing-slash key maps a whole subtree, so its target must name one
-    // too — otherwise the remainder would be pasted onto a file path.
-    if (specifier.back() == '/' && target.back() != '/') {
-      *error = sectionLabel + ": the target for '" + specifier +
-               "' must end with '/' because the specifier key does";
-      return false;
-    }
-
-    (*out)[specifier] = target;
-  }
-  return true;
-}
-
-// A scope key matches referrer registry keys by plain prefix, and an http(s)
-// referrer key is spelled by NormalizeHttpModuleUrl, so an http(s) scope key
-// is spelled the same way. A key written with no path at all stays path-less:
-// the parser gives it the path "/", which would narrow the prefix. Any other
-// trailing '/' is the parser's and stays, so dot segments can't widen a scope
-// past a path-segment boundary.
-static std::string ImportMapScopePrefix(const std::string& scopeKey) {
-  std::string prefix = NormalizeHttpModuleUrl(scopeKey);
-  if (prefix.empty()) {
-    return scopeKey;
-  }
-  const size_t colon = scopeKey.find(':');
-  const size_t authority = colon == std::string::npos
-                               ? std::string::npos
-                               : scopeKey.find_first_not_of("/\\", colon + 1);
-  const bool writtenWithoutPath =
-      authority != std::string::npos &&
-      scopeKey.find_first_of("/\\?#", authority) == std::string::npos;
-  if (writtenWithoutPath && prefix.back() == '/') {
-    prefix.pop_back();
-  }
-  return prefix;
-}
-
-// Parse without touching the live map. On any failure `error` explains what is
-// wrong and `out` is meaningless — the caller keeps whatever it already had.
-// V8's JSON parser stands in for iOS's NSJSONSerialization: escapes, nesting
-// and malformed input are handled by the engine rather than a hand-rolled
-// scanner, and this always runs on the isolate's own thread.
-static bool ParseImportMap(v8::Isolate* isolate, const std::string& json,
-                           ParsedImportMap* out, std::string* error) {
-  if (json.empty()) {
-    *error = "an import map must be a non-empty JSON object";
-    return false;
-  }
-
-  v8::Local<v8::Context> context = isolate->GetCurrentContext();
-  v8::TryCatch tc(isolate);
-  v8::Local<v8::Value> parsed;
-  if (!v8::JSON::Parse(context, ArgConverter::ConvertToV8String(isolate, json))
-           .ToLocal(&parsed)) {
-    std::string detail = DescribeCaughtError(isolate, context, tc);
-    *error = "an import map must be valid JSON" + (detail.empty() ? "" : ": " + detail);
-    return false;
-  }
-  if (!parsed->IsObject() || parsed->IsArray()) {
-    *error = "an import map must be a JSON object";
-    return false;
-  }
-  v8::Local<v8::Object> top = parsed.As<v8::Object>();
-
-  // Only the map's OWN keys are sections; reading through the prototype would
-  // let a polluted Object.prototype smuggle one in.
-  v8::Local<v8::Array> sections;
-  if (!top->GetOwnPropertyNames(context).ToLocal(&sections)) {
-    *error = "an import map must be a JSON object";
-    return false;
-  }
-  bool hasImports = false;
-  bool hasScopes = false;
-  for (uint32_t i = 0; i < sections->Length(); i++) {
-    v8::Local<v8::Value> sectionVal;
-    std::string name;
-    if (sections->Get(context, i).ToLocal(&sectionVal) && sectionVal->IsString()) {
-      name = ToExactUtf8(isolate, sectionVal.As<v8::String>()).value_or(std::string());
-    }
-    if (name == "imports") {
-      hasImports = true;
-    } else if (name == "scopes") {
-      hasScopes = true;
-    } else {
-      *error = "unsupported import-map section '" + name +
-               "'; only \"imports\" and \"scopes\" are supported";
-      return false;
-    }
-  }
-
-  v8::Local<v8::Value> imports;
-  if (hasImports &&
-      top->Get(context, ArgConverter::ConvertToV8String(isolate, "imports")).ToLocal(&imports) &&
-      !imports->IsUndefined()) {
-    if (!imports->IsObject() || imports->IsArray()) {
-      *error = "the \"imports\" section must be an object";
-      return false;
-    }
-    if (!ParseImportMapEntries(isolate, context, imports.As<v8::Object>(), "imports",
-                               &out->imports, error)) {
-      return false;
-    }
-  }
-
-  v8::Local<v8::Value> scopes;
-  if (hasScopes &&
-      top->Get(context, ArgConverter::ConvertToV8String(isolate, "scopes")).ToLocal(&scopes) &&
-      !scopes->IsUndefined()) {
-    if (!scopes->IsObject() || scopes->IsArray()) {
-      *error = "the \"scopes\" section must be an object";
-      return false;
-    }
-    v8::Local<v8::Object> scopesObj = scopes.As<v8::Object>();
-    v8::Local<v8::Array> scopeKeys;
-    if (!scopesObj->GetOwnPropertyNames(context).ToLocal(&scopeKeys)) {
-      *error = "the \"scopes\" section must be an object";
-      return false;
-    }
-    for (uint32_t i = 0; i < scopeKeys->Length(); i++) {
-      v8::Local<v8::Value> scopeKeyVal;
-      if (!scopeKeys->Get(context, i).ToLocal(&scopeKeyVal) || !scopeKeyVal->IsString()) {
-        *error = "scopes: every scope key must be a string";
-        return false;
-      }
-      const std::optional<std::string> scopeUtf8 =
-          ToExactUtf8(isolate, scopeKeyVal.As<v8::String>());
-      if (!scopeUtf8.has_value()) {
-        *error = "scopes: every scope key must be a string";
-        return false;
-      }
-      const std::string& scopePrefix = *scopeUtf8;
-      if (scopePrefix.empty()) {
-        *error = "scopes: a scope key must not be empty";
-        return false;
-      }
-      v8::Local<v8::Value> scopeMap;
-      if (!scopesObj->Get(context, scopeKeyVal).ToLocal(&scopeMap) || !scopeMap->IsObject() ||
-          scopeMap->IsArray()) {
-        *error = "scopes: the map for scope '" + scopePrefix + "' must be an object";
-        return false;
-      }
-      ImportMapEntries entries;
-      if (!ParseImportMapEntries(isolate, context, scopeMap.As<v8::Object>(),
-                                 "scope '" + scopePrefix + "'", &entries, error)) {
-        return false;
-      }
-      out->scopes.emplace_back(ImportMapScopePrefix(scopePrefix), std::move(entries));
-    }
-  }
-
-  // Most specific first: a longer prefix is the more specific scope, and the
-  // key comparison keeps the order deterministic for equal-length prefixes.
-  std::sort(out->scopes.begin(), out->scopes.end(),
-            [](const std::pair<std::string, ImportMapEntries>& a,
-               const std::pair<std::string, ImportMapEntries>& b) {
-              if (a.first.size() != b.first.size()) {
-                return a.first.size() > b.first.size();
-              }
-              return a.first > b.first;
-            });
-  return true;
-}
-
-// Swaps in an already-parsed map. Split from SetImportMap so configureLoader
-// can validate every section before installing any of them.
-static bool InstallParsedImportMap(ParsedImportMap parsedMap, std::string* error) {
-  LoaderVocabulary* vocabulary = VocabularyForCurrentIsolate();
-  if (vocabulary == nullptr) {
-    if (error != nullptr) {
-      *error = "the isolate is shutting down";
-    }
-    return false;
-  }
-  vocabulary->importMap = std::move(parsedMap);
-  TNS_DEBUG(Esm, "[import-map] loaded %lu entries, %lu scopes",
-                 (unsigned long)vocabulary->importMap.imports.size(),
-                 (unsigned long)vocabulary->importMap.scopes.size());
-  return true;
-}
-
-bool SetImportMap(const std::string& json, std::string* error) {
-  // Parse-validate-swap: the live vocabulary is replaced only once a complete
-  // map has been built, so a rejected update leaves resolution exactly as it
-  // was rather than silently emptying it.
-  ParsedImportMap parsedMap;
-  std::string localError;
-  std::string* sink = error != nullptr ? error : &localError;
-  if (!ParseImportMap(v8::Isolate::GetCurrent(), json, &parsedMap, sink)) {
-    return false;
-  }
-  return InstallParsedImportMap(std::move(parsedMap), sink);
-}
-
-void SetVolatilePatterns(const std::vector<std::string>& patterns) {
-  LoaderVocabulary* vocabulary = VocabularyForCurrentIsolate();
-  if (vocabulary == nullptr) return;
-  vocabulary->volatilePatterns = patterns;
-  TNS_DEBUG(Esm, "[import-map] volatile patterns: %lu",
-                 (unsigned long)vocabulary->volatilePatterns.size());
-}
-
-LoaderVocabulary CaptureLoaderVocabulary(v8::Isolate* isolate) {
-  auto* state = ModuleLoaderStateFor(isolate);
-  return state != nullptr ? state->vocabulary : LoaderVocabulary();
-}
-
-void InstallLoaderVocabulary(v8::Isolate* isolate, LoaderVocabulary vocabulary) {
-  auto* state = ModuleLoaderStateFor(isolate);
-  if (state == nullptr) return;
-  state->vocabulary = std::move(vocabulary);
-  TNS_DEBUG(Esm,
-            "[import-map] inherited %lu entries, %lu scopes, %lu volatile patterns",
-            (unsigned long)state->vocabulary.importMap.imports.size(),
-            (unsigned long)state->vocabulary.importMap.scopes.size(),
-            (unsigned long)state->vocabulary.volatilePatterns.size());
-}
-
-const CanonicalizationConfig* CanonicalizationConfigForCurrentIsolate() {
-  const LoaderVocabulary* vocabulary = VocabularyForCurrentIsolate();
-  if (vocabulary == nullptr || !vocabulary->canonicalizationConfigured) {
-    return nullptr;
-  }
-  return &vocabulary->canonicalization;
-}
-
-void SetCanonicalizationConfig(CanonicalizationConfig config) {
-  LoaderVocabulary* vocabulary = VocabularyForCurrentIsolate();
-  if (vocabulary == nullptr) return;
-  vocabulary->canonicalization = std::move(config);
-  vocabulary->canonicalizationConfigured = true;
-  TNS_DEBUG(Esm, "[ns:module configureLoader] canonicalization set (strip=%lu "
-                 "devPrefixes=%lu preserve=%lu)",
-                 (unsigned long)vocabulary->canonicalization.stripParams.size(),
-                 (unsigned long)vocabulary->canonicalization.devPathPrefixes.size(),
-                 (unsigned long)vocabulary->canonicalization.preserveQueryPrefixes.size());
-}
-
-static bool IsVolatileUrl(const LoaderVocabulary& vocabulary,
-                          const std::string& url) {
-  for (const auto& pat : vocabulary.volatilePatterns) {
-    if (url.find(pat) != std::string::npos) return true;
-  }
-  return false;
-}
-
-// Look up a specifier in ONE import-map section: exact match first, then the
-// longest trailing-slash prefix entry, whose remainder is appended to the
-// target. Returns empty when the section has no answer.
-static std::string LookupInEntries(const ImportMapEntries& entries,
-                                   const std::string& specifier) {
-  auto it = entries.find(specifier);
-  if (it != entries.end()) {
-    TNS_DEBUG(Esm, "[import-map] exact: %s -> %s", specifier.c_str(),
-                   it->second.c_str());
-    return it->second;
-  }
-
-  std::string bestKey;
-  std::string bestValue;
-  for (const auto& kv : entries) {
-    const std::string& key = kv.first;
-    if (key.back() != '/') continue;  // only trailing-slash entries map subtrees
-    if (specifier.size() > key.size() &&
-        specifier.compare(0, key.size(), key) == 0) {
-      if (key.size() > bestKey.size()) {
-        bestKey = key;
-        bestValue = kv.second;
-      }
-    }
-  }
-  if (bestKey.empty()) return "";
-  std::string resolved = bestValue + specifier.substr(bestKey.size());
-  TNS_DEBUG(Esm, "[import-map] prefix: %s -> %s (via %s)", specifier.c_str(),
-                 resolved.c_str(), bestKey.c_str());
-  return resolved;
-}
-
-// The import-map resolution cascade: the most specific applicable scope first,
-// then progressively less specific ones, then the top-level imports — each
-// consulted with the same per-section lookup.
-//
-// A scope key matches as a plain prefix of `referrerKey`, the importing
-// module's canonical registry key: an absolute http(s) URL for a served
-// module, or a canonical absolute path for a file — without the query a file
-// module's key may carry, so a scope matches every instance of one file alike.
-// That key is this runtime's analogue of the web's resolved referrer URL,
-// which is what scope prefixes match there. Ending a scope key with '/' keeps
-// it on a directory boundary, exactly as on the web.
-static std::string LookupImportMap(const LoaderVocabulary& vocabulary,
-                                   const std::string& specifier,
-                                   const std::string& importerKey) {
-  const std::string importerPath = FileKeyPath(importerKey);
-  const std::string& referrerKey = importerPath.empty() ? importerKey : importerPath;
-  for (const auto& scope : vocabulary.importMap.scopes) {
-    const std::string& prefix = scope.first;
-    if (referrerKey.size() < prefix.size() ||
-        referrerKey.compare(0, prefix.size(), prefix) != 0) {
-      continue;
-    }
-    std::string mapped = LookupInEntries(scope.second, specifier);
-    if (!mapped.empty()) {
-      TNS_DEBUG(Esm, "[import-map] scope '%s' matched referrer %s", prefix.c_str(),
-                     referrerKey.c_str());
-      return mapped;
-    }
-  }
-  return LookupInEntries(vocabulary.importMap.imports, specifier);
-}
-
-// ─────────────────────────────────────────────────────────────
-// The shared resolution seam
-//
-// One module specifier resolved to something the loader can act on. Both
-// ResolveModuleCallback and the graph walk go through this, so a module gets
-// the same registry key whichever of them reaches it first — a divergence here
-// mints two identities for one file.
-//
-// Pure computation: it consults the import map and the filesystem, but never
-// compiles, registers, fetches, or throws.
-struct ModuleResolution {
-  enum class Kind {
-    kUnresolved,    // nothing locatable; the caller decides how to report it
-    kBuiltin,       // ns:/node: — served from the builtin registry
-    kHttp,          // absolute http(s) URL
-    kFile,          // absolute filesystem path, confirmed to be a regular file
-  };
-
-  Kind kind = Kind::kUnresolved;
-  std::string url;        // kHttp
-  std::string path;       // kFile: what is read, probed and code-cached
-  // kFile: the module's identity — the canonical path plus the specifier's
-  // query (ModuleQuery), so one file imported with two queries is two modules.
-  std::string key;
-  std::string query;      // kFile: the query `key` carries, '?' included
-  std::string specifier;  // the specifier after import-map rewriting
-  std::string attempted;  // kUnresolved: the last candidate tried
-  // kUnresolved: non-empty when a rule forbids the specifier outright. It is
-  // the complete error message, and nothing was probed on disk for it.
-  std::string blocked;
-};
-
-static std::string UnresolvedModuleMessage(const ModuleResolution& resolution) {
-  if (!resolution.blocked.empty()) return resolution.blocked;
-  return "Cannot find module '" + resolution.specifier + "' (tried " +
-         resolution.attempted + ")";
-}
-
-struct UrlSpecifier {
-  enum class Kind {
-    kHttpUrl,   // an http(s) URL
-    kOtherUrl,  // an absolute URL with another scheme
-    kInvalid,   // a relative form that does not parse against the base
-    kBare,      // neither relative nor an absolute URL
-  };
-  Kind kind = Kind::kBare;
-  std::string href;  // kHttpUrl, kOtherUrl
-};
-
-// HTML "resolve a module specifier", import map aside, against an importer
-// whose URL is `baseUrl`. Only '/', './' and '../' prefixes are relative
-// ('//host/x' is a '/' form); '.x', '.' and '..' are bare.
-static UrlSpecifier ResolveModuleSpecifierAgainstUrl(const std::string& spec,
-                                                     const std::string& baseUrl) {
-  UrlSpecifier result;
-  const bool relative =
-      StartsWith(spec, "/") || StartsWith(spec, "./") || StartsWith(spec, "../");
-  const platform::ModuleUrl url = platform::ParseModuleUrl(spec, relative ? baseUrl : std::string());
-  result.href = url.href;
-  if (!url.parsed) {
-    result.kind = relative ? UrlSpecifier::Kind::kInvalid : UrlSpecifier::Kind::kBare;
-  } else {
-    result.kind = url.http ? UrlSpecifier::Kind::kHttpUrl : UrlSpecifier::Kind::kOtherUrl;
-  }
-  return result;
-}
-
-static std::string BlockedFromHttpMessage(const std::string& rawSpec,
-                                          const std::string& referrerKey,
-                                          const char* reason) {
-  return "Cannot resolve module specifier \"" + rawSpec + "\" imported from " +
-         referrerKey + ": " + reason;
-}
-
-// `referrerKey` is the registry key of the importing module — empty when the
-// importer is unknown (a dynamic import with no compiled referrer).
-static ModuleResolution ResolveSpecifierToPath(const std::string& rawSpec,
-                                               const std::string& referrerKey) {
-  ModuleResolution result;
-  if (rawSpec.empty()) return result;
-
-  // Builtins resolve before any path handling, so a file can never shadow one.
-  // The whole scheme is claimed, registered or not, so an unknown `node:` name
-  // fails as a missing builtin instead of falling through to the filesystem.
-  if (NsBuiltinModules::IsBuiltinScheme(rawSpec)) {
-    result.kind = ModuleResolution::Kind::kBuiltin;
-    result.specifier = rawSpec;
-    return result;
-  }
-
-  // blob: names a registry key, never a filesystem path — the callers' blob
-  // branches own it, so it must not burn stat() probes under the app root.
-  if (StartsWith(rawSpec, "blob:")) {
-    result.specifier = rawSpec;
-    return result;
-  }
-
-  std::string spec = rawSpec;
-
-  TNS_DEBUG(Esm, "[resolver][spec] %s", spec.c_str());
-
-  // The import map is consulted before any other resolution: bare specifiers
-  // resolve through it to vendor or HTTP URLs. A client that rewrites
-  // specifiers must map every form it emits — keys are matched literally.
-  const LoaderVocabulary* vocabularyPtr = VocabularyForCurrentIsolate();
-  bool mappedByImportMap = false;
-  if (vocabularyPtr != nullptr && !vocabularyPtr->importMap.empty()) {
-    const LoaderVocabulary& vocabulary = *vocabularyPtr;
-    std::string mapped = LookupImportMap(vocabulary, spec, referrerKey);
-    if (!mapped.empty()) {
-      TNS_DEBUG(Esm, "[resolver][import-map] rewrite: %s -> %s", spec.c_str(),
-                     mapped.c_str());
-      spec = mapped;
-      mappedByImportMap = true;
-    } else {
-      // A bare-looking specifier the map didn't match either falls back to
-      // filesystem resolution and almost certainly fails, or — from an HTTP
-      // importer — is refused; surface the missing entry before that error.
-      bool looksBare = spec[0] != '/' && spec[0] != '.' &&
-                       spec.find("://") == std::string::npos &&
-                       spec.find('\\') == std::string::npos;
-      if (looksBare) {
-        TNS_DEBUG(Esm, "[resolver][import-map][miss] bare='%s' importMap.size=%lu",
-                       spec.c_str(),
-                       (unsigned long)vocabulary.importMap.imports.size());
-      }
-    }
-  }
-
-  result.specifier = spec;
-
-  // An HTTP importer resolves the way a browser does and reaches the
-  // filesystem only explicitly: through an import-map entry (whatever its
-  // target, handled below) or a file:// URL. Every other form is refused
-  // here, before anything is probed on disk.
-  const bool referrerIsHttp = IsHttpRegistryKey(referrerKey);
-  if (referrerIsHttp && !mappedByImportMap) {
-    const UrlSpecifier url = ResolveModuleSpecifierAgainstUrl(spec, referrerKey);
-    switch (url.kind) {
-      case UrlSpecifier::Kind::kHttpUrl:
-        TNS_DEBUG(Esm, "[resolver][http-importer] base=%s spec=%s -> %s",
-                       referrerKey.c_str(), spec.c_str(), url.href.c_str());
-        result.kind = ModuleResolution::Kind::kHttp;
-        result.url = url.href;
-        return result;
-      case UrlSpecifier::Kind::kInvalid:
-        result.blocked = BlockedFromHttpMessage(
-            rawSpec, referrerKey,
-            "it does not form an http(s) URL against the importer's URL.");
-        return result;
-      case UrlSpecifier::Kind::kBare:
-        if (spec[0] == '~') {
-          result.blocked = BlockedFromHttpMessage(
-              rawSpec, referrerKey,
-              "app-relative \"~/\" paths are not available to modules loaded over "
-              "HTTP (use a file:// URL, an import-map entry, or createRequire).");
-        } else {
-          result.blocked = BlockedFromHttpMessage(
-              rawSpec, referrerKey,
-              "it is not in the import map (bare specifiers from an HTTP module "
-              "must be mapped).");
-        }
-        return result;
-      case UrlSpecifier::Kind::kOtherUrl:
-        if (StartsWith(spec, "file://")) break;
-        // Not a file (data:, …); import() serves blob: itself.
-        result.attempted = spec;
-        return result;
-    }
-  }
-
-  const std::string httpUrl = NormalizeHttpModuleUrl(spec);
-  if (!httpUrl.empty()) {
-    result.kind = ModuleResolution::Kind::kHttp;
-    result.url = httpUrl;
-    return result;
-  }
-
-  TNS_DEBUG(Esm, "[resolver] resolving '%s'", spec.c_str());
-
-  const bool specIsRelative = spec[0] == '.';
-  const bool specIsRootAbs = spec[0] == '/';
-  const std::string referrerPath = FileKeyPath(referrerKey);
-  std::string referrer = referrerPath.empty() ? referrerKey : referrerPath;
-  if (referrer.empty() && specIsRelative) {
-    TNS_DEBUG(Esm, "[resolver] No referrer for relative '%s' - assuming app root",
-                   spec.c_str());
-    referrer = GetApplicationPath() + "/index.mjs";
-  }
-  size_t slash = referrer.find_last_of("/\\");
-  const std::string baseDir =
-      slash == std::string::npos ? "" : referrer.substr(0, slash + 1);
-
-  // An HTTP importer's relative or root-absolute import-map target resolves
-  // against the importer's URL.
-  if (referrerIsHttp && (specIsRelative || specIsRootAbs)) {
-    const platform::ModuleUrl resolved = platform::ParseModuleUrl(spec, referrerKey);
-    if (resolved.http) {
-      TNS_DEBUG(Esm, "[resolver][http-rel] base=%s spec=%s -> %s",
-                     referrerKey.c_str(), spec.c_str(), resolved.href.c_str());
-      result.kind = ModuleResolution::Kind::kHttp;
-      result.url = resolved.href;
-      return result;
-    }
-  }
-
-  // A query or fragment is URL syntax, never part of a file name, so
-  // `import './x.js?v=1'` reads x.js. The query stays part of the module's
-  // identity, in its key, as it is for a served module; the fragment does not.
-  // Split in this one seam, so a static import and an import() of
-  // `./x.js?v=1` name the same module.
-  const std::string query = ModuleQuery(spec);
-  {
-    size_t cut = spec.find_first_of("?#");
-    if (cut != std::string::npos) {
-      std::string stripped = spec.substr(0, cut);
-      TNS_DEBUG(Esm, "[resolver][strip-query] %s -> %s", spec.c_str(),
-                     stripped.c_str());
-      spec = stripped;
-    }
-    if (spec.empty()) return result;
-  }
-
-  // Build the filesystem candidates for this specifier shape. The specifier may
-  // omit its extension or name a directory, so each candidate is probed with
-  // Node-style extension and index fallbacks below.
-  const std::string appPath = GetApplicationPath();
-  std::vector<std::string> candidateBases;
-
-  if (specIsRelative) {
-    std::string cleanSpec = spec.rfind("./", 0) == 0 ? spec.substr(2) : spec;
-    std::string candidate = NormalizePath(baseDir + cleanSpec);
-    candidateBases.push_back(candidate);
-    TNS_DEBUG(Esm, "[resolver][normalize-rel] %s + %s -> %s", baseDir.c_str(),
-                   cleanSpec.c_str(), candidate.c_str());
-  } else if (StartsWith(spec, "file://")) {
-    // Absolute file URL. Handle the two virtual roots the runtime emits.
-    std::string tail = spec.substr(7);
-    if (tail.empty() || tail[0] != '/') tail = "/" + tail;
-
-    const std::string appVirtualRoot = "/app/";
-    const std::string androidAssetAppRoot = "/android_asset/app/";
-    std::string candidate;
-    if (tail.rfind(appVirtualRoot, 0) == 0) {
-      candidate = appPath + "/" + tail.substr(appVirtualRoot.size());
-    } else if (tail.rfind(androidAssetAppRoot, 0) == 0) {
-      candidate = appPath + "/" + tail.substr(androidAssetAppRoot.size());
-    } else {
-      candidate = tail;
-    }
-    candidateBases.push_back(NormalizePath(candidate));
-    TNS_DEBUG(Esm, "[resolver][file-url] tail=%s -> %s", tail.c_str(),
-                   candidateBases.back().c_str());
-  } else if (spec[0] == '~') {
-    std::string tail = spec.size() >= 2 && spec[1] == '/' ? spec.substr(2)
-                                                          : spec.substr(1);
-    std::string base = NormalizePath(appPath + "/" + tail);
-    candidateBases.push_back(base);
-    // Also try appPath/app for projects that bundle JS under an app folder.
-    std::string baseApp = NormalizePath(appPath + "/app/" + tail);
-    if (baseApp != base) candidateBases.push_back(baseApp);
-    TNS_DEBUG(Esm, "[resolver][tilde] spec=%s base=%s appBase=%s", spec.c_str(),
-                   base.c_str(), baseApp.c_str());
-  } else if (specIsRootAbs) {
-    // Dynamic import may already have resolved a relative specifier to a real
-    // filesystem path under the application root; use that as-is so we don't
-    // prefix ApplicationPath twice. Bundle-relative paths like /app/... or
-    // /src/... still resolve against appPath.
-    if (!appPath.empty() && spec.rfind(appPath, 0) == 0) {
-      candidateBases.push_back(NormalizePath(spec));
-      TNS_DEBUG(Esm, "[resolver][abs-fs] spec=%s", spec.c_str());
-    } else {
-      std::string base = NormalizePath(appPath + spec);
-      candidateBases.push_back(base);
-      const std::string appPrefix = "/app/";
-      if (spec.rfind(appPrefix, 0) == 0) {
-        std::string tailNoApp = spec.substr(appPrefix.size() - 1);
-        std::string baseNoApp = NormalizePath(appPath + tailNoApp);
-        if (baseNoApp != base) candidateBases.push_back(baseNoApp);
-      }
-      TNS_DEBUG(Esm, "[resolver][abs] spec=%s base=%s", spec.c_str(),
-                     base.c_str());
-    }
-  } else {
-    // Bare specifier — resolve relative to the application root.
-    std::string base = NormalizePath(appPath + "/" + spec);
-    candidateBases.push_back(base);
-  }
-
-  std::string absPath;
-  bool found = false;
-  for (const std::string& baseCandidate : candidateBases) {
-    absPath = baseCandidate;
-
-    if (IsFile(absPath)) {
-      found = true;
-      break;
-    }
-    for (const char* e : {".mjs", ".js"}) {
-      std::string cand = NormalizePath(WithExtension(absPath, e));
-      if (IsFile(cand)) {
-        absPath = cand;
-        found = true;
-        break;
-      }
-    }
-    if (found) break;
-    for (const char* idx : {"/index.mjs", "/index.js"}) {
-      std::string cand = NormalizePath(absPath + idx);
-      if (IsFile(cand)) {
-        absPath = cand;
-        found = true;
-        break;
-      }
-    }
-    if (found) break;
-  }
-
-  if (found) {
-    result.kind = ModuleResolution::Kind::kFile;
-    result.path = NormalizePath(absPath);
-    result.query = query;
-    result.key = CanonicalizeRegistryKey(result.path) + query;
-    return result;
-  }
-
-  result.attempted = absPath;
-  return result;
-}
-
 // Monotonic microseconds since some fixed epoch — matches iOS's
 // CFAbsoluteTimeGetCurrent() semantic (used for internal timing only, never
 // exposed to JS).
@@ -1698,7 +824,7 @@ static uint64_t MonotonicUs() {
 //              → CompileModuleForResolveRegisterOnly, or the streamed
 //                compile's finalization (registers under the canonical URL
 //                key — the exact entry the resolver looks up)
-//     → GetModuleRequests() → ResolveSpecifierToPath → Enqueue(…)
+//     → GetModuleRequests() → loader::ResolveModuleSpecifier → Enqueue(…)
 //     → when pendingFetches drains, onComplete fires on the JS thread.
 //
 // Thread discipline: `visited`, `pendingFetches`, `failed`, `completed` are
@@ -1984,7 +1110,7 @@ bool HasPendingAsyncModuleGraphWork() {
 // load's shared_ptr past teardown, so the slot destructor alone cannot cover
 // these. Called from QuiesceModuleLoadsForIsolate.
 static void KillAsyncGraphLoadsForIsolate(v8::Isolate* isolate) {
-  auto* state = ModuleLoaderStateFor(isolate);
+  auto* state = ExistingModuleLoaderStateFor(isolate);
   if (state == nullptr) return;
   for (auto& weak : state->asyncGraphLoads) {
     if (auto load = weak.lock()) {
@@ -2016,7 +1142,7 @@ static void KillAsyncGraphLoadsForIsolate(v8::Isolate* isolate) {
 // suppressed; a V8 task that calls into JS directly (a wasm start function
 // run by an async instantiate) gets an exception instead.
 static void DrainStreamedCompilesForIsolate(v8::Isolate* isolate) {
-  auto* state = ModuleLoaderStateFor(isolate);
+  auto* state = ExistingModuleLoaderStateFor(isolate);
   if (state == nullptr) return;
   Runtime* runtime = Runtime::TryGetRuntime(isolate);
   std::shared_ptr<EventLoop> loop =
@@ -2094,7 +1220,8 @@ static void AsyncGraphWalkModuleRequests(
     // message. An unmapped bare specifier's subtree is therefore not
     // discovered here; any HTTP edge inside it is pathological and lands on
     // the synchronous anomaly guard.
-    const ModuleResolution resolution = ResolveSpecifierToPath(*spec, moduleKey);
+    const ModuleResolution resolution =
+        loader::ResolveModuleSpecifier(isolate, *spec, moduleKey);
     if (resolution.kind != ModuleResolution::Kind::kHttp &&
         resolution.kind != ModuleResolution::Kind::kFile) {
       continue;
@@ -2183,7 +1310,7 @@ static void AsyncGraphOnFetchCompleted(
       // module requests, so there is nothing further to walk from here.
       load->fetchedCount++;
       v8::TryCatch tcJson(isolate);
-      if (CompileJsonTextAsEsModule(isolate, context, fetched->body, key, url)
+      if (CompileJsonTextAsEsModule(isolate, context, fetched->body, key, std::string(), url)
               .IsEmpty()) {
         std::string reason = DescribeCaughtError(isolate, context, tcJson);
         if (isRoot) {
@@ -2290,9 +1417,7 @@ static void AsyncGraphCompileLocalModule(
     }
   }
 
-  UnindexRegistryKey(*moduleState, isolate, key);
-  moduleState->registry[key].Reset(isolate, mod);
-  IndexRegisteredModule(*moduleState, key, mod);
+  loader::SetRegisteredModule(isolate, key, mod, path);
   load->compiledCount++;
   AsyncGraphWalkModuleRequests(load, context, mod, key);
 }
@@ -2465,12 +1590,9 @@ static void FinalizeFileModuleJob(v8::Isolate* isolate, v8::Local<v8::Context> c
   if (job.superseded || compile == nullptr || !job.readOk) {
     return;
   }
-  auto registered = state.registry.find(job.key);
-  if (registered != state.registry.end()) {
-    v8::Local<v8::Module> existing = registered->second.Get(isolate);
-    if (!existing.IsEmpty() && existing->GetStatus() != v8::Module::kErrored) {
-      return;
-    }
+  v8::Local<v8::Module> existing = loader::FindRegisteredModule(isolate, job.key);
+  if (!existing.IsEmpty() && existing->GetStatus() != v8::Module::kErrored) {
+    return;
   }
 
   v8::TryCatch tc(isolate);
@@ -2536,9 +1658,7 @@ static void FinalizeFileModuleJob(v8::Isolate* isolate, v8::Local<v8::Context> c
               job.path.c_str(), DescribeCaughtError(isolate, context, tc).c_str());
     return;
   }
-  UnindexRegistryKey(state, isolate, job.key);
-  state.registry[job.key].Reset(isolate, mod);
-  IndexRegisteredModule(state, job.key, mod);
+  loader::SetRegisteredModule(isolate, job.key, mod, job.path);
   if (!cacheConsumed && job.cache) {
     nativescript::common::loader::QueueCodeCache(isolate, mod->GetUnboundModuleScript(),
                                                  std::move(*job.cache));
@@ -2565,11 +1685,7 @@ static void ContinueWalkAfterFileJob(v8::Isolate* isolate,
   v8::Context::Scope context_scope(context);
   load->pendingFetches--;
   if (!load->failed) {
-    auto registered = state->registry.find(key);
-    v8::Local<v8::Module> mod;
-    if (registered != state->registry.end()) {
-      mod = registered->second.Get(isolate);
-    }
+    v8::Local<v8::Module> mod = loader::FindRegisteredModule(isolate, key);
     // Anything past kUninstantiated was linked by someone else, with its
     // closure already resolved.
     if (!mod.IsEmpty() && mod->GetStatus() == v8::Module::kUninstantiated) {
@@ -2661,10 +1777,8 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
   v8::Isolate* isolate = load->isolate;
   auto* moduleState = ModuleLoaderStateFor(isolate);
   if (moduleState == nullptr) return;
-  auto& registry = moduleState->registry;
-  auto it = registry.find(key);
-  if (it != registry.end()) {
-    v8::Local<v8::Module> existing = it->second.Get(isolate);
+  if (loader::IsModuleRegistered(isolate, key)) {
+    v8::Local<v8::Module> existing = loader::FindRegisteredModule(isolate, key);
     if (!existing.IsEmpty() && existing->GetStatus() != v8::Module::kErrored) {
       if (existing->GetStatus() == v8::Module::kUninstantiated) {
         v8::Local<v8::Context> context = load->context.Get(isolate);
@@ -2740,21 +1854,26 @@ static void AsyncGraphEnqueue(const std::shared_ptr<AsyncGraphLoad>& load,
 }
 
 // Classify a walk root. The root arrives already resolved — an absolute URL
-// from the HTTP loader, a canonical path from LoadESModule, or a file module's
-// registry key from import() — so it needs only scheme dispatch, not the full
-// specifier resolution.
-static ModuleResolution ResolutionForRoot(const std::string& root) {
+// from the HTTP loader or a canonical path from LoadESModule — so it needs
+// only scheme dispatch, not the full specifier resolution. A path is tried as
+// it is first: a file name may itself contain '?'.
+static ModuleResolution ResolutionForRoot(v8::Isolate* isolate, const std::string& root) {
   ModuleResolution resolution;
   resolution.specifier = root;
   const std::string httpUrl = NormalizeHttpModuleUrl(root);
-  const std::string path = FileKeyPath(root);
   if (!httpUrl.empty()) {
     resolution.kind = ModuleResolution::Kind::kHttp;
     resolution.url = httpUrl;
-  } else if (!path.empty() && IsFile(path)) {
+    return resolution;
+  }
+  std::string path = FileKeyPath(root);
+  if (!path.empty() && path != root && IsFile(root)) {
+    path = root;
+  }
+  if (!path.empty() && IsFile(path)) {
     resolution.kind = ModuleResolution::Kind::kFile;
     resolution.path = path;
-    resolution.key = CanonicalizeRegistryKey(root);
+    resolution.key = loader::RegistryKeyFor(isolate, root);
     resolution.query = root.substr(path.size());
   }
   // Anything else stays kUnresolved: there is nothing to walk, and the
@@ -2764,20 +1883,28 @@ static ModuleResolution ResolutionForRoot(const std::string& root) {
 
 static std::shared_ptr<AsyncGraphLoad> BeginModuleGraphLoad(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
-    const std::string& root, ModuleFetchDeadline fetchDeadline,
+    const ModuleResolution& rootResolution, ModuleFetchDeadline fetchDeadline,
     std::function<void(bool ok, const std::string& errorMessage,
                        v8::Local<v8::Context> context)>
         onComplete) {
-  const ModuleResolution rootResolution = ResolutionForRoot(root);
+  const std::string& root = rootResolution.specifier;
   auto load = std::make_shared<AsyncGraphLoad>();
   load->isolate = isolate;
   if (auto* state = ModuleLoaderStateFor(isolate)) {
     load->seq = state->nextWalkSeq++;
   }
   load->context.Reset(isolate, context);
-  load->rootKey = rootResolution.kind == ModuleResolution::Kind::kHttp
-                      ? CanonicalizeNormalizedHttpUrlKey(rootResolution.url)
-                      : CanonicalizeRegistryKey(root);
+  switch (rootResolution.kind) {
+    case ModuleResolution::Kind::kHttp:
+      load->rootKey = CanonicalizeNormalizedHttpUrlKey(rootResolution.url);
+      break;
+    case ModuleResolution::Kind::kFile:
+      load->rootKey = rootResolution.key;
+      break;
+    default:
+      load->rootKey = loader::RegistryKeyFor(isolate, root);
+      break;
+  }
   load->startUs = MonotonicUs();
   load->fetchDeadline = fetchDeadline;
   load->onComplete = std::move(onComplete);
@@ -2789,7 +1916,8 @@ static std::shared_ptr<AsyncGraphLoad> BeginModuleGraphLoad(
   TNS_DEBUG(Esm, "[graph][start] root=%s key=%s", root.c_str(),
                  load->rootKey.c_str());
 
-  if (rootResolution.kind != ModuleResolution::Kind::kUnresolved) {
+  if (rootResolution.kind == ModuleResolution::Kind::kHttp ||
+      rootResolution.kind == ModuleResolution::Kind::kFile) {
     AsyncGraphEnqueue(load, rootResolution);
   }
   // Nothing left pending (a graph of small local files finishes entirely
@@ -2805,7 +1933,8 @@ void StartModuleGraphLoad(
     std::function<void(bool ok, const std::string& errorMessage,
                        v8::Local<v8::Context> context)>
         onComplete) {
-  BeginModuleGraphLoad(isolate, context, root, fetchDeadline, std::move(onComplete));
+  BeginModuleGraphLoad(isolate, context, ResolutionForRoot(isolate, root), fetchDeadline,
+                       std::move(onComplete));
 }
 
 SyncModuleLoadScope::SyncModuleLoadScope(v8::Isolate* isolate) : isolate_(isolate) {
@@ -2834,7 +1963,7 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate,
   auto done = std::make_shared<bool>(false);
   SyncModuleLoadScope syncLoad(isolate);
   const std::shared_ptr<AsyncGraphLoad> load =
-      BeginModuleGraphLoad(isolate, context, root, deadline,
+      BeginModuleGraphLoad(isolate, context, ResolutionForRoot(isolate, root), deadline,
                            [done](bool /*ok*/, const std::string& /*errorMessage*/,
                                   v8::Local<v8::Context>) { *done = true; });
   auto* moduleState = ModuleLoaderStateFor(isolate);
@@ -2911,119 +2040,28 @@ static const char* ModuleStatusToString(v8::Module::Status status) {
   return "Unknown";
 }
 
-void RemoveModuleFromRegistry(v8::Isolate* isolate,
-                              const std::string& canonicalPath) {
+// A load in flight read its file before the module was dropped; its result
+// must not be registered once it lands.
+static void SupersedeFileJob(v8::Isolate* isolate, const std::string& key) {
   auto* moduleState = ModuleLoaderStateFor(isolate);
   if (moduleState == nullptr) return;
-  auto& registry = moduleState->registry;
-  const std::string registryKey = CanonicalizeRegistryKey(canonicalPath);
-
-  // A load in flight read the file before this invalidation; its result must
-  // not be registered once it lands.
-  auto jobIt = moduleState->fileJobs.find(registryKey);
+  auto jobIt = moduleState->fileJobs.find(key);
   if (jobIt != moduleState->fileJobs.end()) {
     jobIt->second->superseded = true;
     moduleState->fileJobs.erase(jobIt);
   }
-
-  const LoaderVocabulary& vocabulary = moduleState->vocabulary;
-  auto classify = [&vocabulary](const std::string& s) -> const char* {
-    bool http = IsHttpRegistryKey(s);
-    if (http) {
-      // `http:volatile` is client-configured, via volatilePatterns; every other
-      // arm is derived from the URL's own shape, never from a client's
-      // conventions.
-      if (IsVolatileUrl(vocabulary, s)) return "http:volatile";
-      return "http:other";
-    }
-    if (StartsWith(s, "file://")) return "file-url";
-    return "path";
-  };
-
-  if (registryKey != canonicalPath) {
-    TNS_DEBUG(Esm, "[resolver][remove:pre] raw=%s key=%s class=%s",
-                   canonicalPath.c_str(), registryKey.c_str(),
-                   classify(registryKey));
-  } else {
-    TNS_DEBUG(Esm, "[resolver][remove:pre] key=%s class=%s", registryKey.c_str(),
-                   classify(registryKey));
-  }
-
-  size_t regPre = registry.size();
-
-  auto it = registry.find(registryKey);
-  if (it != registry.end()) {
-    bool isHttpKey = IsHttpRegistryKey(registryKey);
-    if (!isHttpKey) {
-      TNS_DEBUG(Esm, "[resolver] removing stale module %s", registryKey.c_str());
-    }
-    UnindexRegistryKey(*moduleState, isolate, registryKey);
-    it->second.Reset();
-    registry.erase(it);
-  } else {
-    TNS_DEBUG(Esm, "[resolver][remove:miss] key not found (%s)",
-                   registryKey.c_str());
-  }
-
-  TNS_DEBUG(Esm, "[resolver][remove:post] reg %lu->%lu", (unsigned long)regPre,
-                 (unsigned long)registry.size());
 }
 
-std::vector<std::string> GetLoadedModuleUrls() {
-  std::vector<std::string> urls;
-  v8::Isolate* isolate = v8::Isolate::GetCurrent();
-  auto* moduleState = ModuleLoaderStateFor(isolate);
-  if (moduleState == nullptr) return urls;
-  auto& registry = moduleState->registry;
-  urls.reserve(registry.size());
-
-  for (const auto& entry : registry) {
-    const std::string& key = entry.first;
-    // A file module's key is a path, whatever its query contains.
-    if (key.empty() || !FileKeyPath(key).empty()) continue;
-    if (StartsWith(key, "blob:") || key.find("://") != std::string::npos) {
-      urls.push_back(key);
-    }
-  }
-  std::sort(urls.begin(), urls.end());
-  urls.erase(std::unique(urls.begin(), urls.end()), urls.end());
-  return urls;
+void RemoveModuleFromRegistry(v8::Isolate* isolate, const std::string& keyOrUrl) {
+  SupersedeFileJob(isolate, loader::RemoveModuleFromRegistry(isolate, keyOrUrl));
 }
 
 void InvalidateModules(v8::Isolate* isolate, v8::Local<v8::Context> context,
                        const std::vector<std::string>& urls) {
-  auto* moduleState = ModuleLoaderStateFor(isolate);
-  if (moduleState == nullptr) return;
-  auto& registry = moduleState->registry;
-  if (urls.empty()) return;
-
-  robin_hood::unordered_set<std::string> seen;
-  std::vector<std::string> uniqueUrls;
-  uniqueUrls.reserve(urls.size());
-
-  for (const auto& url : urls) {
-    if (url.empty()) continue;
-    std::string registryKey = CanonicalizeRegistryKey(url);
-    if (registryKey.empty()) continue;
-    if (!seen.insert(registryKey).second) continue;
-    uniqueUrls.push_back(registryKey);
-  }
-
-  size_t hits = 0, misses = 0;
-  for (const auto& url : uniqueUrls) {
-    bool present = registry.find(url) != registry.end();
-    if (present) hits++;
-    else misses++;
-    TNS_DEBUG(Registry, "invalidate %s key=%s", present ? "HIT " : "MISS",
-                        url.c_str());
-    RejectAndClearInvalidatedModuleState(isolate, context, url);
-    RemoveModuleFromRegistry(isolate, url);
-  }
-
-  TNS_DEBUG(Registry, "invalidate summary unique=%lu hits=%lu misses=%lu "
-                      "(registry now=%lu)",
-                      (unsigned long)uniqueUrls.size(), (unsigned long)hits,
-                      (unsigned long)misses, (unsigned long)registry.size());
+  loader::InvalidateModules(isolate, urls, [isolate, context](const std::string& key) {
+    RejectAndClearInvalidatedModuleState(isolate, context, key);
+    SupersedeFileJob(isolate, key);
+  });
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -3225,25 +2263,20 @@ static void RejectAndClearInvalidatedModuleState(v8::Isolate* isolate,
 static v8::MaybeLocal<v8::Module> CompileJsonTextAsEsModule(
     v8::Isolate* isolate, v8::Local<v8::Context> context,
     const std::string& jsonText, const std::string& registryAbsPath,
-    const std::string& displayUrl) {
-  auto* moduleState = ModuleLoaderStateFor(isolate);
-  if (moduleState == nullptr) {
+    const std::string& filePath, const std::string& displayUrl) {
+  if (ModuleLoaderStateFor(isolate) == nullptr) {
     return v8::MaybeLocal<v8::Module>();
   }
-  auto& registry = moduleState->registry;
 
   // JSON modules are compiled eagerly to kEvaluated, so a registered entry is
   // complete and must be reused — recompiling would mint a second module
   // identity (and namespace) for the same source on every resolve.
-  auto existingIt = registry.find(registryAbsPath);
-  if (existingIt != registry.end()) {
-    v8::Local<v8::Module> existing = existingIt->second.Get(isolate);
+  if (loader::IsModuleRegistered(isolate, registryAbsPath)) {
+    v8::Local<v8::Module> existing = loader::FindRegisteredModule(isolate, registryAbsPath);
     if (!existing.IsEmpty() && existing->GetStatus() == v8::Module::kEvaluated) {
       return v8::MaybeLocal<v8::Module>(existing);
     }
-    UnindexRegistryKey(*moduleState, isolate, registryAbsPath);
-    existingIt->second.Reset();
-    registry.erase(existingIt);
+    loader::RemoveModuleFromRegistry(isolate, registryAbsPath);
   }
 
   TNS_DEBUG(Esm, "[json] wrapping %s", displayUrl.c_str());
@@ -3280,11 +2313,7 @@ static v8::MaybeLocal<v8::Module> CompileJsonTextAsEsModule(
   v8::MaybeLocal<v8::Value> evalResult = jsonModule->Evaluate(context);
   if (evalResult.IsEmpty()) return v8::MaybeLocal<v8::Module>();
 
-  UnindexRegistryKey(*moduleState, isolate, registryAbsPath);
-  auto it = registry.find(registryAbsPath);
-  if (it != registry.end()) it->second.Reset();
-  registry[registryAbsPath].Reset(isolate, jsonModule);
-  IndexRegisteredModule(*moduleState, registryAbsPath, jsonModule);
+  loader::SetRegisteredModule(isolate, registryAbsPath, jsonModule, filePath);
   return v8::MaybeLocal<v8::Module>(jsonModule);
 }
 
@@ -3302,15 +2331,15 @@ static v8::MaybeLocal<v8::Module> CompileJsonAsEsModule(
   }
   const std::string jsonText = runtime->ReadFileText(absPath);
   return CompileJsonTextAsEsModule(
-      isolate, context, jsonText, registryKey,
+      isolate, context, jsonText, registryKey, absPath,
       loader::ReportedModuleUrl(registryKey, loader::LoaderConfigFor(isolate)));
 }
 
 // ─────────────────────────────────────────────────────────────
 // ResolveModuleCallback — invoked by V8 to resolve `import X from '<spec>'`.
 //
-// Every resolution decision belongs to ResolveSpecifierToPath, shared with the
-// graph walk; what stays here is the V8-facing half — serving builtins,
+// Every resolution decision belongs to loader::ResolveModuleSpecifier, shared
+// with the graph walk and import(); what stays here is the V8-facing half — serving builtins,
 // delegating HTTP, and compiling + registering a file.
 
 static v8::MaybeLocal<v8::Module> LoadResolvedModule(
@@ -3336,10 +2365,9 @@ v8::MaybeLocal<v8::Module> ResolveModuleCallback(
   const std::string& rawSpec = *spec;
   if (rawSpec.empty()) return v8::MaybeLocal<v8::Module>();
 
-  const std::string referrerPath =
-      FindKeyForModule(*moduleState, isolate, referrer);
+  const std::string referrerKey = loader::FindKeyForModule(isolate, referrer);
   return LoadResolvedModule(isolate, context,
-                            ResolveSpecifierToPath(rawSpec, referrerPath));
+                            loader::ResolveModuleSpecifier(isolate, rawSpec, referrerKey));
 }
 
 // The loading half of resolution: everything that happens once a specifier has
@@ -3354,7 +2382,6 @@ static v8::MaybeLocal<v8::Module> LoadResolvedModule(
   if (moduleState == nullptr) {
     return v8::MaybeLocal<v8::Module>();
   }
-  auto& registry = moduleState->registry;
 
   switch (resolution.kind) {
     case ModuleResolution::Kind::kBuiltin: {
@@ -3374,9 +2401,10 @@ static v8::MaybeLocal<v8::Module> LoadResolvedModule(
     case ModuleResolution::Kind::kHttp:
       // Security: HttpFetchModule gates remote module access centrally.
       return LoadHttpModuleForUrl(isolate, context, resolution.url);
-    case ModuleResolution::Kind::kUnresolved: {
+    case ModuleResolution::Kind::kUnresolved:
+    case ModuleResolution::Kind::kBlob: {
       // Surfaced as an exception rather than left to ReadFileText, which would
-      // abort trying to open a directory.
+      // abort trying to open a directory. Only import() serves a blob: URL.
       isolate->ThrowException(v8::Exception::Error(ArgConverter::ConvertToV8String(
           isolate, UnresolvedModuleMessage(resolution))));
       return v8::MaybeLocal<v8::Module>();
@@ -3398,9 +2426,8 @@ static v8::MaybeLocal<v8::Module> LoadResolvedModule(
   // simply rejoins the graph V8 is currently linking — that is how import
   // cycles terminate, the same way Node/Blink break them with the module-map
   // self-insert.
-  auto it = registry.find(registryKey);
-  if (it != registry.end()) {
-    v8::Local<v8::Module> existing = it->second.Get(isolate);
+  if (loader::IsModuleRegistered(isolate, registryKey)) {
+    v8::Local<v8::Module> existing = loader::FindRegisteredModule(isolate, registryKey);
     if (!existing.IsEmpty() && existing->GetStatus() != v8::Module::kErrored) {
       TNS_DEBUG(Esm, "[resolver] cache hit %s (status=%s)", registryKey.c_str(),
                      ModuleStatusToString(existing->GetStatus()));
@@ -3419,12 +2446,9 @@ static v8::MaybeLocal<v8::Module> LoadResolvedModule(
       jobIt->second->ready.load(std::memory_order_acquire)) {
     const std::shared_ptr<FileModuleJob> job = jobIt->second;
     FinalizeFileModuleJob(isolate, context, *moduleState, *job);
-    auto finalized = registry.find(registryKey);
-    if (finalized != registry.end()) {
-      v8::Local<v8::Module> mod = finalized->second.Get(isolate);
-      if (!mod.IsEmpty() && mod->GetStatus() != v8::Module::kErrored) {
-        return v8::MaybeLocal<v8::Module>(mod);
-      }
+    v8::Local<v8::Module> mod = loader::FindRegisteredModule(isolate, registryKey);
+    if (!mod.IsEmpty() && mod->GetStatus() != v8::Module::kErrored) {
+      return v8::MaybeLocal<v8::Module>(mod);
     }
   }
 
@@ -3441,9 +2465,7 @@ static v8::MaybeLocal<v8::Module> LoadResolvedModule(
       // importer's instantiation with it.
       return v8::MaybeLocal<v8::Module>();
     }
-    UnindexRegistryKey(*moduleState, isolate, registryKey);
-    registry[registryKey].Reset(isolate, mod);
-    IndexRegisteredModule(*moduleState, registryKey, mod);
+    loader::SetRegisteredModule(isolate, registryKey, mod, absPath);
     return v8::MaybeLocal<v8::Module>(mod);
   } catch (NativeScriptException& ex) {
     TNS_DEBUG(Esm, "[resolver] failed to compile '%s' -> '%s'",
@@ -3474,9 +2496,7 @@ static void FinishHttpDynamicImport(v8::Isolate* isolate,
                                     const std::string& key,
                                     const std::string& requestUrl) {
   if (LogCategoryEnabled(LogCategory::Esm)) {
-    auto* moduleState = ModuleLoaderStateFor(isolate);
-    if (moduleState != nullptr &&
-        moduleState->registry.find(key) == moduleState->registry.end()) {
+    if (ModuleLoaderStateFor(isolate) != nullptr && !loader::IsModuleRegistered(isolate, key)) {
       TNS_DEBUG(Esm, "[graph][fallback-sync-load] root missed walk: %s",
                      key.c_str());
     }
@@ -3829,7 +2849,6 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
   if (moduleState == nullptr) {
     return v8::MaybeLocal<v8::Promise>();
   }
-  auto& registry = moduleState->registry;
   auto& modulesInFlight = moduleState->modulesInFlight;
   auto& httpDynamicWaiters = moduleState->httpDynamicWaiters;
 
@@ -3860,7 +2879,7 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
 
   // Builtin modules never touch the loader below; the namespace comes straight
   // from the realm's synthetic module.
-  if (NsBuiltinModules::IsBuiltinScheme(rawSpec)) {
+  if (loader::IsBuiltinModuleSpecifier(rawSpec)) {
     v8::EscapableHandleScope builtinScope(isolate);
     v8::Local<v8::Promise::Resolver> builtinResolver;
     if (!v8::Promise::Resolver::New(context).ToLocal(&builtinResolver)) {
@@ -3903,16 +2922,15 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
   // static import from the same module. Everything below routes THIS
   // resolution — re-resolving the string further down would run the import map
   // a second time, and that pass would have no referrer.
-  const LoaderVocabulary& vocabulary = moduleState->vocabulary;
   std::string dynamicReferrerKey;
   if (!resource_name.IsEmpty() && resource_name->IsString()) {
     v8::String::Utf8Value resourceUtf8(isolate, resource_name);
     if (*resourceUtf8) {
-      dynamicReferrerKey = ReferrerKeyFromOrigin(*resourceUtf8);
+      dynamicReferrerKey = ReferrerKeyFromOrigin(isolate, *resourceUtf8);
     }
   }
   const ModuleResolution dynamicResolution =
-      ResolveSpecifierToPath(normalizedSpec, dynamicReferrerKey);
+      loader::ResolveModuleSpecifier(isolate, normalizedSpec, dynamicReferrerKey);
   if (!dynamicResolution.blocked.empty()) {
     resolver
         ->Reject(context, v8::Exception::Error(ArgConverter::ConvertToV8String(
@@ -3938,11 +2956,8 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
 
   // A blob URL is looked up, and keyed, the way the File API resolves it:
   // without its fragment, with its query.
-  {
-    const std::string blobUrl = platform::BlobStoreUrl(normalizedSpec);
-    if (!blobUrl.empty()) {
-      normalizedSpec = blobUrl;
-    }
+  if (dynamicResolution.kind == ModuleResolution::Kind::kBlob) {
+    normalizedSpec = dynamicResolution.url;
   }
 
   try {
@@ -3950,15 +2965,14 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
     // Retrieve the blob content from the global BLOB_STORE via
     // URL.InternalAccessor.getData() (installed by Android's blob-url.js) and
     // compile it as an ES module.
-    if (!normalizedSpec.empty() &&
+    if (dynamicResolution.kind == ModuleResolution::Kind::kBlob &&
         StartsWith(normalizedSpec, "blob:nativescript/")) {
-      const std::string blobRegistryKey = CanonicalizeRegistryKey(normalizedSpec);
+      const std::string blobRegistryKey = loader::RegistryKeyFor(isolate, normalizedSpec);
       TNS_DEBUG(Esm, "[dyn-import][blob] trying blob URL %s key=%s",
                      normalizedSpec.c_str(), blobRegistryKey.c_str());
 
-      auto existingIt = registry.find(blobRegistryKey);
-      if (existingIt != registry.end()) {
-        v8::Local<v8::Module> existing = existingIt->second.Get(isolate);
+      if (loader::IsModuleRegistered(isolate, blobRegistryKey)) {
+        v8::Local<v8::Module> existing = loader::FindRegisteredModule(isolate, blobRegistryKey);
         if (!existing.IsEmpty()) {
           v8::Module::Status existingStatus = existing->GetStatus();
           TNS_DEBUG(Esm, "[dyn-import][blob-cache] hit %s status=%s",
@@ -4339,10 +3353,9 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
       // again. Policy is supplied exclusively by JS via ns:module `configureLoader({
       // volatilePatterns })` — the runtime carries no framework or server URL
       // vocabulary of its own.
-      bool isVolatile = IsVolatileUrl(vocabulary, normalizedSpec);
+      bool isVolatile = loader::IsVolatileModuleUrl(isolate, normalizedSpec);
       if (isVolatile) {
-        auto ex = registry.find(key);
-        if (ex != registry.end()) {
+        if (loader::IsModuleRegistered(isolate, key)) {
           TNS_DEBUG(Esm, "[dyn-import][http-cache] drop volatile %s", key.c_str());
           RemoveModuleFromRegistry(isolate, key);
         }
@@ -4355,9 +3368,8 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
         return scope.Escape(resolver->GetPromise());
       }
       // If module was already compiled, resolve immediately.
-      auto itExisting = registry.find(key);
-      if (itExisting != registry.end()) {
-        v8::Local<v8::Module> existing = itExisting->second.Get(isolate);
+      if (loader::IsModuleRegistered(isolate, key)) {
+        v8::Local<v8::Module> existing = loader::FindRegisteredModule(isolate, key);
         if (!existing.IsEmpty()) {
           TNS_DEBUG(Esm, "[dyn-import][http-cache] hit %s status=%s", key.c_str(),
                          ModuleStatusToString(existing->GetStatus()));
@@ -4528,8 +3540,8 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
           std::chrono::steady_clock::now() +
           std::chrono::duration_cast<std::chrono::steady_clock::duration>(
               std::chrono::duration<double>(kModuleEvaluateDeadlineSeconds));
-      StartModuleGraphLoad(
-          isolate, context, dynamicResolution.key, deadline,
+      BeginModuleGraphLoad(
+          isolate, context, dynamicResolution, deadline,
           [isolate, importId, dynamicResolution, rawSpec, normalizedSpec](
               bool ok, const std::string& errorMessage,
               v8::Local<v8::Context> completionContext) {
@@ -4601,12 +3613,12 @@ void InitializeImportMetaObject(v8::Local<v8::Context> context,
                                 v8::Local<v8::Module> module,
                                 v8::Local<v8::Object> meta) {
   v8::Isolate* isolate = v8::Isolate::GetCurrent();
-  auto* moduleState = ModuleLoaderStateFor(isolate);
-  if (moduleState == nullptr) return;
+  if (ModuleLoaderStateFor(isolate) == nullptr) return;
 
-  const std::string moduleKey = FindKeyForModule(*moduleState, isolate, module);
+  const std::string moduleKey = loader::FindKeyForModule(isolate, module);
   const loader::ImportMetaStrings strings =
-      loader::ImportMetaFor(moduleKey, std::string_view(), loader::LoaderConfigFor(isolate));
+      loader::ImportMetaFor(moduleKey, loader::ModuleFilePathForKey(isolate, moduleKey),
+                            loader::LoaderConfigFor(isolate));
 
   auto set = [&](const char* name, const std::string& value) {
     meta->CreateDataProperty(context,
@@ -4731,7 +3743,7 @@ void ConfigureLoaderCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
         };
 
         // importMap: an object or a JSON string. Parsed here, installed below.
-        ParsedImportMap parsedMap;
+        loader::ParsedImportMap parsedMap;
         bool haveImportMap = false;
         size_t importMapBytes = 0;
         v8::Local<v8::Value> importMapVal;
@@ -4763,7 +3775,7 @@ void ConfigureLoaderCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
                 return;
             }
             std::string importMapError;
-            if (!ParseImportMap(isolate, jsonStr, &parsedMap, &importMapError)) {
+            if (!loader::ParseImportMap(isolate, jsonStr, &parsedMap, &importMapError)) {
                 // The previous map is still installed: a rejected update changes
                 // nothing, so a typo cannot empty a live session's vocabulary.
                 throwTypeError("configureLoader: " + importMapError);
@@ -4817,7 +3829,7 @@ void ConfigureLoaderCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
 
         if (haveImportMap) {
             std::string installError;
-            if (!InstallParsedImportMap(std::move(parsedMap), &installError)) {
+            if (!loader::InstallImportMap(isolate, std::move(parsedMap), &installError)) {
                 throwTypeError("configureLoader: " + installError);
                 return;
             }
@@ -4826,13 +3838,13 @@ void ConfigureLoaderCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
         }
 
         if (havePatterns) {
-            SetVolatilePatterns(patterns);
             TNS_DEBUG(Esm, "[ns:module configureLoader] %zu volatile patterns set",
                            patterns.size());
+            loader::SetVolatilePatterns(isolate, std::move(patterns));
         }
 
         if (haveCanon) {
-            SetCanonicalizationConfig(std::move(canon));
+            loader::SetCanonicalizationConfig(isolate, std::move(canon));
         }
     } catch (NativeScriptException& e) {
         e.ReThrowToV8();
@@ -4914,7 +3926,7 @@ void GetLoadedModuleUrlsCallback(const v8::FunctionCallbackInfo<v8::Value>& info
     v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
 
     try {
-        std::vector<std::string> urls = tns::GetLoadedModuleUrls();
+        std::vector<std::string> urls = loader::GetLoadedModuleUrls(isolate);
         v8::Local<v8::Array> result = v8::Array::New(isolate, static_cast<int>(urls.size()));
 
         for (uint32_t index = 0; index < urls.size(); index++) {

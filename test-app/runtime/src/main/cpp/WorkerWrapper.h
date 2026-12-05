@@ -17,6 +17,8 @@
 
 #include "ConcurrentQueue.h"
 #include "ModuleInternalCallbacks.h"
+#include "ns/LoaderConfig.h"
+#include "ns/loader/ImportMap.h"
 #include "Runtime.h"
 #include "WorkerMessage.h"
 #include "v8.h"
@@ -233,7 +235,7 @@ private:
     // it loads anything. Nothing is shared, so nothing needs synchronizing —
     // and a live worker deliberately does not observe a later configureLoader
     // on the parent (the dev client restarts workers on vocabulary updates).
-    const LoaderVocabulary inheritedVocabulary_;
+    const nativescript::common::loader::LoaderVocabulary inheritedVocabulary_;
     // The parent's loader configuration, captured with the vocabulary and
     // handed to the worker isolate when it is created.
     std::shared_ptr<const nativescript::common::LoaderConfig> inheritedLoaderConfig_;

@@ -402,13 +402,13 @@ static void HoldBootBackstop(v8::Isolate* isolate, const std::string& entryPath)
   // kEvaluated with a failed capability, and the registry-hit path of a later
   // RunModule on this isolate would never surface the failure again.
   if (entryRejected) {
-    tns::RemoveModuleFromRegistry(isolate, tns::CanonicalizeRegistryKey(entryPath));
+    tns::RemoveModuleFromRegistry(isolate, entryPath);
     throw NativeScriptException(
             "Fatal: the main entry module's evaluation rejected during boot: " +
             entryRejectionReason);
   }
   if (entryPending) {
-    tns::RemoveModuleFromRegistry(isolate, tns::CanonicalizeRegistryKey(entryPath));
+    tns::RemoveModuleFromRegistry(isolate, entryPath);
     throw NativeScriptException("Fatal: the main entry module '" + entryPath +
                                 "' never settled within " +
                                 std::to_string(static_cast<int>(deadlineSeconds)) + "s");

@@ -7,114 +7,23 @@
 #include <vector>
 
 #include "HttpLoader.h"
-#include "robin_hood.h"
 
 namespace tns {
 
-// ── The loader vocabulary ────────────────────────────────────
-//
-// Everything the dev client teaches one isolate's module loader: which bare
-// specifiers resolve where, how URLs are keyed, and which URLs are never
-// cached. Per-isolate, not process-wide — it lives in the isolate's loader
-// state and dies with the isolate.
-//
-// A worker inherits a COPY taken on the parent's thread at spawn (see
-// CaptureLoaderVocabulary / InstallLoaderVocabulary), so no synchronization is
-// needed anywhere: each isolate only ever reads and writes its own. A live
-// worker therefore does not observe a later reconfiguration — the dev client
-// restarts workers on updates. All of it must be set from the isolate's own
-// thread (see SetImportMap and friends at the bottom of this header).
-
-// One import-map section: specifier key → target. Lookup within a section is
-// exact-then-trailing-slash-prefix with longest match, per the import-maps
-// spec.
-using ImportMapEntries = robin_hood::unordered_map<std::string, std::string>;
-
-// A parsed import map. `scopes` is kept ordered most-specific-first so the
-// resolution cascade walks it without re-sorting on every lookup.
-struct ParsedImportMap {
-    ImportMapEntries imports;
-    std::vector<std::pair<std::string, ImportMapEntries>> scopes;
-
-    bool empty() const { return imports.empty() && scopes.empty(); }
-};
-
-struct LoaderVocabulary {
-    // Bare specifier → resolved URL, plus the per-referrer `scopes` overrides.
-    // Instead of rewriting import statements on the bundler side, the runtime
-    // resolves bare specifiers through this map to HTTP module URLs; source
-    // code is served as-is.
-    ParsedImportMap importMap;
-
-    // URLs matching any of these substrings are re-requested on every import
-    // instead of being reused from the registry. The vocabulary is
-    // server/framework policy, so the runtime carries no framework-specific URL
-    // strings of its own.
-    std::vector<std::string> volatilePatterns;
-
-    CanonicalizationConfig canonicalization;
-    // Distinguishes "no vocabulary supplied" (mechanical canonicalization only)
-    // from "supplied, and empty" — an empty vocabulary is explicit policy.
-    bool canonicalizationConfigured = false;
-};
-
-// Copy `isolate`'s vocabulary. Call on that isolate's own thread.
-LoaderVocabulary CaptureLoaderVocabulary(v8::Isolate* isolate);
-
-// Replace `isolate`'s vocabulary wholesale. Call on that isolate's own thread,
-// before it loads any module.
-void InstallLoaderVocabulary(v8::Isolate* isolate, LoaderVocabulary vocabulary);
-
-// Canonical module key → compiled-module handle map used by the per-isolate
-// registries below.
-using ModuleHandleMap =
-    robin_hood::unordered_map<std::string, v8::Global<v8::Module>>;
-
-// The registry key for `key`, whatever form it arrives in (filesystem path,
-// file:// URL, http(s) URL, blob:, or a custom scheme such as node:). Every
-// registry read and write goes through this, so a module reached as a root and
-// the same module reached as someone's dependency land on one entry — and one
-// identity for import.meta.
-std::string CanonicalizeRegistryKey(const std::string& key);
-
-// Per-isolate module registry accessor: map canonical keys → compiled
-// v8::Module handles for `isolate`. Keyed by v8::Isolate* (not thread) because
-// v8::Global<Module> handles are isolate-bound; see the long-form comment
-// above the definition in ModuleInternalCallbacks.cpp for the
-// cross-isolate-handle bug this prevents. The map lives in a RuntimeState
-// slot, so this returns null once the isolate's teardown has begun — callers
-// must bail.
-ModuleHandleMap* ModuleRegistryFor(v8::Isolate* isolate);
-
-// Mark every in-flight async graph load owned by `isolate` dead and Reset
-// their context Globals. Must be called while the isolate is still alive (the
-// Runtime destructor calls this before disposal); the rest of the loader state
-// is destroyed with the isolate's RuntimeState.
+// loader::Quiesce, then mark every in-flight async graph load owned by
+// `isolate` dead and Reset their context Globals. Must be called while the
+// isolate is still alive (the Runtime destructor calls this before disposal);
+// the rest of the loader state is destroyed with the isolate's RuntimeState.
 void QuiesceModuleLoadsForIsolate(v8::Isolate* isolate);
 
 // The v8Flags string V8 was initialized with. Called once, before any isolate
 // exists.
 void NoteAppliedV8Flags(const std::string& flags);
 
-// Utility to drop modules from the registry when compilation/instantiation
-// fails. Call on `isolate`'s own JS thread.
-void RemoveModuleFromRegistry(v8::Isolate* isolate,
-                              const std::string& canonicalPath);
-
-// The canonical registry key whose live entry is `mod`, or empty when the
-// module is not registered for `isolate`. O(1) via the loader state's
-// identity-hash index.
-std::string LookupModuleKeyForModule(v8::Isolate* isolate,
-                                     v8::Local<v8::Module> mod);
-
-// Keep the identity-hash index in step with a registry write performed outside
-// ModuleInternalCallbacks.cpp. Unindex first, while the key's outgoing module
-// is still reachable — once its handle is Reset its hash is unrecoverable and
-// the bucket entry would leak — then index the incoming one after the write.
-void UnindexModuleForIsolate(v8::Isolate* isolate,
-                             const std::string& canonicalKey);
-void IndexModuleForIsolate(v8::Isolate* isolate, const std::string& canonicalKey,
-                           v8::Local<v8::Module> mod);
+// loader::RemoveModuleFromRegistry, and a background load of that module that
+// is still in flight is dropped when it lands. Call on `isolate`'s own JS
+// thread.
+void RemoveModuleFromRegistry(v8::Isolate* isolate, const std::string& keyOrUrl);
 
 // The require(esm) exports facade: a synthetic source-text module that
 // re-exports everything from `target` and adds `__esModule = true`, so
@@ -149,7 +58,7 @@ v8::MaybeLocal<v8::Module> LoadHttpModuleForUrl(
 // time the resolver is a pure registry lookup.
 //
 // Discovery is scheme-agnostic; only the fetch is per-scheme. Every edge goes
-// through the same resolution the resolver uses (ResolveSpecifierToPath), so
+// through the same resolution the resolver uses (loader::ResolveModuleSpecifier), so
 // both agree on a module's registry key:
 //   - http(s) edges are fetched concurrently off-thread
 //     (FetchModuleBodyAsync) and compiled on the isolate's JS thread;
@@ -220,14 +129,10 @@ bool RunModuleGraphLoadPumped(v8::Isolate* isolate,
 // outstanding.
 bool HasPendingAsyncModuleGraphWork();
 
-// Drop exact URL-keyed modules from the registry and clear any in-flight
-// invalidation bookkeeping tied to those canonical keys.
+// loader::InvalidateModules, rejecting the dynamic imports still waiting on
+// each key and dropping its in-flight loads.
 void InvalidateModules(v8::Isolate* isolate, v8::Local<v8::Context> context,
                        const std::vector<std::string>& urls);
-
-// Diagnostics helper: returns URL-like keys currently loaded in the module
-// registry.
-std::vector<std::string> GetLoadedModuleUrls();
 
 // Resolve callback signature (with import‑assertions slot)
 v8::MaybeLocal<v8::Module> ResolveModuleCallback(
@@ -248,32 +153,6 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
 void InitializeImportMetaObject(v8::Local<v8::Context> context,
                                 v8::Local<v8::Module> module,
                                 v8::Local<v8::Object> meta);
-
-// Import map support.
-//
-// Shape: {"imports": {"specifier": "target", ...},
-//         "scopes": {"<referrer-key-prefix>": {imports-shaped map}, ...}}
-//
-// Parsed and validated in full before anything is installed: on any invalid
-// input this returns false with `error` explaining which key or section is
-// wrong, and the calling isolate's currently installed map is left untouched.
-// Per-isolate like the rest of the loader vocabulary — a worker resolves
-// through the copy taken at spawn.
-bool SetImportMap(const std::string& json, std::string* error);
-
-// Set URL patterns that should bypass the module registry (e.g. "?v=", "/hot/")
-// on the calling isolate.
-void SetVolatilePatterns(const std::vector<std::string>& patterns);
-
-// The calling isolate's canonicalization vocabulary, or null when it has none
-// (the mechanical canonicalization applies). Isolate thread only — the
-// transport never calls this, it carries canonical keys instead.
-const CanonicalizationConfig* CanonicalizationConfigForCurrentIsolate();
-
-// Install the client-supplied canonicalization vocabulary on the calling
-// isolate. Its presence replaces the mechanical default entirely — empty
-// vectors are honored as explicit policy.
-void SetCanonicalizationConfig(CanonicalizationConfig config);
 
 // ── The `ns:module` builtin binding ──────────────────────────
 //

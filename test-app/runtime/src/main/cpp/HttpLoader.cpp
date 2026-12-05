@@ -11,14 +11,14 @@
 #include "ArgConverter.h"
 #include "ExactUtf8.h"
 #include "JEnv.h"
-// CanonicalizeHttpUrlKey reads the calling isolate's canonicalization
-// vocabulary — the one loader dependency here.
-#include "ModuleInternalCallbacks.h"
 #include "ModuleUrl.h"
 #include "NativeScriptException.h"
 #include "Runtime.h"
 #include "TraceLog.h"
 #include "ns/http/ModuleTransport.h"
+// CanonicalizeHttpUrlKey reads the calling isolate's canonicalization
+// vocabulary — the one loader dependency here.
+#include "ns/loader/LoaderState.h"
 
 namespace tns {
 
@@ -52,8 +52,9 @@ std::string CanonicalizeHttpUrlKey(const std::string& url) {
 }
 
 std::string CanonicalizeNormalizedHttpUrlKey(const std::string& normalizedUrl) {
-    return http::CanonicalizeNormalizedHttpUrlKey(normalizedUrl,
-                                                  CanonicalizationConfigForCurrentIsolate());
+    return http::CanonicalizeNormalizedHttpUrlKey(
+            normalizedUrl,
+            nativescript::common::loader::CanonicalizationConfigFor(v8::Isolate::TryGetCurrent()));
 }
 
 // ─────────────────────────────────────────────────────────────

@@ -27,6 +27,7 @@
 #include "ns/JsError.h"
 #include "ns/loader/FileCompile.h"
 #include "ns/loader/LoaderState.h"
+#include "ns/loader/ModuleRegistry.h"
 #include "ns/loader/ModuleIdentity.h"
 #include <sstream>
 #include <libgen.h>
@@ -766,15 +767,7 @@ static bool NamespaceHasOwn(Isolate* isolate, Local<Context> context, Local<Obje
 
 // The live compiled module behind a registry key, or empty.
 static Local<Module> RegisteredModuleForPath(Isolate* isolate, const std::string& canonicalPath) {
-    auto* registryPtr = ModuleRegistryFor(isolate);
-    if (registryPtr == nullptr) {
-        return Local<Module>();
-    }
-    auto it = registryPtr->find(canonicalPath);
-    if (it == registryPtr->end()) {
-        return Local<Module>();
-    }
-    return it->second.Get(isolate);
+    return nativescript::common::loader::FindRegisteredModule(isolate, canonicalPath);
 }
 
 // What `require()` of an ES module hands back, per Node's
@@ -864,7 +857,7 @@ Local<Object> ModuleInternal::LoadModule(Isolate* isolate, const string& moduleP
         // this namespace, not the namespace itself.
         Local<Value> esmExports = RequireExportsForNamespace(isolate, context,
                                                              moduleNamespace.As<Object>(),
-                                                             CanonicalizeRegistryKey(modulePath));
+                                                             nativescript::common::loader::RegistryKeyFor(isolate, modulePath));
         moduleObj->Set(context, ArgConverter::ConvertToV8String(isolate, "exports"), esmExports);
 
         tempModule.SaveToCache();
@@ -1340,15 +1333,8 @@ static MaybeLocal<Promise> EntryEvaluationPromise(Isolate* isolate, const std::s
     if (!ModuleInternal::IsESModule(path) && !ModuleInternal::IsHttpModulePath(path)) {
         return MaybeLocal<Promise>();
     }
-    auto* registryPtr = ModuleRegistryFor(isolate);
-    if (registryPtr == nullptr) {
-        return MaybeLocal<Promise>();
-    }
-    auto it = registryPtr->find(CanonicalizeRegistryKey(path));
-    if (it == registryPtr->end()) {
-        return MaybeLocal<Promise>();
-    }
-    Local<Module> mod = it->second.Get(isolate);
+    Local<Module> mod = nativescript::common::loader::FindRegisteredModule(
+            isolate, nativescript::common::loader::RegistryKeyFor(isolate, path));
     // A TLA-parked module reports kEvaluated while its promise is still
     // pending, so the status is the gate to *having* a promise, never to its
     // state.
@@ -1422,8 +1408,9 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
     // The key the resolver would derive for this same module as someone's
     // dependency. Keying the root by anything else mints a second identity for
     // one file, so a cycle back to the root would not terminate on its entry.
-    const std::string canonicalPath = isHttpModule ? CanonicalizeNormalizedHttpUrlKey(httpUrl)
-                                                   : CanonicalizeRegistryKey(path);
+    const std::string canonicalPath =
+            isHttpModule ? CanonicalizeNormalizedHttpUrlKey(httpUrl)
+                         : nativescript::common::loader::RegistryKeyFor(isolate, path);
     const std::string requestPath = isHttpModule ? httpUrl : canonicalPath;
 
     auto logPhase = [&canonicalPath](const char* phase, const char* status,
@@ -1465,15 +1452,13 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
             return module->GetModuleNamespace();
         }
     } else {
-        auto* registryPtr = ModuleRegistryFor(isolate);
-        if (registryPtr == nullptr) {
+        if (nativescript::common::loader::IsClosing(isolate)) {
             return Local<Value>();
         }
-        auto& registry = *registryPtr;
 
-        auto existingIt = registry.find(canonicalPath);
-        if (existingIt != registry.end()) {
-            Local<Module> existing = existingIt->second.Get(isolate);
+        if (nativescript::common::loader::IsModuleRegistered(isolate, canonicalPath)) {
+            Local<Module> existing =
+                    nativescript::common::loader::FindRegisteredModule(isolate, canonicalPath);
             Module::Status status = existing.IsEmpty() ? Module::kErrored : existing->GetStatus();
             if (existing.IsEmpty()) {
                 TNS_DEBUG(Esm, "[cache] dropping empty registry entry %s", canonicalPath.c_str());
@@ -1519,12 +1504,10 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
                 // the inline fallback must not compile on a terminating isolate
                 ThrowLoadTerminated(canonicalPath, "load");
             }
-            auto walkedIt = registry.find(canonicalPath);
-            if (walkedIt != registry.end()) {
-                Local<Module> walked = walkedIt->second.Get(isolate);
-                if (!walked.IsEmpty() && walked->GetStatus() != Module::kErrored) {
-                    module = walked;
-                }
+            Local<Module> walked =
+                    nativescript::common::loader::FindRegisteredModule(isolate, canonicalPath);
+            if (!walked.IsEmpty() && walked->GetStatus() != Module::kErrored) {
+                module = walked;
             }
         }
 
@@ -1544,18 +1527,15 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
                 }
             }
 
-            UnindexModuleForIsolate(isolate, canonicalPath);
-            auto it = registry.find(canonicalPath);
             if (requestPath != canonicalPath || path != canonicalPath) {
                 TNS_DEBUG(Esm, "[register] raw=%s request=%s canonical=%s existing=%s", path.c_str(),
                           requestPath.c_str(), canonicalPath.c_str(),
-                          it != registry.end() ? "yes" : "no");
+                          nativescript::common::loader::IsModuleRegistered(isolate, canonicalPath)
+                                  ? "yes"
+                                  : "no");
             }
-            if (it != registry.end()) {
-                it->second.Reset();
-            }
-            registry[canonicalPath].Reset(isolate, module);
-            IndexModuleForIsolate(isolate, canonicalPath, module);
+            nativescript::common::loader::SetRegisteredModule(isolate, canonicalPath, module,
+                                                              canonicalPath);
         }
         if (!reusedFromRegistry) {
             logPhase("compile", "ok");
