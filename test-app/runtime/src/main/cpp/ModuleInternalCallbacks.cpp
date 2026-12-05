@@ -3507,7 +3507,8 @@ static v8::MaybeLocal<v8::Module> LoadResolvedModule(
               resolution.specifier.c_str(), absPath.c_str());
     ex.ThrowToV8(isolate);
     return v8::MaybeLocal<v8::Module>();
-  } catch (nativescript::common::Terminated&) {
+  } catch (nativescript::common::Terminated& ex) {
+    ex.ThrowToV8(isolate);
     return v8::MaybeLocal<v8::Module>();
   }
 }
@@ -3854,8 +3855,14 @@ static void SettleDynamicImport(v8::Isolate* isolate, v8::Local<v8::Context> con
     if (!error.IsEmpty()) {
       resolver->Reject(context, error).FromMaybe(false);
     }
-  } catch (nativescript::common::Terminated&) {
-    // A terminating isolate cannot settle the promise; it is never observed.
+  } catch (nativescript::common::Terminated& ex) {
+    v8::TryCatch terminatedTc(isolate);
+    ex.ThrowToV8(isolate);
+    if (terminatedTc.HasCaught()) {
+      v8::Local<v8::Value> error = terminatedTc.Exception();
+      terminatedTc.Reset();
+      resolver->Reject(context, error).FromMaybe(false);
+    }
   }
 }
 
@@ -4624,8 +4631,14 @@ v8::MaybeLocal<v8::Promise> ImportModuleDynamicallyCallback(
     if (!error.IsEmpty()) {
       resolver->Reject(context, error).FromMaybe(false);
     }
-  } catch (nativescript::common::Terminated&) {
-    // A terminating isolate cannot settle the promise; it is never observed.
+  } catch (nativescript::common::Terminated& ex) {
+    v8::TryCatch terminatedTc(isolate);
+    ex.ThrowToV8(isolate);
+    if (terminatedTc.HasCaught()) {
+      v8::Local<v8::Value> error = terminatedTc.Exception();
+      terminatedTc.Reset();
+      resolver->Reject(context, error).FromMaybe(false);
+    }
   }
 
   return scope.Escape(resolver->GetPromise());
@@ -4901,7 +4914,8 @@ void ConfigureLoaderCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
         e.ReThrowToV8();
     } catch (nativescript::common::JsError& e) {
         e.ThrowToV8(isolate);
-    } catch (nativescript::common::Terminated&) {
+    } catch (nativescript::common::Terminated& e) {
+        e.ThrowToV8(isolate);
     } catch (std::exception& e) {
         NativeScriptException nsEx(std::string("Error: c++ exception: ") + e.what() + "\n");
         nsEx.ReThrowToV8();
@@ -4959,7 +4973,8 @@ void InvalidateModulesCallback(const v8::FunctionCallbackInfo<v8::Value>& info) 
         e.ReThrowToV8();
     } catch (nativescript::common::JsError& e) {
         e.ThrowToV8(isolate);
-    } catch (nativescript::common::Terminated&) {
+    } catch (nativescript::common::Terminated& e) {
+        e.ThrowToV8(isolate);
     } catch (std::exception& e) {
         NativeScriptException nsEx(std::string("Error: c++ exception: ") + e.what() + "\n");
         nsEx.ReThrowToV8();
@@ -4987,7 +5002,8 @@ void GetLoadedModuleUrlsCallback(const v8::FunctionCallbackInfo<v8::Value>& info
         e.ReThrowToV8();
     } catch (nativescript::common::JsError& e) {
         e.ThrowToV8(isolate);
-    } catch (nativescript::common::Terminated&) {
+    } catch (nativescript::common::Terminated& e) {
+        e.ThrowToV8(isolate);
     } catch (std::exception& e) {
         NativeScriptException nsEx(std::string("Error: c++ exception: ") + e.what() + "\n");
         nsEx.ReThrowToV8();
@@ -5094,7 +5110,8 @@ bool BuildNsModuleBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> 
                 e.ReThrowToV8();
             } catch (nativescript::common::JsError& e) {
                 e.ThrowToV8(iso);
-            } catch (nativescript::common::Terminated&) {
+            } catch (nativescript::common::Terminated& e) {
+                e.ThrowToV8(iso);
             } catch (std::exception& e) {
                 NativeScriptException nsEx(std::string("Error: c++ exception: ") + e.what() +
                                            "\n");

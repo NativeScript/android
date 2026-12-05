@@ -458,8 +458,8 @@ void ModuleInternal::DispatchRequire(const v8::FunctionCallbackInfo<v8::Value>& 
         e.ReThrowToV8();
     } catch (nativescript::common::JsError& e) {
         e.ThrowToV8(isolate);
-    } catch (nativescript::common::Terminated&) {
-        // The isolate is going away; there is nothing for JS to observe.
+    } catch (nativescript::common::Terminated& e) {
+        e.ThrowToV8(isolate);
     } catch (std::exception e) {
         stringstream ss;
         ss << "Error: c++ exception: " << e.what() << endl;
