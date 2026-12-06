@@ -11,6 +11,7 @@ describe("import() resolution table", function () {
     var appRoot = __dirname.slice(0, __dirname.length - "/tests".length);
     var origin = "http://127.0.0.1:" + com.tns.tests.ModuleTestServer.ensureStarted();
     var blobUrl = null;
+    var blobImporterUrl = null;
 
     // Loopback fetches can outrun the 5s default on a cold emulator.
     var originalTimeout;
@@ -80,6 +81,9 @@ describe("import() resolution table", function () {
             globalThis.__importPinSpec = spec;
             return (0, eval)("import(globalThis.__importPinSpec)");
         },
+        blob: function (spec) {
+            return import(blobImporterUrl).then(function (m) { return m.load(spec); });
+        },
         http: function (spec) {
             return import(origin + "/esm/resolve/import-pin/importer.mjs").then(function (m) {
                 return m.load(spec);
@@ -95,6 +99,8 @@ describe("import() resolution table", function () {
                     "ns-pin-relative-target": "./leaf.mjs",
                     "ns-pin-chain": "ns-pin-mapped",
                     "ns-pin-dir/": "~/esm/import-pin/dir/",
+                    "ns-pin-builtin": "node:url",
+                    "404": "~/esm/import-pin/leaf.mjs",
                 },
             },
         });
@@ -110,6 +116,9 @@ describe("import() resolution table", function () {
         };
         blobUrl = URL.createObjectURL(new Blob(["export const name = 'blob';\n"],
                                                { type: "text/javascript" }), { ext: ".mjs" });
+        blobImporterUrl = URL.createObjectURL(
+            new Blob(["export function load(spec) { return import(spec); }\n"],
+                     { type: "text/javascript" }), { ext: ".mjs" });
         if (typeof previousBlob === "undefined") {
             delete globalThis.Blob;
         } else {
@@ -119,6 +128,7 @@ describe("import() resolution table", function () {
 
     afterAll(function () {
         URL.revokeObjectURL(blobUrl);
+        URL.revokeObjectURL(blobImporterUrl);
         nsModule.configureLoader({ importMap: { imports: {} } });
     });
 
@@ -137,12 +147,29 @@ describe("import() resolution table", function () {
         ["esm", "ns-pin-chain", "rejected:Error:Cannot find module 'ns-pin-mapped' (tried <app>/ns-pin-mapped)"],
         ["esm", "ns-pin-dir/index.mjs", "ok:dir-index"],
         ["esm", "ns-pin-unmapped", "rejected:Error:Cannot find module 'ns-pin-unmapped' (tried <app>/ns-pin-unmapped)"],
+        ["esm", "ns-pin-builtin", "ok:keys=URL,URLSearchParams,default"],
+        ["esm", "404", "ok:leaf"],
+        ["esm", "./leaf.mjs\u0000x", "rejected:Error:Cannot resolve module specifier \"./leaf.mjs\\u0000x\": a module specifier must not contain U+0000"],
         ["esm", "~/esm/import-pin/leaf.mjs", "ok:leaf"],
         ["esm", "/esm/import-pin/leaf.mjs", "ok:leaf"],
         ["esm", "/app/esm/import-pin/leaf.mjs", "ok:leaf"],
         ["esm", function () { return appRoot + "/esm/import-pin/leaf.mjs"; }, "ok:leaf"],
         ["esm", "file:///app/esm/import-pin/leaf.mjs", "ok:leaf"],
         ["esm", function () { return "file://" + appRoot + "/esm/import-pin/leaf.mjs"; }, "ok:leaf"],
+        ["esm", "file://localhost/app/esm/import-pin/leaf.mjs", "ok:leaf"],
+        ["esm", "file:///app/esm/import-pin/le%61f.mjs", "ok:leaf"],
+        ["esm", "app:///esm/import-pin/leaf.mjs", "ok:leaf"],
+        ["esm", "app://localhost/esm/import-pin/leaf.mjs", "ok:leaf"],
+        ["esm", "app:esm/import-pin/leaf.mjs", "rejected:Error:Cannot find module 'app:esm/import-pin/leaf.mjs' (tried app:esm/import-pin/leaf.mjs)"],
+        ["esm", "FILE:///app/esm/import-pin/leaf.mjs", "ok:leaf"],
+        ["esm", "file:/app/esm/import-pin/leaf.mjs", "ok:leaf"],
+        ["esm", "file:///app/esm/import-pin/leaf.mjs%00", "rejected:Error:Cannot find module 'file:///app/esm/import-pin/leaf.mjs%00' (tried file:///app/esm/import-pin/leaf.mjs%00)"],
+        ["esm", "~/../../esm/import-pin/leaf.mjs", "ok:leaf"],
+        ["esm", "/../../esm/import-pin/leaf.mjs", "ok:leaf"],
+        ["esm", "esm/../../../esm/import-pin/leaf.mjs", "ok:leaf"],
+        ["esm", "../../../../../../../../../../esm/import-pin/leaf.mjs", "rejected:Error:Cannot find module '../../../../../../../../../../esm/import-pin/leaf.mjs' (tried /esm/import-pin/leaf.mjs)"],
+        ["esm", "file://host/app/esm/import-pin/leaf.mjs", "rejected:Error:Cannot find module 'file://host/app/esm/import-pin/leaf.mjs' (tried file://host/app/esm/import-pin/leaf.mjs)"],
+        ["esm", "file:///app/esm/import-pin%2Fleaf.mjs", "rejected:Error:Cannot find module 'file:///app/esm/import-pin%2Fleaf.mjs' (tried file:///app/esm/import-pin%2Fleaf.mjs)"],
         ["esm", "./data.json", "ok:default.name=json"],
         ["esm", "ns:module", "ok:createRequire=function"],
         ["esm", "node:url", "ok:keys=URL,URLSearchParams,default"],
@@ -160,6 +187,7 @@ describe("import() resolution table", function () {
         ["esm", "./throws.mjs", "rejected:TypeError:import-pin evaluation error"],
         ["esm", "./tla.mjs", "ok:tla"],
         ["esm", "", "rejected:Error:Cannot find module '' (tried )"],
+        ["esm", "?v=1", "rejected:Error:Cannot find module '?v=1' (tried )"],
 
         ["esmEval", "./leaf.mjs", "ok:leaf"],
 
@@ -181,6 +209,7 @@ describe("import() resolution table", function () {
         ["cjs", function () { return blobUrl + "#f"; }, "ok:blob"],
         ["cjs", "./missing.mjs", "rejected:Error:Cannot find module './missing.mjs' (tried <app>/esm/import-pin/missing.mjs)"],
         ["cjs", "./throws.mjs", "rejected:TypeError:import-pin evaluation error"],
+        ["cjs", "./leaf.mjs\u0000x", "rejected:Error:Cannot resolve module specifier \"./leaf.mjs\\u0000x\": a module specifier must not contain U+0000"],
 
         ["newFunction", "./leaf.mjs", "rejected:Error:Cannot find module './leaf.mjs' (tried <app>/tests/leaf.mjs)"],
         ["newFunction", "./esm/import-pin/leaf.mjs", "rejected:Error:Cannot find module './esm/import-pin/leaf.mjs' (tried <app>/tests/esm/import-pin/leaf.mjs)"],
@@ -196,6 +225,10 @@ describe("import() resolution table", function () {
         ["indirectEval", "./leaf.mjs", "rejected:Error:Cannot find module './leaf.mjs' (tried <app>/tests/leaf.mjs)"],
         ["indirectEval", "./esm/import-pin/leaf.mjs", "rejected:Error:Cannot find module './esm/import-pin/leaf.mjs' (tried <app>/tests/esm/import-pin/leaf.mjs)"],
         ["indirectEval", "~/esm/import-pin/leaf.mjs", "ok:leaf"],
+
+        ["blob", "./leaf.mjs", "rejected:Error:Cannot find module './leaf.mjs' (tried )"],
+        ["blob", "~/esm/import-pin/leaf.mjs", "ok:leaf"],
+        ["blob", "./leaf.mjs\u0000x", "rejected:Error:Cannot resolve module specifier \"./leaf.mjs\\u0000x\": a module specifier must not contain U+0000"],
     ];
 
     var httpRows = [
@@ -207,6 +240,7 @@ describe("import() resolution table", function () {
         ["http", "ns-pin-unmapped", "rejected:Error:Cannot resolve module specifier \"ns-pin-unmapped\" imported from <origin>/esm/resolve/import-pin/importer.mjs: it is not in the import map (bare specifiers from an HTTP module must be mapped)."],
         ["http", "~/esm/import-pin/leaf.mjs", "rejected:Error:Cannot resolve module specifier \"~/esm/import-pin/leaf.mjs\" imported from <origin>/esm/resolve/import-pin/importer.mjs: app-relative \"~/\" paths are not available to modules loaded over HTTP (use a file:// URL, an import-map entry, or createRequire)."],
         ["http", "file:///app/esm/import-pin/leaf.mjs", "ok:leaf"],
+        ["http", "app:///esm/import-pin/leaf.mjs", "ok:leaf"],
         ["http", "file:///app/esm/import-pin/dir", "ok:dir-index"],
         ["http", "file:///app/esm/import-pin/data.json", "ok:default.name=json"],
         ["http", "file:///app/esm/import-pin/missing.mjs", "rejected:Error:Cannot find module 'file:///app/esm/import-pin/missing.mjs' (tried <app>/esm/import-pin/missing.mjs)"],
@@ -380,6 +414,21 @@ describe("file module instances per query", function () {
             return Promise.all([load("./counted.mjs?v=inv"), load("./counted.mjs")]).then(function (second) {
                 expect([first[0] === second[0], first[1] === second[1]]).toEqual([false, true]);
                 expect(evaluations(invalidated)).toBe(2);
+                done();
+            });
+        }).catch(fail(done));
+    });
+
+    it("invalidates through the file:///app/ and file:///android_asset/app/ spellings", function (done) {
+        var specs = ["./counted.mjs?v=virtual-app", "./counted.mjs?v=virtual-asset"];
+        var virtualUrls = ["file:///app/esm/query-identity/counted.mjs?v=virtual-app",
+                           "file:///android_asset/app/esm/query-identity/counted.mjs?v=virtual-asset"];
+        Promise.all(specs.map(load)).then(function (first) {
+            nsModule.invalidateModules(virtualUrls);
+            return Promise.all(specs.map(load)).then(function (second) {
+                expect([first[0] === second[0], first[1] === second[1]]).toEqual([false, false]);
+                expect([evaluations(urlBase + "counted.mjs?v=virtual-app"),
+                        evaluations(urlBase + "counted.mjs?v=virtual-asset")]).toEqual([2, 2]);
                 done();
             });
         }).catch(fail(done));

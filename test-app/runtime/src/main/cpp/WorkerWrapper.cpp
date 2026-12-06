@@ -15,12 +15,14 @@
 #include "JEnv.h"
 #include "JniLocalRef.h"
 #include "ModuleInternal.h"
-#include "ModuleUrl.h"
 #include "NativeScriptAssert.h"
 #include "NativeScriptException.h"
 #include "NativeScriptPlatform.h"
 #include "Runtime.h"
 #include "WorkerEvents.h"
+#include "ns/JsError.h"
+#include "ns/loader/LoaderState.h"
+#include "ns/loader/ModuleIdentity.h"
 
 #include <unistd.h>
 
@@ -170,7 +172,7 @@ void ReportEntryRejection(Isolate* isolate, Local<Value> reason,
 }  // namespace
 
 WorkerWrapper::WorkerWrapper(Isolate* parentIsolate, int workerId, std::string workerPath,
-                             std::string callingDir, int priority, IsolateLimits limits,
+                             int priority, IsolateLimits limits,
                              Local<Object> workerObject)
         : parentIsolate_(parentIsolate),
           // runs on the parent's thread, where the parent runtime is alive
@@ -179,13 +181,14 @@ WorkerWrapper::WorkerWrapper(Isolate* parentIsolate, int workerId, std::string w
           runtime_(nullptr),
           workerId_(workerId),
           workerPath_(std::move(workerPath)),
-          callingDir_(std::move(callingDir)),
           // workerPath_ (not workerPath) - the parameter was just moved from
           threadName_("W" + std::to_string(workerId) + ": " + workerPath_),
           priority_(priority),
           limits_(std::move(limits)),
           // Runs on the parent's thread, so this is the parent's live vocabulary.
-          inheritedVocabulary_(CaptureLoaderVocabulary(parentIsolate)),
+          inheritedVocabulary_(nativescript::common::loader::CaptureLoaderVocabulary(parentIsolate)),
+          inheritedLoaderConfig_(
+                  nativescript::common::loader::CaptureLoaderConfig(parentIsolate)),
           poWorker_(new Persistent<Object>(parentIsolate, workerObject)),
           isClosing_(false),
           isTerminating_(false),
@@ -250,15 +253,16 @@ void WorkerWrapper::Terminate() {
         std::lock_guard<std::mutex> lock(workerIsolateMutex_);
         Isolate* isolate = workerIsolate_.load();
         if (isolate != nullptr) {
-            // Legal from any thread: interrupts any JS currently running on the
-            // worker (e.g. a busy loop, including one that follows close()).
-            isolate->TerminateExecution();
             // A pump parked with nothing queued runs no JS, so the interrupt
-            // above never materializes for it - the loop's own flag ends it.
+            // below never materializes for it - the loop's own flag ends it.
+            // Set first, so whatever observes the interrupt also sees the flag.
             auto loop = NativeScriptPlatform::Instance()->LookupEventLoop(isolate);
             if (loop != nullptr) {
                 loop->NoteTerminationRequested();
             }
+            // Legal from any thread: interrupts any JS currently running on the
+            // worker (e.g. a busy loop, including one that follows close()).
+            isolate->TerminateExecution();
         }
     }
 
@@ -302,6 +306,10 @@ size_t WorkerWrapper::OnNearHeapLimit(void* data, size_t currentHeapLimit,
     // before that. The isolate being collected is the one to interrupt.
     Isolate* isolate = Isolate::GetCurrent();
     if (isolate != nullptr) {
+        auto loop = NativeScriptPlatform::Instance()->LookupEventLoop(isolate);
+        if (loop != nullptr) {
+            loop->NoteTerminationRequested();
+        }
         isolate->TerminateExecution();
     }
     worker->Terminate();
@@ -560,16 +568,16 @@ void WorkerWrapper::BackgroundLooper(std::shared_ptr<WorkerWrapper> self) {
             // Prepares the Java Looper for this thread and creates the
             // per-worker com.tns.Runtime (which creates the worker isolate on
             // this thread via initNativeScript -> PrepareV8Runtime).
-            JniLocalRef callingDir(env.NewStringUTF(callingDir_.c_str()));
             // The isolate is created on this thread inside the call below,
             // which has no parameter to carry any of this; the thread-local
             // slot is the channel. The near-heap-limit callback is armed for
             // every worker, capped or not - without it an isolate that
             // exhausts its heap aborts the whole process instead of surfacing
             // on the parent's Worker object.
-            Runtime::SetPendingIsolateSetup({limits_, WorkerWrapper::OnNearHeapLimit, this});
+            Runtime::SetPendingIsolateSetup({limits_, WorkerWrapper::OnNearHeapLimit, this,
+                                             std::move(inheritedLoaderConfig_)});
             runtimeId = env.CallStaticIntMethod(RUNTIME_CLASS, INIT_WORKER_RUNTIME_METHOD_ID,
-                                                workerId_, (jstring) callingDir);
+                                                workerId_);
             runtime_ = Runtime::GetRuntime(runtimeId);
             CrashBreadcrumbs::SetWorkerScript(runtimeId, workerPath_.c_str());
 
@@ -604,7 +612,7 @@ void WorkerWrapper::BackgroundLooper(std::shared_ptr<WorkerWrapper> self) {
                 Context::Scope context_scope(context);
 
                 // Before any module load runs in this isolate.
-                InstallLoaderVocabulary(isolate, inheritedVocabulary_);
+                nativescript::common::loader::InstallLoaderVocabulary(isolate, inheritedVocabulary_);
 
 #ifdef APPLICATION_IN_DEBUG
                 // Expose this worker to an attached Chrome DevTools frontend
@@ -615,22 +623,21 @@ void WorkerWrapper::BackgroundLooper(std::shared_ptr<WorkerWrapper> self) {
 #endif
 
                 if (!isTerminating_) {
-                    runtime_->RunWorker(workerPath_);
+                    Local<Promise> pendingEntry;
+                    const bool entryPending =
+                            runtime_->RunWorker(workerPath_).ToLocal(&pendingEntry);
 
                     // The near-heap-limit callback has already reported to
                     // the parent and asked v8 to terminate this isolate;
                     // everything below would run JS on it.
                     if (!HeapLimitExceeded()) {
                         // WHATWG parity: enable the implicit port's message queue
-                        // once the entry has finished evaluating. RunWorker returns
-                        // settled for classic scripts and pumped HTTP entries; a
-                        // local top-level-await entry that outlived its settle
-                        // window enables when its evaluation promise settles —
-                        // rejected included, since a broken worker still drains its
-                        // inbox into a listenerless global, as on the web.
-                        Local<Promise> pendingEntry;
-                        if (!ModuleInternal::PendingEntryEvaluation(isolate, workerPath_)
-                                     .ToLocal(&pendingEntry)) {
+                        // once the entry has finished evaluating. A local
+                        // top-level-await entry comes back still pending and
+                        // enables when its evaluation promise settles — rejected
+                        // included, since a broken worker still drains its inbox
+                        // into a listenerless global, as on the web.
+                        if (!entryPending) {
                             EnableMessageQueue();
                         } else {
                             // Neither handler may capture anything: they resolve the
@@ -697,6 +704,17 @@ void WorkerWrapper::BackgroundLooper(std::shared_ptr<WorkerWrapper> self) {
         }
         if (!isTerminating_) {
             PassUncaughtExceptionFromWorkerToParent(ex.GetErrorMessage(), workerPath_, "", 0);
+        }
+    } catch (nativescript::common::JsError& ex) {
+        if (jniEnv->ExceptionCheck()) {
+            jniEnv->ExceptionClear();
+        }
+        if (!isTerminating_) {
+            PassUncaughtExceptionFromWorkerToParent(ex.message(), workerPath_, "", 0);
+        }
+    } catch (nativescript::common::Terminated&) {
+        if (jniEnv->ExceptionCheck()) {
+            jniEnv->ExceptionClear();
         }
     } catch (std::exception& ex) {
         DEBUG_WRITE_FORCE("Worker(id=%d) error: c++ exception: %s", workerId_, ex.what());
@@ -935,7 +953,7 @@ void WorkerWrapper::EnsureJniCached() {
     RUNTIME_CLASS = env.FindClass("com/tns/Runtime");
     NS_CHECK(RUNTIME_CLASS != nullptr);
     INIT_WORKER_RUNTIME_METHOD_ID =
-            env.GetStaticMethodID(RUNTIME_CLASS, "initWorkerRuntime", "(ILjava/lang/String;)I");
+            env.GetStaticMethodID(RUNTIME_CLASS, "initWorkerRuntime", "(I)I");
     RUN_WORKER_LOOP_METHOD_ID = env.GetStaticMethodID(RUNTIME_CLASS, "runWorkerLoop", "()V");
     DETACH_WORKER_RUNTIME_METHOD_ID =
             env.GetStaticMethodID(RUNTIME_CLASS, "detachWorkerRuntime", "(I)V");
@@ -962,7 +980,8 @@ void WorkerWrapper::CreateInspector(Isolate* isolate) {
     }
 
     // Same url the module loader reports in Debugger.scriptParsed.
-    std::string url = ReportedModuleUrl(workerPath_);
+    std::string url = nativescript::common::loader::ReportedModuleUrl(
+            workerPath_, nativescript::common::loader::LoaderConfigFor(isolate));
 
     auto* client = new WorkerInspectorClient(workerId_, isolate, ALooper_forThread(), url);
     {

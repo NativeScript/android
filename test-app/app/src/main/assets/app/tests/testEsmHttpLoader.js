@@ -481,6 +481,18 @@ describe("HTTP ESM Loader", function () {
             });
         });
 
+        // A served module has no directory on the device.
+        it("gives a served module no import.meta.dirname", function (done) {
+            var url = origin + "/esm/resolve/meta/x.mjs";
+            import(url).then(function (ns) {
+                expect(ns.url).toBe(url);
+                expect(ns.hasDirname).toBe(false);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
         it("imports one module for every spelling of its URL from a static import", function (done) {
             function staticImporter(spec) {
                 return import(origin + "/esm/resolve/static.mjs?spec=" + encodeURIComponent(spec));
@@ -544,8 +556,7 @@ describe("HTTP ESM Loader", function () {
             var scopes = {};
             scopes[base + "/x/../dots/"] = { "ns-scope-norm": base + "/target.mjs?k=dots" };
             scopes[base + "/m\u00f6dir/"] = { "ns-scope-norm": base + "/target.mjs?k=nonascii" };
-            // No trailing slash: still a plain prefix, here inside a segment.
-            scopes[base + "/pla"] = { "ns-scope-norm": base + "/target.mjs?k=plain" };
+            scopes[base + "/plain/importer.mjs"] = { "ns-scope-norm": base + "/target.mjs?k=plain" };
             scopes[origin] = { "ns-scope-norm-origin": base + "/target.mjs?k=origin" };
             nsModule.configureLoader({ importMap: { imports: {}, scopes: scopes } });
             function load(dir, spec) {
@@ -561,6 +572,32 @@ describe("HTTP ESM Loader", function () {
             ]).then(function (mods) {
                 expect(mods.map(function (m) { return m.query; }))
                     .toEqual(["k=dots", "k=nonascii", "k=plain", "k=origin"]);
+                done();
+            }).catch(function (error) {
+                reportRejection(error, done);
+            });
+        });
+
+        it("matches a scope key without a trailing '/' to that exact URL only", function (done) {
+            var base = origin + "/esm/resolve/scope-exact";
+            var scopes = {};
+            scopes[base + "/pla"] = { "ns-scope-exact": base + "/target.mjs?k=partial" };
+            scopes[base + "/plain"] = { "ns-scope-exact": base + "/target.mjs?k=dir" };
+            scopes[base + "/exact/importer.mjs"] = { "ns-scope-exact": base + "/target.mjs?k=exact" };
+            nsModule.configureLoader({ importMap: { imports: {}, scopes: scopes } });
+            function load(dir) {
+                return importer(origin, "scope-exact/" + dir).then(function (mod) {
+                    return mod.load("ns-scope-exact").then(function (m) {
+                        return m.query;
+                    }, function (error) {
+                        return String((error && error.message) || error);
+                    });
+                });
+            }
+            Promise.all([load("plain"), load("exact"), load("exact/nested")]).then(function (r) {
+                expect(r[0]).toContain("it is not in the import map");
+                expect(r[1]).toBe("k=exact");
+                expect(r[2]).toContain("it is not in the import map");
                 done();
             }).catch(function (error) {
                 reportRejection(error, done);

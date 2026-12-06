@@ -16,7 +16,8 @@
 #endif
 
 #include "ConcurrentQueue.h"
-#include "ModuleInternalCallbacks.h"
+#include "ns/LoaderConfig.h"
+#include "ns/loader/ImportMap.h"
 #include "Runtime.h"
 #include "WorkerMessage.h"
 #include "v8.h"
@@ -61,7 +62,7 @@ struct IsolateGate {
 class WorkerWrapper : public std::enable_shared_from_this<WorkerWrapper> {
 public:
     WorkerWrapper(v8::Isolate* parentIsolate, int workerId, std::string workerPath,
-                  std::string callingDir, int priority, IsolateLimits limits,
+                  int priority, IsolateLimits limits,
                   v8::Local<v8::Object> workerObject);
 
     int WorkerId() const { return workerId_; }
@@ -223,7 +224,6 @@ private:
     // the parent's thread: the worker has its own module registry and working
     // directory, so nothing on this side can redo a relative resolution.
     const std::string workerPath_;
-    const std::string callingDir_;
     const std::string threadName_;
     const int priority_;
     const IsolateLimits limits_;
@@ -233,7 +233,10 @@ private:
     // it loads anything. Nothing is shared, so nothing needs synchronizing —
     // and a live worker deliberately does not observe a later configureLoader
     // on the parent (the dev client restarts workers on vocabulary updates).
-    const LoaderVocabulary inheritedVocabulary_;
+    const nativescript::common::loader::LoaderVocabulary inheritedVocabulary_;
+    // The parent's loader configuration, captured with the vocabulary and
+    // handed to the worker isolate when it is created.
+    std::shared_ptr<const nativescript::common::LoaderConfig> inheritedLoaderConfig_;
 
     v8::Persistent<v8::Object>* poWorker_;
 

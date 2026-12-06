@@ -10,10 +10,11 @@
 #include "ArrayBufferHelper.h"
 #include "Profiler.h"
 #include "ModuleInternal.h"
-#include "File.h"
 #include "Timers.h"
 #include "EventLoop.h"
 #include "AdmissionGate.h"
+#include "ns/IsolateStateBag.h"
+#include "ns/LoaderConfig.h"
 #include <atomic>
 #include <condition_variable>
 #include <optional>
@@ -54,6 +55,9 @@ struct PendingIsolateSetup {
     // exhausts its heap aborts the whole process.
     v8::NearHeapLimitCallback nearHeapLimitCallback = nullptr;
     void* nearHeapLimitData = nullptr;
+    // The parent's loader configuration, captured on the parent's thread. Null
+    // for the main runtime, which loads with platform::LoaderSnapshot().
+    std::shared_ptr<const nativescript::common::LoaderConfig> loaderConfig;
 };
 
 class Runtime {
@@ -157,20 +161,26 @@ class Runtime {
         struct StartupOptions {
             std::string v8Flags;
             bool codeCache;
+            // Absolute; empty leaves code caches off.
+            std::string codeCacheDir;
             std::string profilerOutputDir;
             bool discardUncaughtJsExceptions;
             std::string uncaughtErrorPolicy;
             std::string wrapperLifetimeMode;
             std::string wrapperLifetimeScope;
             bool multithreadedJavascript;
+            bool enforceImportAttributes;
+            bool appSchemeOrigins;
+            // LoaderConfig::appRootAliases.
+            std::vector<std::pair<std::string, std::string>> appRootAliases;
         };
 
-        static void Init(JNIEnv* _env, jobject obj, int runtimeId, jstring filesPath, jstring nativeLibsDir, jboolean verboseLoggingEnabled, jboolean isDebuggable, jstring packageName, const StartupOptions& options, jstring callingDir, int maxLogcatObjectSize,
+        static void Init(JNIEnv* _env, jobject obj, int runtimeId, jstring filesPath, jstring nativeLibsDir, jboolean verboseLoggingEnabled, jboolean isDebuggable, jstring packageName, const StartupOptions& options, int maxLogcatObjectSize,
                          bool forceLog);
 
         static void SetManualInstrumentationMode(jstring mode);
 
-        void Init(JNIEnv* env, jstring filesPath, jstring nativeLibsDir, bool verboseLoggingEnabled, bool isDebuggable, jstring packageName, const StartupOptions& options, jstring callingDir, int maxLogcatObjectSize, bool forceLog);
+        void Init(JNIEnv* env, jstring filesPath, jstring nativeLibsDir, bool verboseLoggingEnabled, bool isDebuggable, jstring packageName, const StartupOptions& options, int maxLogcatObjectSize, bool forceLog);
 
         v8::Isolate* GetIsolate() const;
 
@@ -181,6 +191,14 @@ class Runtime {
          */
         RuntimeState* GetState() const {
             return m_state.get();
+        }
+
+        /*
+         * The shared core's per-isolate state (ns/IsolateState.h). Closed in
+         * DestroyRuntime after RuntimeState, while the isolate is still alive.
+         */
+        nativescript::common::IsolateStateBag* GetStateBag() const {
+            return m_stateBag.get();
         }
 
         bool IsMainThread() const {
@@ -226,9 +244,15 @@ class Runtime {
             return m_publishedConstructionClass;
         }
 
+        /*
+         * The app's main entry. Returns once it settled, or throws
+         * NativeScriptException, nativescript::common::JsError or
+         * nativescript::common::Terminated; the JNI boundary makes each fatal.
+         */
+        void RunMainModule(const std::string& filePath);
         void RunModule(JNIEnv* _env, jobject obj, jstring scriptFile);
-        void RunModule(const char *moduleName);
-        void RunWorker(const std::string& filePath);
+        // An ES module entry's evaluation promise while its top-level await runs.
+        v8::MaybeLocal<v8::Promise> RunWorker(const std::string& filePath);
         jobject RunScript(JNIEnv* _env, jobject obj, jstring scriptFile);
         jobject CallJSMethodNative(JNIEnv* _env, jobject obj, jobject javaObject, jint javaObjectID, jstring methodName, jint methodNameId, jint retType, jboolean isConstructor, const JavaCallArgs& args, jlongArray primitiveResult);
         void CreateJSInstanceNative(JNIEnv* _env, jobject obj, jobject javaObject, jint javaObjectID, jstring className);
@@ -256,6 +280,12 @@ class Runtime {
         int GetId();
 
         v8::Local<v8::Context> GetContext();
+
+        // Whether the main context exists: from late in PrepareV8Runtime until
+        // DestroyRuntime.
+        bool HasContext() const {
+            return m_context != nullptr;
+        }
 
         static v8::Platform* platform;
 
@@ -292,10 +322,6 @@ class Runtime {
          * requires through it, so the require it hands out is the very one the
          * loader builds for every module.
          */
-        ModuleInternal* GetModuleInternal() {
-            return &m_module;
-        }
-
         /*
          * Milliseconds since this runtime's time origin, on the monotonic
          * clock. Not inline: v8::Platform is only forward-declared through
@@ -421,6 +447,8 @@ class Runtime {
 
         std::unique_ptr<RuntimeState> m_state;
 
+        std::unique_ptr<nativescript::common::IsolateStateBag> m_stateBag;
+
         napi_env m_napiEnv = nullptr;
 
         v8::Global<v8::Object> m_globalEventTarget;
@@ -439,7 +467,7 @@ class Runtime {
         v8::Persistent<v8::Function>* m_gcFunc;
         volatile bool m_runGC;
 
-        v8::Persistent<v8::Context>* m_context;
+        v8::Persistent<v8::Context>* m_context = nullptr;
 
         // Decided by ElectMainRuntime, before anything can read it.
         bool m_isMainThread = false;
@@ -455,7 +483,7 @@ class Runtime {
         double m_timeOriginMonotonic {0};
         double m_timeOriginRealtimeMs {0};
 
-        v8::Isolate* PrepareV8Runtime(const std::string& filesPath, const std::string& nativeLibsDir, const std::string& packageName, bool isDebuggable, const std::string& callingDir, const std::string& profilerOutputDir, const int maxLogcatObjectSize, const bool forceLog);
+        v8::Isolate* PrepareV8Runtime(const std::string& filesPath, const std::string& nativeLibsDir, const std::string& packageName, bool isDebuggable, const std::string& profilerOutputDir, const int maxLogcatObjectSize, const bool forceLog);
 
         /*
          * Decides whether this runtime is the main one and, if so, performs the
@@ -524,10 +552,6 @@ class Runtime {
         // calling its thread-local initialization hook.
         static constinit thread_local CurrentRuntime s_current;
         static thread_local PendingIsolateSetup s_pendingIsolateSetup;
-
-#ifdef APPLICATION_IN_DEBUG
-        std::mutex m_fileWriteMutex;
-#endif
 };
 
 inline v8::Isolate* Runtime::GetIsolate() const {

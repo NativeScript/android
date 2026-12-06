@@ -38,9 +38,11 @@ import dalvik.annotation.optimization.FastNative;
 
 public class Runtime {
     private native void initNativeScript(int runtimeId, String filesPath, String nativeLibDir, boolean verboseLoggingEnabled, boolean isDebuggable, String packageName,
-                                         String v8Flags, boolean codeCache, String profilerOutputDir, boolean discardUncaughtJsExceptions, String uncaughtErrorPolicy,
+                                         String v8Flags, boolean codeCache, String codeCacheDir, String profilerOutputDir, boolean discardUncaughtJsExceptions, String uncaughtErrorPolicy,
                                          String wrapperLifetimeMode, String wrapperLifetimeScope, boolean multithreadedJavascript,
-                                         String callingDir, int maxLogcatObjectSize, boolean forceLog);
+                                         boolean enforceImportAttributes, boolean appSchemeOrigins, String[] appRootAliases, int maxLogcatObjectSize, boolean forceLog);
+
+    private native void runMainModule(int runtimeId, String filePath) throws NativeScriptException;
 
     private native void runModule(int runtimeId, String filePath) throws NativeScriptException;
 
@@ -748,6 +750,7 @@ public class Runtime {
         WorkThreadScheduler mainThreadScheduler = new WorkThreadScheduler(new Handler(Looper.myLooper()));
         DynamicConfiguration dynamicConfiguration = new DynamicConfiguration(0, mainThreadScheduler, null);
         Runtime runtime = initRuntime(dynamicConfiguration);
+        LegacyCodeCaches.removeOnce(config.appDir, config.logger);
         return runtime;
     }
 
@@ -762,11 +765,11 @@ public class Runtime {
         Should only be called after the static configuration has been initialized.
      */
     @RuntimeCallable
-    public static int initWorkerRuntime(int workerId, String callingJsDir) {
+    public static int initWorkerRuntime(int workerId) {
         Looper.prepare();
 
         WorkThreadScheduler workThreadScheduler = new WorkThreadScheduler(new Handler(Looper.myLooper()));
-        DynamicConfiguration dynamicConfiguration = new DynamicConfiguration(workerId, workThreadScheduler, null, callingJsDir);
+        DynamicConfiguration dynamicConfiguration = new DynamicConfiguration(workerId, workThreadScheduler, null);
 
         if (staticConfiguration.logger.isEnabled()) {
             staticConfiguration.logger.write("Worker (id=" + workerId + ")'s Runtime is initializing!");
@@ -849,10 +852,10 @@ public class Runtime {
     }
 
     public void init() {
-        init(config.logger, config.appName, config.nativeLibDir, config.rootDir, config.appDir, config.classLoader, config.dexDir, config.dexThumb, config.appConfig, dynamicConfig.callingJsDir, config.isDebuggable);
+        init(config.logger, config.appName, config.nativeLibDir, config.rootDir, config.appDir, config.codeCacheDir, config.classLoader, config.dexDir, config.dexThumb, config.appConfig, config.isDebuggable);
     }
 
-    private void init(Logger logger, String appName, String nativeLibDir, File rootDir, File appDir, ClassLoader classLoader, File dexDir, String dexThumb, AppConfig appConfig, String callingJsDir, boolean isDebuggable) throws RuntimeException {
+    private void init(Logger logger, String appName, String nativeLibDir, File rootDir, File appDir, File codeCacheDir, ClassLoader classLoader, File dexDir, String dexThumb, AppConfig appConfig, boolean isDebuggable) throws RuntimeException {
         if (initialized) {
             throw new RuntimeException("NativeScriptApplication already initialized");
         }
@@ -869,7 +872,7 @@ public class Runtime {
             }
 
             try {
-                Module.init(logger, rootDir, appDir);
+                Module.init(appDir);
             } catch (IOException ex) {
                 throw new RuntimeException("Fail to initialize Require class", ex);
             }
@@ -881,10 +884,12 @@ public class Runtime {
             }
 
             initNativeScript(getRuntimeId(), Module.getApplicationFilesPath(), nativeLibDir, logger.isEnabled(), isDebuggable, appName,
-                    appConfig.getV8Flags(), appConfig.getCodeCache(), appConfig.getProfilerOutputDir(),
+                    appConfig.getV8Flags(), appConfig.getCodeCache(),
+                    codeCacheDir != null ? new File(codeCacheDir, "v8").getAbsolutePath() : "",
+                    appConfig.getProfilerOutputDir(),
                     appConfig.getDiscardUncaughtJsExceptions(), appConfig.getUncaughtErrorPolicy(),
                     appConfig.getWrapperLifetimeMode(), appConfig.getWrapperLifetimeScope(), multithreadedJavascript,
-                    callingJsDir, appConfig.getMaxLogcatObjectSize(), forceConsoleLog);
+                    appConfig.getEnforceImportAttributes(), appConfig.getAppSchemeOrigins(), appRootAliases(rootDir), appConfig.getMaxLogcatObjectSize(), forceConsoleLog);
 
             if (logger.isEnabled()) {
                 Date d = new Date();
@@ -899,6 +904,21 @@ public class Runtime {
             initialized = true;
         } finally {
             frame.close();
+        }
+    }
+
+    /**
+     * The data directory's spelling as the Context names it (/data/user/0/<pkg>)
+     * paired with its canonical one (/data/data/<pkg>), which the app root is
+     * spelled under; empty when the two are the same.
+     */
+    private static String[] appRootAliases(File dataDir) {
+        try {
+            String alias = dataDir.getAbsolutePath();
+            String spelling = dataDir.getCanonicalPath();
+            return alias.equals(spelling) ? new String[0] : new String[] {alias, spelling};
+        } catch (IOException e) {
+            return new String[0];
         }
     }
 
@@ -919,8 +939,8 @@ public class Runtime {
     public void run() throws NativeScriptException {
         ManualInstrumentation.Frame frame = ManualInstrumentation.start("Runtime.run");
         try {
-            String mainModule = Module.bootstrapApp();
-            runModule(new File(mainModule));
+            // Returns once the entry and everything it loads have settled.
+            runMainModule(getRuntimeId(), Module.bootstrapApp());
         } finally {
             frame.close();
         }

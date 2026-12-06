@@ -20,7 +20,10 @@
 #include "Constants.h"
 #include "File.h"
 #include "HttpLoader.h"
-#include "ModuleUrl.h"
+#include "ns/JsError.h"
+#include "ns/loader/CommonJs.h"
+#include "ns/loader/LoaderState.h"
+#include "ns/loader/ModuleIdentity.h"
 #include "Util.h"
 #include "Utils.h"
 #include "WorkerInspectorClient.h"
@@ -53,6 +56,13 @@ namespace {
 // machine, which cannot see files on the device. Any other scheme is fetched
 // with Network.loadNetworkResource, which we answer from disk.
 constexpr const char* kSourceMapScheme = "nsruntime://";
+
+// The path a file: script URL names, read the way the runtime wrote it (a '%'
+// is not an escape under legacy origins); empty when it names none.
+std::string ScriptUrlPath(const std::string& url,
+                          const nativescript::common::LoaderConfig& config) {
+    return nativescript::common::loader::OriginToPath(url, config).value_or(std::string());
+}
 
 std::string JsonDump(const json& value) {
     // replace invalid UTF-8 instead of throwing across the JNI boundary
@@ -292,7 +302,8 @@ bool ShouldRewriteSourceMapURLs() {
 // Debugger.scriptFailedToParse events from a file url (or a url relative to
 // the script's file url) to an absolute nsruntime:// url, so DevTools
 // requests the map through the target instead of the frontend host.
-std::string MaybeRewriteSourceMapURL(const std::string& message) {
+std::string MaybeRewriteSourceMapURL(const std::string& message,
+                                     const nativescript::common::LoaderConfig& config) {
     if (message.find("\"Debugger.scriptParsed\"") == std::string::npos &&
             message.find("\"Debugger.scriptFailedToParse\"") == std::string::npos) {
         return message;
@@ -317,7 +328,7 @@ std::string MaybeRewriteSourceMapURL(const std::string& message) {
 
     std::string path;
     if (sourceMapURL.rfind("file://", 0) == 0) {
-        path = FileModulePath(sourceMapURL);
+        path = ScriptUrlPath(sourceMapURL, config);
     } else if (sourceMapURL[0] == '/') {
         path = sourceMapURL;
     } else {
@@ -326,7 +337,7 @@ std::string MaybeRewriteSourceMapURL(const std::string& message) {
         if (scriptUrl.rfind("file://", 0) != 0) {
             return message;
         }
-        std::string scriptPath = FileModulePath(scriptUrl);
+        std::string scriptPath = ScriptUrlPath(scriptUrl, config);
         auto lastSlash = scriptPath.rfind('/');
         if (lastSlash == std::string::npos) {
             return message;
@@ -347,6 +358,7 @@ std::string MaybeRewriteSourceMapURL(const std::string& message) {
 JsV8InspectorClient::JsV8InspectorClient(v8::Isolate* isolate)
     : tracing_agent_(new tns::inspector::TracingAgentImpl()),
       isolate_(isolate),
+      loaderConfig_(nativescript::common::platform::LoaderSnapshot()),
       inspector_(nullptr),
       session_(nullptr),
       connection_(nullptr),
@@ -835,16 +847,13 @@ bool JsV8InspectorClient::handleMessageOnSocketThread(const std::string& message
 }
 
 std::optional<std::string> JsV8InspectorClient::ClearModuleHttpCacheFromInspector() {
-    std::string failure = "Could not clear the HTTP module cache";
-    try {
-        ClearModuleHttpCache();
+    const CacheOpResult cleared = ClearModuleHttpCache();
+    if (cleared.ok) {
         return std::nullopt;
-    } catch (NativeScriptException& e) {
-        const std::string detail = e.GetErrorMessage();
-        if (!detail.empty()) {
-            failure += ": " + detail;
-        }
-    } catch (...) {
+    }
+    std::string failure = "Could not clear the HTTP module cache";
+    if (!cleared.error.empty()) {
+        failure += ": " + cleared.error;
     }
     DEBUG_WRITE_FORCE("Network.clearBrowserCache: %s", failure.c_str());
     return failure;
@@ -854,21 +863,26 @@ void JsV8InspectorClient::SetCacheDisabledBy(jobject socket, bool cacheDisabled)
     if (socket == nullptr) {
         return;
     }
+    // Unique per process, as the core's holder set is.
+    static std::atomic<uint64_t> nextCacheHolderId{1};
     JEnv env;
     std::lock_guard<std::mutex> lock(connectionMutex_);
     auto holder = std::find_if(cacheDisabledBy_.begin(), cacheDisabledBy_.end(),
-                               [&](jobject held) { return env.isSameObject(held, socket); });
+                               [&](const CacheHolder& held) {
+                                   return env.isSameObject(held.socket, socket);
+                               });
     const bool holds = holder != cacheDisabledBy_.end();
     if (cacheDisabled == holds) {
         return;
     }
     if (cacheDisabled) {
-        cacheDisabledBy_.push_back(env.NewGlobalRef(socket));
-        AddModuleHttpCacheInspectorDisable(1);
+        const uint64_t id = nextCacheHolderId.fetch_add(1, std::memory_order_relaxed);
+        cacheDisabledBy_.push_back({env.NewGlobalRef(socket), id});
+        SetModuleHttpCacheDisabledBy(id, true);
     } else {
-        env.DeleteGlobalRef(*holder);
+        SetModuleHttpCacheDisabledBy(holder->id, false);
+        env.DeleteGlobalRef(holder->socket);
         cacheDisabledBy_.erase(holder);
-        AddModuleHttpCacheInspectorDisable(-1);
     }
 }
 
@@ -996,7 +1010,7 @@ std::string JsV8InspectorClient::HandleLoadNetworkResource(long long msgId, cons
     if (url.rfind(kSourceMapScheme, 0) == 0) {
         path = url.substr(strlen(kSourceMapScheme));
     } else if (url.rfind("file://", 0) == 0) {
-        path = FileModulePath(url);
+        path = ScriptUrlPath(url, *loaderConfig_);
     } else {
         // Reply with a protocol error (not success:false) so DevTools falls
         // back to loading the resource from the frontend host, which is the
@@ -1173,7 +1187,7 @@ void JsV8InspectorClient::sendNotification(std::unique_ptr<StringBuffer> message
 }
 
 void JsV8InspectorClient::SendToFrontend(const std::string& message) {
-    SendRawToFrontend(MaybeRewriteSourceMapURL(message));
+    SendRawToFrontend(MaybeRewriteSourceMapURL(message, *loaderConfig_));
 }
 
 void JsV8InspectorClient::SendRawToFrontend(const std::string& msg) {
@@ -1226,11 +1240,12 @@ void JsV8InspectorClient::init() {
 
     createInspectorSession();
 
+    // A failure to register the inspector's modules must not fail init().
     try {
         this->registerModules();
     } catch (NativeScriptException& e) {
-        // we don't want to throw if registering modules failed.
-        // e.ReThrowToV8();
+    } catch (nativescript::common::JsError& e) {
+    } catch (nativescript::common::Terminated&) {
     }
 }
 
@@ -1417,9 +1432,14 @@ void JsV8InspectorClient::registerModules() {
     NS_DCHECK(success);
 
     TryCatch tc(isolate);
-    Runtime::GetRuntime(isolate)->RunModule("inspector_modules");
+    Local<Value> name = ArgConverter::ConvertToV8String(isolate, "inspector_modules");
+    const bool loaded = !nativescript::common::loader::RequireFunctionFor(
+            context, nativescript::common::loader::LoaderConfigFor(isolate).appRoot,
+            nativescript::common::loader::ModuleEvaluationOptions::Require(
+                    nativescript::common::loader::ModuleEvaluationPolicy::kSyncStrict))
+            ->Call(context, global, 1, &name).IsEmpty();
 
-    if(tc.HasCaught()) {
+    if(!loaded || tc.HasCaught()) {
         throw NativeScriptException(tc, "Error loading inspector modules");
     }
 }

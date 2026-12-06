@@ -5,12 +5,17 @@
 #include "NativeScriptException.h"
 #include "CallbackHandlers.h"
 #include "ArgConverter.h"
+#include "JniLocalRef.h"
 #include "MetadataNode.h"
 #include "ExactUtf8.h"
 #include "HttpLoader.h"
 #include "ModuleUrl.h"
-#include "ModuleInternal.h"
 #include "EventLoop.h"
+#include "ns/JsError.h"
+#include "ns/LoaderConfig.h"
+#include "ns/loader/CodeCacheQueue.h"
+#include "ns/loader/PackageJson.h"
+#include "ns/loader/RequireResolver.h"
 #include <cstring>
 #include <optional>
 #include <sstream>
@@ -113,19 +118,29 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_setManualInstrumentationModeLegac
     setManualInstrumentationModeFast_impl(_env, clazz, mode);
 }
 
-extern "C" JNIEXPORT void Java_com_tns_Runtime_initNativeScript(JNIEnv* _env, jobject obj, jint runtimeId, jstring filesPath, jstring nativeLibDir, jboolean verboseLoggingEnabled, jboolean isDebuggable, jstring packageName, jstring v8Flags, jboolean codeCache, jstring profilerOutputDir, jboolean discardUncaughtJsExceptions, jstring uncaughtErrorPolicy, jstring wrapperLifetimeMode, jstring wrapperLifetimeScope, jboolean multithreadedJavascript, jstring callingDir, jint maxLogcatObjectSize, jboolean forceLog) {
+extern "C" JNIEXPORT void Java_com_tns_Runtime_initNativeScript(JNIEnv* _env, jobject obj, jint runtimeId, jstring filesPath, jstring nativeLibDir, jboolean verboseLoggingEnabled, jboolean isDebuggable, jstring packageName, jstring v8Flags, jboolean codeCache, jstring codeCacheDir, jstring profilerOutputDir, jboolean discardUncaughtJsExceptions, jstring uncaughtErrorPolicy, jstring wrapperLifetimeMode, jstring wrapperLifetimeScope, jboolean multithreadedJavascript, jboolean enforceImportAttributes, jboolean appSchemeOrigins, jobjectArray appRootAliases, jint maxLogcatObjectSize, jboolean forceLog) {
     JEnv::EntryScope envScope(_env);
     try {
         Runtime::StartupOptions options{
             ArgConverter::jstringToString(v8Flags),
             codeCache == JNI_TRUE,
+            ArgConverter::jstringToString(codeCacheDir),
             ArgConverter::jstringToString(profilerOutputDir),
             discardUncaughtJsExceptions == JNI_TRUE,
             ArgConverter::jstringToString(uncaughtErrorPolicy),
             ArgConverter::jstringToString(wrapperLifetimeMode),
             ArgConverter::jstringToString(wrapperLifetimeScope),
-            multithreadedJavascript == JNI_TRUE};
-        Runtime::Init(_env, obj, runtimeId, filesPath, nativeLibDir, verboseLoggingEnabled, isDebuggable, packageName, options, callingDir, maxLogcatObjectSize, forceLog);
+            multithreadedJavascript == JNI_TRUE,
+            enforceImportAttributes == JNI_TRUE,
+            appSchemeOrigins == JNI_TRUE};
+        const jsize aliasStrings = appRootAliases != nullptr ? _env->GetArrayLength(appRootAliases) : 0;
+        for (jsize i = 0; i + 1 < aliasStrings; i += 2) {
+            JniLocalRef alias(_env->GetObjectArrayElement(appRootAliases, i));
+            JniLocalRef spelling(_env->GetObjectArrayElement(appRootAliases, i + 1));
+            options.appRootAliases.emplace_back(ArgConverter::jstringToString((jstring) alias),
+                                                ArgConverter::jstringToString((jstring) spelling));
+        }
+        Runtime::Init(_env, obj, runtimeId, filesPath, nativeLibDir, verboseLoggingEnabled, isDebuggable, packageName, options, maxLogcatObjectSize, forceLog);
     } catch (NativeScriptException& e) {
         e.ReThrowToJava();
     } catch (std::exception e) {
@@ -214,8 +229,14 @@ void LogDropped(jint runtimeId, const std::string& what) {
 
 }  // namespace
 
-extern "C" JNIEXPORT void Java_com_tns_Runtime_runModule(JNIEnv* _env, jobject obj, jint runtimeId, jstring scriptFile) {
-    JEnv::EntryScope envScope(_env);
+namespace {
+
+// Runs `run` with the runtime's isolate locked and its context entered, and
+// turns what it throws into a Java NativeScriptException. A termination is
+// reported as `terminatedMessage`, or not at all when it is null.
+template <typename Run>
+void RunModuleCall(JNIEnv* env, jint runtimeId, const char* terminatedMessage, Run&& run) {
+    JEnv::EntryScope envScope(env);
     auto runtime = TryGetRuntime(runtimeId);
     if (runtime == nullptr) {
         return;
@@ -229,9 +250,20 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_runModule(JNIEnv* _env, jobject o
     v8::Context::Scope context_scope(context);
 
     try {
-        runtime->RunModule(_env, obj, scriptFile);
+        run(runtime);
     } catch (NativeScriptException& e) {
         e.ReThrowToJava();
+    } catch (nativescript::common::JsError& e) {
+        v8::Local<v8::Value> error = e.ToV8(isolate);
+        if (error.IsEmpty()) {
+            NativeScriptException(e.message()).ReThrowToJava();
+        } else {
+            NativeScriptException(isolate, error, e.message()).ReThrowToJava();
+        }
+    } catch (nativescript::common::Terminated&) {
+        if (terminatedMessage != nullptr) {
+            NativeScriptException(std::string(terminatedMessage)).ReThrowToJava();
+        }
     } catch (std::exception e) {
         stringstream ss;
         ss << "Error: c++ exception: " << e.what() << endl;
@@ -241,6 +273,24 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_runModule(JNIEnv* _env, jobject o
         NativeScriptException nsEx(std::string("Error: c++ exception!"));
         nsEx.ReThrowToJava();
     }
+}
+
+}  // namespace
+
+// Every failure of the main entry is fatal, in every build: Java's run()
+// rethrows it out of Application.onCreate.
+extern "C" JNIEXPORT void Java_com_tns_Runtime_runMainModule(JNIEnv* _env, jobject obj, jint runtimeId, jstring scriptFile) {
+    RunModuleCall(_env, runtimeId, "The main entry module was terminated during boot",
+                  [scriptFile](tns::Runtime* runtime) {
+                      runtime->RunMainModule(ArgConverter::jstringToString(scriptFile));
+                  });
+}
+
+extern "C" JNIEXPORT void Java_com_tns_Runtime_runModule(JNIEnv* _env, jobject obj, jint runtimeId, jstring scriptFile) {
+    // A terminating isolate is being torn down; the load has nothing to report.
+    RunModuleCall(_env, runtimeId, nullptr, [_env, obj, scriptFile](tns::Runtime* runtime) {
+        runtime->RunModule(_env, obj, scriptFile);
+    });
 }
 
 extern "C" JNIEXPORT jobject Java_com_tns_Runtime_runScript(JNIEnv* _env, jobject obj, jint runtimeId, jstring scriptFile) {
@@ -470,12 +520,9 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_ResetDateTimeConfigurationCache(J
 
 extern "C" JNIEXPORT void Java_com_tns_Runtime_flushScriptCachesNative(JNIEnv* _env, jclass clazz) {
     Runtime* runtime = Runtime::GetCurrentRuntime();
-    std::shared_ptr<EventLoop> loop = runtime != nullptr ? runtime->GetEventLoop() : nullptr;
-    if (loop == nullptr) {
-        return;
+    if (runtime != nullptr) {
+        nativescript::common::loader::NotifyAppBackgrounded(runtime->GetIsolate());
     }
-    v8::Isolate* isolate = runtime->GetIsolate();
-    loop->PostInternal([isolate]() { ModuleInternal::FlushScriptCaches(isolate); });
 }
 
 extern "C" JNIEXPORT void Java_com_tns_Runtime_initContentKeyedBindings(JNIEnv* _env, jclass clazz, jobjectArray collisions) {
@@ -577,4 +624,57 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_notifyCanaryObjectsCollected(JNIE
     std::vector<jint> values(count);
     env->GetIntArrayRegion(ids, 0, count, values.data());
     WrapperLifetimeCanary::NotifyCollected(runtimeId, values.data(), count);
+}
+
+namespace {
+
+// The resolved path, or null with a com.tns.NativeScriptException pending
+// carrying require()'s message for `resolution`.
+jstring EntryPathOrThrow(JNIEnv* env, const nativescript::common::loader::RequireResolution& resolution) {
+    if (resolution.kind == nativescript::common::loader::RequireResolution::Kind::kFile) {
+        return env->NewStringUTF(resolution.path.c_str());
+    }
+    jclass exceptionClass = env->FindClass("com/tns/NativeScriptException");
+    if (exceptionClass != nullptr) {
+        env->ThrowNew(exceptionClass,
+                      nativescript::common::loader::RequireErrorMessage(resolution).c_str());
+    }
+    return nullptr;
+}
+
+std::shared_ptr<const nativescript::common::LoaderConfig> LoaderConfigOrThrow(JNIEnv* env) {
+    auto config = nativescript::common::platform::LoaderSnapshot();
+    if (config == nullptr) {
+        jclass exceptionClass = env->FindClass("com/tns/NativeScriptException");
+        if (exceptionClass != nullptr) {
+            env->ThrowNew(exceptionClass, "The module loader is not configured yet");
+        }
+    }
+    return config;
+}
+
+}  // namespace
+
+extern "C" JNIEXPORT jstring Java_com_tns_Module_resolveMainEntry(JNIEnv* env, jclass) {
+    auto config = LoaderConfigOrThrow(env);
+    if (config == nullptr) {
+        return nullptr;
+    }
+    nativescript::common::loader::PackageJsonCache packages;
+    const auto resolution = nativescript::common::loader::ResolveMainEntry(*config, packages);
+    if (resolution.kind == nativescript::common::loader::RequireResolution::Kind::kUnresolved) {
+        return nullptr;
+    }
+    return EntryPathOrThrow(env, resolution);
+}
+
+extern "C" JNIEXPORT jstring Java_com_tns_Module_resolveEntry(JNIEnv* env, jclass, jstring specifier) {
+    auto config = LoaderConfigOrThrow(env);
+    if (config == nullptr) {
+        return nullptr;
+    }
+    nativescript::common::loader::PackageJsonCache packages;
+    return EntryPathOrThrow(
+        env, nativescript::common::loader::ResolveEntry(ArgConverter::jstringToString(specifier),
+                                                        "", *config, packages));
 }

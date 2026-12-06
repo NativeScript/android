@@ -8,3 +8,6 @@
 	path = test-app/build-tools/android-dts-generator
 	url = https://github.com/NativeScript/android-dts-generator.git
 	branch = main
+[submodule "test-app/runtime/src/main/cpp/runtime-common"]
+	path = test-app/runtime/src/main/cpp/runtime-common
+	url = https://github.com/NativeScript/runtime-common.git

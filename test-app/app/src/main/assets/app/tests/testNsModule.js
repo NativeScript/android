@@ -38,8 +38,8 @@ describe("ns:module", function () {
         });
     });
 
-    // Boot state is derived natively from the entry-evaluation window; there is
-    // no client signal and no JS-visible mirror.
+    // Boot state is derived natively from the main entry's settlement; there
+    // is no client signal and no JS-visible mirror.
     it("exposes no boot-complete signal", function () {
         var nsModule = require("ns:module");
         expect(nsModule.setDevBootComplete).toBeUndefined();

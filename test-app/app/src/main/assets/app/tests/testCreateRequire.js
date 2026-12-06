@@ -58,13 +58,15 @@ describe("createRequire", function () {
             });
         });
 
-        // Absent rather than present-but-throwing, so a feature check that
-        // guards on them takes the fallback path.
-        it("mints a require without resolve, cache or main", function () {
+        // cache is absent rather than present-but-throwing, so a feature check
+        // that guards on it takes the fallback path.
+        it("mints a require with resolve and main, without cache", function () {
             var req = nsModule.createRequire(fixtureDir + "/anything.js");
-            expect(req.resolve).toBeUndefined();
+            expect(typeof req.resolve).toBe("function");
+            expect(req.resolve("./target.js")).toBe(fixtureDir + "/target.js");
+            expect(req.main.id).toBe(".");
+            expect(req.main.filename).toBe(appRoot + "/boot.js");
             expect(req.cache).toBeUndefined();
-            expect(req.main).toBeUndefined();
         });
     });
 
@@ -346,6 +348,91 @@ describe("createRequire", function () {
             var req = nsModule.createRequire(fixtureDir + "/anything.js");
             expect(messageOf(function () { req("./tla-foreground-task.mjs"); }))
                 .toContain("the module graph contains top-level await");
+        });
+
+        it("waits for a module whose top-level await is still running", function (done) {
+            import("~/esm/createrequire/tla-still-running.mjs").catch(function () {});
+
+            function whenStarted() {
+                if (!globalThis.__nsTlaStillRunningStarted) {
+                    __ns__setTimeout(whenStarted, 5);
+                    return;
+                }
+                onFreshTask(function () {
+                    var req = nsModule.createPumpingRequire(fixtureDir + "/anything.js",
+                                                            { pumpRunLoop: true });
+                    var result = "";
+                    try {
+                        result = String(req("./tla-still-running.mjs").value);
+                    } catch (e) {
+                        result = "threw: " + ((e && e.message) || e);
+                    }
+                    expect(result).toBe("settled");
+                    done();
+                });
+            }
+            whenStarted();
+        });
+
+        it("throws ERR_REQUIRE_CYCLE_MODULE for a module still evaluating up the stack",
+           function (done) {
+            import("~/esm/createrequire/cycle-root.mjs").then(function (ns) {
+                expect(ns.outcome).toContain("ERR_REQUIRE_CYCLE_MODULE: Cannot require() ES Module ");
+                expect(ns.outcome).toContain("cycle-root.mjs in a cycle.");
+                done();
+            }).catch(function (e) {
+                expect("rejected: " + String((e && e.message) || e)).toBe("resolved");
+                done();
+            });
+        });
+    });
+
+    describe("module identity", function () {
+        function evaluations() {
+            return globalThis.__nsIdentityEvaluations || {};
+        }
+
+        it("shares one module between import() and a later require()", function (done) {
+            import("~/esm/createrequire/identity-import-first.mjs").then(function (ns) {
+                var req = nsModule.createRequire(fixtureDir + "/anything.js");
+                expect(req("./identity-import-first.mjs").token).toBe(ns.token);
+                expect(evaluations().importFirst).toBe(1);
+                done();
+            }).catch(function (e) {
+                expect("rejected: " + String((e && e.message) || e)).toBe("resolved");
+                done();
+            });
+        });
+
+        it("shares one module between require() and a later import()", function (done) {
+            var req = nsModule.createRequire(fixtureDir + "/anything.js");
+            var required = req("./identity-require-first.mjs");
+            import("~/esm/createrequire/identity-require-first.mjs").then(function (ns) {
+                expect(ns.token).toBe(required.token);
+                expect(evaluations().requireFirst).toBe(1);
+                done();
+            }).catch(function (e) {
+                expect("rejected: " + String((e && e.message) || e)).toBe("resolved");
+                done();
+            });
+        });
+
+        // The Context names the data directory /data/user/<id>/<pkg>; the app
+        // root is spelled under its canonical /data/data/<pkg>.
+        it("keys a file reached through the data directory's other spelling as one module", function () {
+            var dataDir = String(com.tns.NativeScriptApplication.getInstance().getApplicationInfo().dataDir);
+            var canonical = String(new java.io.File(dataDir).getCanonicalPath());
+            if (dataDir === canonical || fixtureDir.indexOf(canonical + "/") !== 0) {
+                pending("the data directory has one spelling on this device");
+                return;
+            }
+            var aliasDir = dataDir + fixtureDir.substr(canonical.length);
+            var req = nsModule.createRequire(fixtureDir + "/anything.js");
+
+            var viaAlias = req(aliasDir + "/target.js");
+
+            expect(viaAlias).toBe(req(fixtureDir + "/target.js"));
+            expect(req.resolve(aliasDir + "/target.js")).toBe(fixtureDir + "/target.js");
         });
     });
 });

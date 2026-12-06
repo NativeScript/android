@@ -1,9 +1,9 @@
-// An ES module worker entry takes the same RunModule branch — and the same
-// boot evaluation options — the app's main entry takes, so these pin that
-// destination even though the suite cannot re-drive the app's own boot.
-// A worker specifier is resolved through Java resolvePath whatever route the
-// entry ends up taking, so app-root-absolute, relative and extension-less
-// paths all reach an `.mjs` entry.
+// A local ES module worker entry is evaluated without a pump: one whose
+// top-level await is still running comes back pending, finishes from the
+// worker's own event loop, and the worker's message queue enables when it
+// settles. A worker specifier is resolved as require() resolves it whatever
+// route the entry ends up taking, so app-root-absolute, relative and
+// extension-less paths all reach an `.mjs` entry.
 describe("worker ES module entries", function () {
     var originalTimeout;
 
@@ -26,11 +26,10 @@ describe("worker ES module entries", function () {
         worker.postMessage("ping");
     });
 
-    it("runs an ES module worker entry whose top-level await parks past the yield window",
+    it("runs an ES module worker entry whose top-level await parks on a non-nestable task",
        function (done) {
-        // The park is non-nestable, so the in-place window cannot settle it:
-        // the entry finishes from the real event loop afterwards, and the
-        // message queue enables on settle rather than being lost.
+        // The message queue enables on settle, so a message posted while the
+        // entry is still pending is delivered rather than lost.
         var worker = new Worker("~/tests/esmEntryTlaWorker.mjs");
         worker.onmessage = function (msg) {
             expect(msg.data).toBe("tla-entry:ok:ping");
@@ -76,9 +75,9 @@ describe("worker ES module entries", function () {
     });
 
     // Extension resolution tries `.js` before `.mjs`, and no `.js` sibling
-    // exists, so the ES module entry is what answers. Its top-level await also
-    // parks past the yield window, so the message posted here proves the
-    // settle-gated queue engages on a resolved specifier too.
+    // exists, so the ES module entry is what answers. Its top-level await is
+    // still running when the entry returns, so the message posted here proves
+    // the settle-gated queue engages on a resolved specifier too.
     it("runs an extension-less ES module worker entry past its top-level await",
        function (done) {
         var worker = new Worker("./esmEntryResolvedWorker");
@@ -91,8 +90,8 @@ describe("worker ES module entries", function () {
     });
 
     // The worker isolate is published before its entry runs, so terminate()
-    // can interrupt an entry that is still evaluating - here one parked on a
-    // promise that never settles, inside the pump that waits for it.
+    // can interrupt a worker whose entry is still evaluating - here one parked
+    // on a promise that never settles.
     it("survives terminate() while an entry is parked in top-level await", function (done) {
         var ITERATIONS = 3;
         var FALLBACK_TERMINATE = 700;
@@ -134,8 +133,8 @@ describe("worker ES module entries", function () {
                 expect(msg.data).toBe("never-settles:started");
                 terminateOnce();
             };
-            // The evaluation pump is bounded, so a start message that never
-            // arrives must not push the terminate past the window it targets.
+            // A start message that never arrives must not hold the terminate
+            // back.
             setTimeout(terminateOnce, FALLBACK_TERMINATE);
         }
 
