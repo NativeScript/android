@@ -239,7 +239,7 @@ void Runtime::Init(JNIEnv* env, jstring filesPath, jstring nativeLibDir,
   Constants::APP_ROOT_FOLDER_PATH = filesRoot + "/app/";
   Constants::V8_STARTUP_FLAGS = options.v8Flags;
   Constants::V8_CACHE_COMPILED_CODE = options.codeCache;
-  InitLoaderConfig(filesRoot + "/app", options.codeCacheDir);
+  InitLoaderConfig(filesRoot + "/app", options.codeCacheDir, options.enforceImportAttributes);
   m_discardUncaughtJsExceptions = options.discardUncaughtJsExceptions;
   // AppConfig validates and warns about unknown values; anything that is not
   // "throw" behaves as the default.

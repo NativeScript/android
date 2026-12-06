@@ -40,7 +40,7 @@ public class Runtime {
     private native void initNativeScript(int runtimeId, String filesPath, String nativeLibDir, boolean verboseLoggingEnabled, boolean isDebuggable, String packageName,
                                          String v8Flags, boolean codeCache, String codeCacheDir, String profilerOutputDir, boolean discardUncaughtJsExceptions, String uncaughtErrorPolicy,
                                          String wrapperLifetimeMode, String wrapperLifetimeScope, boolean multithreadedJavascript,
-                                         String callingDir, int maxLogcatObjectSize, boolean forceLog);
+                                         boolean enforceImportAttributes, String callingDir, int maxLogcatObjectSize, boolean forceLog);
 
     private native void runModule(int runtimeId, String filePath) throws NativeScriptException;
 
@@ -887,7 +887,7 @@ public class Runtime {
                     appConfig.getProfilerOutputDir(),
                     appConfig.getDiscardUncaughtJsExceptions(), appConfig.getUncaughtErrorPolicy(),
                     appConfig.getWrapperLifetimeMode(), appConfig.getWrapperLifetimeScope(), multithreadedJavascript,
-                    callingJsDir, appConfig.getMaxLogcatObjectSize(), forceConsoleLog);
+                    appConfig.getEnforceImportAttributes(), callingJsDir, appConfig.getMaxLogcatObjectSize(), forceConsoleLog);
 
             if (logger.isEnabled()) {
                 Date d = new Date();

@@ -48,6 +48,7 @@ class AppConfig {
     private final static String WrapperLifetimeKey = "wrapperLifetime";
     // Top level, next to security, like iOS.
     private final static String ModuleHttpCacheKey = "moduleHttpCache";
+    private final static String EnforceImportAttributesKey = "enforceImportAttributes";
 
     private final Object[] values;
     
@@ -59,6 +60,7 @@ class AppConfig {
     private String[] remoteModuleAllowlist = null;
 
     private boolean moduleHttpCache = true;
+    private boolean enforceImportAttributes = false;
 
     private final static String ModuleFetchConcurrencyKey = "moduleFetchConcurrency";
     private final static int MaxModuleFetchConcurrency = 64;
@@ -90,6 +92,14 @@ class AppConfig {
                         moduleHttpCache = ((Number) value).doubleValue() != 0;
                     } else {
                         Log.w("JS", String.format("moduleHttpCache must be a boolean, not %s; the HTTP module cache stays enabled.", JSONObject.quote(String.valueOf(value))));
+                    }
+                }
+                if (rootObject.has(EnforceImportAttributesKey)) {
+                    Object value = rootObject.opt(EnforceImportAttributesKey);
+                    if (value instanceof Boolean) {
+                        enforceImportAttributes = (Boolean) value;
+                    } else {
+                        Log.w("JS", String.format("enforceImportAttributes must be a boolean, not %s; import attributes stay unenforced.", JSONObject.quote(String.valueOf(value))));
                     }
                 }
 
@@ -257,6 +267,15 @@ class AppConfig {
     /** The top-level moduleHttpCache: false starts the HTTP module cache disabled. */
     public boolean getModuleHttpCache() {
         return moduleHttpCache;
+    }
+
+    /**
+     * The top-level enforceImportAttributes: true rejects an import whose
+     * attributes do not match the module (JSON without type: "json", type:
+     * "json" on JavaScript, unsupported keys or types) instead of warning.
+     */
+    public boolean getEnforceImportAttributes() {
+        return enforceImportAttributes;
     }
 
     /** { loopback, remote }, each 0 when not configured. */

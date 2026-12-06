@@ -169,6 +169,7 @@ class Runtime {
             std::string wrapperLifetimeMode;
             std::string wrapperLifetimeScope;
             bool multithreadedJavascript;
+            bool enforceImportAttributes;
         };
 
         static void Init(JNIEnv* _env, jobject obj, int runtimeId, jstring filesPath, jstring nativeLibsDir, jboolean verboseLoggingEnabled, jboolean isDebuggable, jstring packageName, const StartupOptions& options, jstring callingDir, int maxLogcatObjectSize,

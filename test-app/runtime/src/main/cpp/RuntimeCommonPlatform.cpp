@@ -84,9 +84,10 @@ bool ReadExactly(int fd, size_t size, std::string& out) {
 
 namespace tns {
 
-void InitLoaderConfig(std::string appRoot, std::string codeCacheDir) {
+void InitLoaderConfig(std::string appRoot, std::string codeCacheDir,
+                      bool enforceImportAttributes) {
     static std::once_flag once;
-    std::call_once(once, [&appRoot, &codeCacheDir] {
+    std::call_once(once, [&appRoot, &codeCacheDir, enforceImportAttributes] {
         nativescript::common::LoaderConfig config;
         config.appRoot = std::move(appRoot);
         config.appRootOrigin = "file://" + config.appRoot;
@@ -96,6 +97,7 @@ void InitLoaderConfig(std::string appRoot, std::string codeCacheDir) {
         config.codeCacheEnabled = Constants::V8_CACHE_COMPILED_CODE && !config.isDebug;
         config.codeCacheDir = std::move(codeCacheDir);
         config.v8Flags = Constants::V8_STARTUP_FLAGS;
+        config.enforceImportAttributes = enforceImportAttributes;
         g_loaderConfig =
             std::make_shared<const nativescript::common::LoaderConfig>(std::move(config));
     });
