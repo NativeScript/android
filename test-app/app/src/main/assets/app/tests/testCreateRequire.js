@@ -91,6 +91,27 @@ describe("createRequire", function () {
             expect(req("./target.js").tag).toBe("createrequire-target");
         });
 
+        // import.meta.url under "appSchemeOrigins": true.
+        it("accepts an app: URL string", function () {
+            var req = nsModule.createRequire("app:///esm/createrequire/anything.js");
+            expect(req("./target.js").tag).toBe("createrequire-target");
+        });
+
+        it("accepts an app: URL object, a trailing slash naming the directory", function () {
+            var req = nsModule.createRequire(new URL("app:///esm/createrequire/"));
+            expect(req("./target.js").tag).toBe("createrequire-target");
+        });
+
+        it("reads app:/// as the app root", function () {
+            var req = nsModule.createRequire("app:///");
+            expect(req("./esm/createrequire/target.js").tag).toBe("createrequire-target");
+        });
+
+        it("rejects an app: URL that names no path", function () {
+            expect(messageOf(function () { nsModule.createRequire("app:x.js"); }))
+                .toContain("must be a file URL object, file URL string, or absolute path string");
+        });
+
         it("ignores a URL object's fragment", function () {
             var req = nsModule.createRequire(
                 new URL("file://" + fixtureDir + "/anything.js#fragment/child"));

@@ -64,7 +64,9 @@ function fileUrlToPath(href) {
   }
 }
 
-// The directory a require created for `filenameOrURL` resolves against.
+// What the native mint takes for `filenameOrURL`: the directory a require
+// created for it resolves against, or an app: URL as is, since only the
+// native side knows the app root it names.
 function requireBaseDir(filenameOrURL) {
   let filepath;
 
@@ -75,6 +77,9 @@ function requireBaseDir(filenameOrURL) {
     if (typeof href !== "string") {
       throw new TypeError(CREATE_REQUIRE_ERROR);
     }
+    if (StringPrototypeStartsWith(href, "app:")) {
+      return href;
+    }
     // A URL object's href is serialized, so its first '#' starts the
     // fragment; a '#' in the path itself is spelled %23.
     const hashAt = StringPrototypeIndexOf(href, "#");
@@ -83,6 +88,8 @@ function requireBaseDir(filenameOrURL) {
     throw new TypeError(CREATE_REQUIRE_ERROR);
   } else if (StringPrototypeStartsWith(filenameOrURL, "/")) {
     filepath = filenameOrURL;
+  } else if (StringPrototypeStartsWith(filenameOrURL, "app:")) {
+    return filenameOrURL;
   } else {
     filepath = urlStringToPath(filenameOrURL);
   }
