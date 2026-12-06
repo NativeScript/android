@@ -115,7 +115,7 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_setManualInstrumentationModeLegac
     setManualInstrumentationModeFast_impl(_env, clazz, mode);
 }
 
-extern "C" JNIEXPORT void Java_com_tns_Runtime_initNativeScript(JNIEnv* _env, jobject obj, jint runtimeId, jstring filesPath, jstring nativeLibDir, jboolean verboseLoggingEnabled, jboolean isDebuggable, jstring packageName, jstring v8Flags, jboolean codeCache, jstring codeCacheDir, jstring profilerOutputDir, jboolean discardUncaughtJsExceptions, jstring uncaughtErrorPolicy, jstring wrapperLifetimeMode, jstring wrapperLifetimeScope, jboolean multithreadedJavascript, jboolean enforceImportAttributes, jstring callingDir, jint maxLogcatObjectSize, jboolean forceLog) {
+extern "C" JNIEXPORT void Java_com_tns_Runtime_initNativeScript(JNIEnv* _env, jobject obj, jint runtimeId, jstring filesPath, jstring nativeLibDir, jboolean verboseLoggingEnabled, jboolean isDebuggable, jstring packageName, jstring v8Flags, jboolean codeCache, jstring codeCacheDir, jstring profilerOutputDir, jboolean discardUncaughtJsExceptions, jstring uncaughtErrorPolicy, jstring wrapperLifetimeMode, jstring wrapperLifetimeScope, jboolean multithreadedJavascript, jboolean enforceImportAttributes, jboolean appSchemeOrigins, jstring callingDir, jint maxLogcatObjectSize, jboolean forceLog) {
     JEnv::EntryScope envScope(_env);
     try {
         Runtime::StartupOptions options{
@@ -128,7 +128,8 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_initNativeScript(JNIEnv* _env, jo
             ArgConverter::jstringToString(wrapperLifetimeMode),
             ArgConverter::jstringToString(wrapperLifetimeScope),
             multithreadedJavascript == JNI_TRUE,
-            enforceImportAttributes == JNI_TRUE};
+            enforceImportAttributes == JNI_TRUE,
+            appSchemeOrigins == JNI_TRUE};
         Runtime::Init(_env, obj, runtimeId, filesPath, nativeLibDir, verboseLoggingEnabled, isDebuggable, packageName, options, callingDir, maxLogcatObjectSize, forceLog);
     } catch (NativeScriptException& e) {
         e.ReThrowToJava();

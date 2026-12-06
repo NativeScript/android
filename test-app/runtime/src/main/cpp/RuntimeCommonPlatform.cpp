@@ -86,13 +86,15 @@ bool ReadExactly(int fd, size_t size, std::string& out) {
 namespace tns {
 
 void InitLoaderConfig(std::string appRoot, std::string codeCacheDir,
-                      bool enforceImportAttributes) {
+                      bool enforceImportAttributes, bool appSchemeOrigins) {
     static std::once_flag once;
-    std::call_once(once, [&appRoot, &codeCacheDir, enforceImportAttributes] {
+    std::call_once(once, [&appRoot, &codeCacheDir, enforceImportAttributes, appSchemeOrigins] {
         nativescript::common::LoaderConfig config;
         config.appRoot = std::move(appRoot);
-        config.appRootOrigin = "file://" + config.appRoot;
-        config.legacyOrigins = true;
+        if (!appSchemeOrigins) {
+            config.appRootOrigin = "file://" + config.appRoot;
+            config.legacyOrigins = true;
+        }
         config.virtualFileRoots = {"/app", "/android_asset/app"};
         config.isDebug = IsDebuggable();
         config.codeCacheEnabled = Constants::V8_CACHE_COMPILED_CODE && !config.isDebug;
