@@ -15,6 +15,7 @@ TNSGetOutput = function () {
 __approot = __dirname.substr(0, __dirname.length - 4);
 var shared = require("./shared");
 shared.runRequireTests();
+shared.runImportTests();
 shared.runWeakRefTests();
 shared.runRuntimeTests();
 shared.runWorkerTests();
