@@ -726,4 +726,55 @@ describe("Large file modules", function () {
         }
         sweep(0);
     }, 60000);
+
+    // Half the workers close themselves and import again in the same task;
+    // the others are terminated as soon as their imports are issued. Either
+    // way the runtime tears down with file and HTTP loads in flight.
+    it("survives import()s in flight and issued while a worker closes", function (done) {
+        var WORKERS = 6;
+        var large = writeBig("closing", "file-closing", 20000).spec;
+        var slowHttp = origin + "/esm/slow/leaf.mjs?k=closing&delayMs=1500";
+        var remaining = WORKERS;
+
+        function importOnMain() {
+            var module = writeBig("after-closing", "file-after-closing", LINES);
+            import(module.spec).then(function (mod) {
+                expectWholeBody(mod, "file-after-closing", LINES);
+                done();
+            }).catch(failWith(done));
+        }
+
+        function finished() {
+            if (--remaining === 0) {
+                // Past the slow fetch, so its completion reaches each
+                // torn-down loader first.
+                setTimeout(importOnMain, 2000);
+            }
+        }
+
+        for (var i = 0; i < WORKERS; i++) {
+            (function (worker, close) {
+                var ended = false;
+                worker.onmessage = function (msg) {
+                    if (ended || msg.data !== "issued") {
+                        return;
+                    }
+                    ended = true;
+                    if (!close) {
+                        worker.terminate();
+                    }
+                    finished();
+                };
+                worker.onerror = function (error) {
+                    fail("worker errored: " + formatError(error));
+                    if (!ended) {
+                        ended = true;
+                        worker.terminate();
+                        finished();
+                    }
+                };
+                worker.postMessage({ specs: [large, slowHttp], close: close });
+            })(new Worker("./importOnCloseWorker.js"), i % 2 === 0);
+        }
+    }, 60000);
 });

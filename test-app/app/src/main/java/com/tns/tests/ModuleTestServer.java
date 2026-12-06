@@ -438,6 +438,15 @@ public final class ModuleTestServer {
             return;
         }
 
+        // Serves the `text` param, decoded, as a JSON module: any text, JSON
+        // or not, under its own URL per text.
+        if ("/esm/json-text.json".equals(path)) {
+            String raw = param(query, "text=");
+            String body = raw == null ? "" : URLDecoder.decode(raw, "UTF-8");
+            respond(socket, "200 OK", "application/json; charset=utf-8", body.getBytes(UTF8));
+            return;
+        }
+
         if ("/esm/empty.mjs".equals(path)) {
             respond(socket, "200 OK", JS_MIME, new byte[0]);
             return;
