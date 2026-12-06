@@ -16,7 +16,6 @@
 #endif
 
 #include "ConcurrentQueue.h"
-#include "ModuleInternalCallbacks.h"
 #include "ns/LoaderConfig.h"
 #include "ns/loader/ImportMap.h"
 #include "Runtime.h"

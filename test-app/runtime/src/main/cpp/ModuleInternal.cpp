@@ -5,7 +5,6 @@
  *      Author: gatanasov
  */
 #include "ModuleInternal.h"
-#include "ModuleInternalCallbacks.h"
 #include "BuiltinLoader.h"
 #include "HttpLoader.h"
 #include "ModuleUrl.h"
@@ -31,6 +30,7 @@
 #include "ns/loader/LoaderState.h"
 #include "ns/loader/ModuleRegistry.h"
 #include "ns/loader/ModuleIdentity.h"
+#include "ns/loader/RequireEsm.h"
 #include <sstream>
 #include <libgen.h>
 #include <dlfcn.h>
@@ -375,6 +375,40 @@ bool ModuleInternal::InstallCreateRequireBinding(Local<Context> context, Local<O
                                        ArgConverter::ConvertToV8String(isolate, "createRequire"),
                                        fn)
             .FromMaybe(false);
+}
+
+MaybeLocal<Value> ModuleInternal::RequireFileForImport(Local<Context> context, const string& path) {
+    Isolate* isolate = m_isolate;
+    EscapableHandleScope scope(isolate);
+    Context::Scope contextScope(context);
+    try {
+        Local<Object> moduleObj;
+        auto cached = m_loadedModules.find(path);
+        if (cached != m_loadedModules.end()) {
+            moduleObj = Local<Object>::New(isolate, *cached->second.obj);
+        } else {
+            moduleObj = LoadModule(isolate, path, path,
+                                   RequireEvaluationOptions(ModuleEvaluationPolicy::kSyncStrict),
+                                   /*anyExtensionAsScript=*/true);
+        }
+        Local<Value> exports;
+        if (!moduleObj->Get(context, ArgConverter::ConvertToV8String(isolate, "exports"))
+                     .ToLocal(&exports)) {
+            return MaybeLocal<Value>();
+        }
+        return scope.Escape(exports);
+    } catch (NativeScriptException& e) {
+        e.ReThrowToV8();
+    } catch (nativescript::common::JsError& e) {
+        e.ThrowToV8(isolate);
+    } catch (nativescript::common::Terminated& e) {
+        e.ThrowToV8(isolate);
+    } catch (std::exception& e) {
+        nativescript::common::JsError(std::string("C++ exception: ") + e.what()).ThrowToV8(isolate);
+    } catch (...) {
+        nativescript::common::JsError("C++ exception").ThrowToV8(isolate);
+    }
+    return MaybeLocal<Value>();
 }
 
 // Node's `determineSpecificType` (lib/internal/errors.js), so an
@@ -811,16 +845,20 @@ static Local<Value> RequireExportsForNamespace(Isolate* isolate, Local<Context> 
     }
 
     Local<Module> facade;
-    if (!GetOrCreateRequireFacade(isolate, context, target, canonicalPath).ToLocal(&facade)) {
-        throw NativeScriptException("Cannot build the require() exports facade for " +
-                                    canonicalPath);
+    try {
+        facade = nativescript::common::loader::GetOrCreateRequireFacade(context, target,
+                                                                        canonicalPath);
+    } catch (nativescript::common::JsError& e) {
+        // Terminated is left to unwind as it is: require()'s barrier owns it.
+        throw NativeScriptException(isolate, e.ToV8(isolate), "");
     }
     return facade->GetModuleNamespace();
 }
 
 Local<Object> ModuleInternal::LoadModule(Isolate* isolate, const string& modulePath,
                                          const string& moduleCacheKey,
-                                         const ModuleEvaluationOptions& options) {
+                                         const ModuleEvaluationOptions& options,
+                                         bool anyExtensionAsScript) {
     string frameName("LoadModule " + modulePath);
     tns::instrumentation::Frame frame(frameName);
     CrashBreadcrumbs::ModuleScope moduleBreadcrumb(modulePath.c_str());
@@ -869,7 +907,8 @@ Local<Object> ModuleInternal::LoadModule(Isolate* isolate, const string& moduleP
 
     Local<Function> moduleFunc;
 
-    if (Util::EndsWith(modulePath, ".js")) {
+    const bool isAddon = Util::EndsWith(modulePath, ".so");
+    if (Util::EndsWith(modulePath, ".js") || (anyExtensionAsScript && !isAddon)) {
         auto script = LoadScript(isolate, modulePath, fullRequiredModulePath);
 
         Local<Value> moduleFuncValue;
@@ -877,7 +916,7 @@ Local<Object> ModuleInternal::LoadModule(Isolate* isolate, const string& moduleP
             throw NativeScriptException(tc, "Error running script " + modulePath);
         }
         moduleFunc = moduleFuncValue.As<Function>();
-    } else if (Util::EndsWith(modulePath, ".so")) {
+    } else if (isAddon) {
         // Registrations from libraries this loader did not dlopen (statically
         // linked addons whose constructors ran at app start) must not be
         // attributed to whatever `.so` happens to load next.

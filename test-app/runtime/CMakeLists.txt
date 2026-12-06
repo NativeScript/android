@@ -248,7 +248,6 @@ add_library(
         src/main/cpp/MethodCache.cpp
         src/main/cpp/ModuleBinding.cpp
         src/main/cpp/ModuleInternal.cpp
-        src/main/cpp/ModuleInternalCallbacks.cpp
         src/main/cpp/ModuleUrl.cpp
         src/main/cpp/NativeScriptAssert.cpp
         src/main/cpp/NativeScriptException.cpp

@@ -121,6 +121,14 @@ class ModuleInternal {
                                                 v8::Local<v8::Object> binding);
 
         /*
+         * platform::RequireFileForImport: module.exports of the file at canonical
+         * `path`, through require()'s cache. Any extension but `.so` loads as a
+         * CommonJS script. Empty, with an exception pending, on failure.
+         */
+        v8::MaybeLocal<v8::Value> RequireFileForImport(v8::Local<v8::Context> context,
+                                                       const std::string& path);
+
+        /*
          * Read + compile `path` as an ES module WITHOUT registering, instantiating or
          * evaluating it. On compile failure the exception is left pending on the isolate
          * and the result is empty; a nativescript::common::JsError is thrown instead
@@ -208,7 +216,8 @@ class ModuleInternal {
 
         v8::Local<v8::Object> LoadModule(v8::Isolate* isolate, const std::string& path,
                                          const std::string& moduleCacheKey,
-                                         const ModuleEvaluationOptions& options);
+                                         const ModuleEvaluationOptions& options,
+                                         bool anyExtensionAsScript = false);
 
         v8::Local<v8::Object> LoadData(v8::Isolate* isolate, const std::string& path);
 

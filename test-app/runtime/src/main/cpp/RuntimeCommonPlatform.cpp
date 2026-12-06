@@ -23,6 +23,7 @@
 #include "ArgConverter.h"
 #include "Constants.h"
 #include "HttpLoader.h"
+#include "ModuleInternal.h"
 #include "ModuleUrl.h"
 #include "NativeScriptAssert.h"
 #include "NativeScriptException.h"
@@ -269,8 +270,21 @@ v8::MaybeLocal<v8::Module> BuiltinModule(v8::Local<v8::Context> context,
     return v8::MaybeLocal<v8::Module>();
 }
 
-loader::SourceWrap FileModuleSourceWrap(std::string_view /*path*/) {
-    return {};
+v8::MaybeLocal<v8::Value> RequireFileForImport(v8::Local<v8::Context> context,
+                                               const std::string& path) {
+    v8::Isolate* isolate = v8::Isolate::GetCurrent();
+    tns::Runtime* runtime = tns::Runtime::TryGetRuntime(isolate);
+    tns::ModuleInternal* modules = runtime != nullptr ? runtime->GetModuleInternal() : nullptr;
+    if (modules == nullptr) {
+        isolate->ThrowException(v8::Exception::Error(tns::ArgConverter::ConvertToV8String(
+            isolate, "Cannot load " + path + ": this isolate has no module loader")));
+        return v8::MaybeLocal<v8::Value>();
+    }
+    return modules->RequireFileForImport(context, path);
+}
+
+bool InstallCreateRequireBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> binding) {
+    return tns::ModuleInternal::InstallCreateRequireBinding(context, binding);
 }
 
 IsolateStateBag* StateBag(v8::Isolate* isolate) {

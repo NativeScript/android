@@ -32,7 +32,6 @@
 #include "MetadataNode.h"
 #include "ModuleBinding.h"
 #include "ModuleInternal.h"
-#include "ModuleInternalCallbacks.h"
 #include "NativeScriptAssert.h"
 #include "NativeScriptException.h"
 #include "NativeScriptPlatform.h"
@@ -1010,13 +1009,7 @@ Isolate* Runtime::PrepareV8Runtime(const string& filesPath,
   isolate->SetCaptureStackTraceForUncaughtExceptions(true, 100,
                                                      StackTrace::kOverview);
 
-  // Set up import.meta callback
-  isolate->SetHostInitializeImportMetaObjectCallback(
-      InitializeImportMetaObject);
-
-  // Enable dynamic import() support
-  isolate->SetHostImportModuleDynamicallyCallback(
-      nativescript::common::loader::ImportModuleDynamicallyCallback);
+  nativescript::common::loader::InstallHostCallbacks(isolate);
 
   isolate->AddMessageListener(NativeScriptException::OnUncaughtError);
   isolate->SetPromiseRejectCallback(NativeScriptException::OnPromiseRejected);
