@@ -20,21 +20,26 @@
 #include <string_view>
 #include <utility>
 
+#include "ArgConverter.h"
 #include "Constants.h"
 #include "HttpLoader.h"
 #include "ModuleUrl.h"
 #include "NativeScriptAssert.h"
+#include "NativeScriptException.h"
 #include "NativeScriptPlatform.h"
+#include "NsBuiltinModules.h"
 #include "Runtime.h"
 #include "TraceLog.h"
 #include "ada/ada.h"
 #include "ns/AppFiles.h"
 #include "ns/IsolateState.h"
+#include "ns/JsError.h"
 #include "ns/LoaderConfig.h"
 #include "ns/Loop.h"
 #include "ns/Platform.h"
 #include "ns/RuntimeAccess.h"
 #include "ns/Thread.h"
+#include "ns/loader/Transitional.h"
 
 namespace {
 
@@ -230,12 +235,40 @@ std::shared_ptr<Loop> LoopFor(v8::Isolate* isolate) {
     return nsPlatform != nullptr ? nsPlatform->LookupEventLoop(isolate) : nullptr;
 }
 
-bool IsRuntimeAlive(v8::Isolate* isolate) {
-    return tns::Runtime::TryGetRuntime(isolate) != nullptr;
+v8::Local<v8::Context> MainContext(v8::Isolate* isolate) {
+    tns::Runtime* runtime = tns::Runtime::TryGetRuntime(isolate);
+    return runtime != nullptr && runtime->HasContext() ? runtime->GetContext()
+                                                       : v8::Local<v8::Context>();
 }
 
-v8::Local<v8::Context> MainContext(v8::Isolate* isolate) {
-    return tns::Runtime::TryGetRuntime(isolate)->GetContext();
+v8::MaybeLocal<v8::Module> BuiltinModule(v8::Local<v8::Context> context,
+                                         const std::string& specifier) {
+    v8::Isolate* isolate = v8::Isolate::GetCurrent();
+    v8::TryCatch tc(isolate);
+    v8::Local<v8::Module> module;
+    try {
+        if (tns::NsBuiltinModules::GetModule(context, specifier).ToLocal(&module)) {
+            return module;
+        }
+    } catch (tns::NativeScriptException& e) {
+        e.ReThrowToV8();
+    } catch (JsError& e) {
+        e.ThrowToV8(isolate);
+    } catch (Terminated& e) {
+        e.ThrowToV8(isolate);
+    }
+    if (!tc.HasCaught()) {
+        isolate->ThrowException(v8::Exception::Error(tns::ArgConverter::ConvertToV8String(
+            isolate, tns::NsBuiltinModules::NotFoundMessage(specifier))));
+    }
+    // Throwing happens under `tc`, so the exception only reaches the caller
+    // through the rethrow.
+    tc.ReThrow();
+    return v8::MaybeLocal<v8::Module>();
+}
+
+loader::SourceWrap FileModuleSourceWrap(std::string_view /*path*/) {
+    return {};
 }
 
 IsolateStateBag* StateBag(v8::Isolate* isolate) {

@@ -174,9 +174,10 @@ public:
 
     /**
      * Posts a v8 foreground task into the internal lane. Called by the
-     * platform's per-isolate v8::TaskRunner adapter, from any thread.
+     * platform's per-isolate v8::TaskRunner adapter, from any thread. False,
+     * with the task dropped, once the loop has stopped.
      */
-    void PostV8Task(std::unique_ptr<v8::Task> task, bool nestable, double delaySeconds) override;
+    bool PostV8Task(std::unique_ptr<v8::Task> task, bool nestable, double delaySeconds) override;
 
     /**
      * True once Shutdown ran. A stopped loop found in the platform registry

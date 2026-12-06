@@ -52,11 +52,9 @@ protected:
     }
 
 private:
-    void Post(std::unique_ptr<Task> task, bool nestable, double delaySeconds) {
+    bool Post(std::unique_ptr<Task> task, bool nestable, double delaySeconds) {
         auto loop = NativeScriptPlatform::Instance()->LookupEventLoop(isolate_);
-        if (loop != nullptr) {
-            loop->PostV8Task(std::move(task), nestable, delaySeconds);
-        }
+        return loop != nullptr && loop->PostV8Task(std::move(task), nestable, delaySeconds);
     }
 
     Isolate* isolate_;

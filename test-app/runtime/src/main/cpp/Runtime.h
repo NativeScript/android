@@ -271,6 +271,12 @@ class Runtime {
 
         v8::Local<v8::Context> GetContext();
 
+        // Whether the main context exists: from late in PrepareV8Runtime until
+        // DestroyRuntime.
+        bool HasContext() const {
+            return m_context != nullptr;
+        }
+
         static v8::Platform* platform;
 
         std::string ReadFileText(const std::string& filePath);
@@ -455,7 +461,7 @@ class Runtime {
         v8::Persistent<v8::Function>* m_gcFunc;
         volatile bool m_runGC;
 
-        v8::Persistent<v8::Context>* m_context;
+        v8::Persistent<v8::Context>* m_context = nullptr;
 
         // Decided by ElectMainRuntime, before anything can read it.
         bool m_isMainThread = false;

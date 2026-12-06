@@ -26,6 +26,8 @@
 #include "TraceLog.h"
 #include "ns/JsError.h"
 #include "ns/loader/FileCompile.h"
+#include "ns/loader/GraphLoad.h"
+#include "ns/loader/ModuleImport.h"
 #include "ns/loader/LoaderState.h"
 #include "ns/loader/ModuleRegistry.h"
 #include "ns/loader/ModuleIdentity.h"
@@ -1166,7 +1168,7 @@ bool LoadInterruptedByTermination(Isolate* isolate) {
 [[noreturn]] void ThrowModuleEvaluationRejection(Isolate* isolate, Local<Promise> promise,
                                                  TryCatch& tc,
                                                  const std::string& canonicalPath) {
-    RemoveModuleFromRegistry(isolate, canonicalPath);
+    nativescript::common::loader::RemoveModuleFromRegistry(isolate, canonicalPath);
     LogEsmPhase(canonicalPath, "evaluate", "promise-rejected");
     const bool traceEsm = LogCategoryEnabled(LogCategory::Esm);
     RejectionDetail rejection;
@@ -1221,7 +1223,7 @@ MaybeLocal<Promise> tns::EvaluateModuleGraph(Isolate* isolate, Local<Context> co
     TryCatch tcEval(isolate);
     Local<Value> result;
     if (!module->Evaluate(context).ToLocal(&result)) {
-        RemoveModuleFromRegistry(isolate, canonicalPath);
+        nativescript::common::loader::RemoveModuleFromRegistry(isolate, canonicalPath);
         LogEsmPhase(canonicalPath, "evaluate", "fail",
                     ClassifyV8Failure(isolate, tcEval,
                                       {{"is not defined", "reference"},
@@ -1302,7 +1304,7 @@ MaybeLocal<Promise> tns::EvaluateModuleGraph(Isolate* isolate, Local<Context> co
             // Only a still-pending promise leaves a half-evaluated module in
             // the registry; one that settled is complete and stays.
             if (promise->State() == Promise::kPending) {
-                RemoveModuleFromRegistry(isolate, canonicalPath);
+                nativescript::common::loader::RemoveModuleFromRegistry(isolate, canonicalPath);
             }
             ThrowLoadTerminated(canonicalPath, "evaluate");
         }
@@ -1318,7 +1320,7 @@ MaybeLocal<Promise> tns::EvaluateModuleGraph(Isolate* isolate, Local<Context> co
     if (!settled && promise->State() == Promise::kPending) {
         LogEsmPhase(canonicalPath, "evaluate", "promise-timeout");
         if (options.timeoutBehavior == ModuleEvaluationOptions::TimeoutBehavior::kThrow) {
-            RemoveModuleFromRegistry(isolate, canonicalPath);
+            nativescript::common::loader::RemoveModuleFromRegistry(isolate, canonicalPath);
             throw NativeScriptException("Top-level await timed out for ES module " + canonicalPath);
         }
     }
@@ -1402,7 +1404,7 @@ EntryEvaluationState ModuleInternal::PollEntryEvaluation(Isolate* isolate, const
 Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& path,
                                           const ModuleEvaluationOptions& options) {
     auto context = isolate->GetCurrentContext();
-    SyncModuleLoadScope syncLoad(isolate);
+    nativescript::common::loader::SyncModuleLoadScope syncLoad(isolate);
     const std::string httpUrl = NormalizeHttpModuleUrl(path);
     const bool isHttpModule = !httpUrl.empty();
     // The key the resolver would derive for this same module as someone's
@@ -1422,7 +1424,9 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
 
     if (isHttpModule) {
         logPhase("compile", "delegate-http");
-        RunModuleGraphLoadPumped(isolate, context, requestPath, kModuleEvaluateDeadlineSeconds);
+        nativescript::common::loader::RunModuleGraphLoadPumped(
+                isolate, context, nativescript::common::loader::ModuleGraphRoot::HttpUrl(requestPath),
+                kModuleEvaluateDeadlineSeconds);
         if (LoadInterruptedByTermination(isolate)) {
             // the sync loader below must not start a blocking fetch on a
             // terminating isolate
@@ -1432,7 +1436,8 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
         // transport); catch it so it lands in the message instead of staying
         // pending on the isolate behind a C++ throw.
         TryCatch tcLoad(isolate);
-        MaybeLocal<Module> maybeMod = LoadHttpModuleForUrl(isolate, context, requestPath);
+        MaybeLocal<Module> maybeMod =
+                nativescript::common::loader::LoadHttpModuleForUrl(isolate, context, requestPath);
         if (!maybeMod.ToLocal(&module)) {
             logPhase("compile", "fail", "http-loader");
             std::string message = "Cannot load ES module " + canonicalPath;
@@ -1467,7 +1472,7 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
                           DescribeModuleStatus(status));
             }
             if (status == Module::kErrored) {
-                RemoveModuleFromRegistry(isolate, canonicalPath);
+                nativescript::common::loader::RemoveModuleFromRegistry(isolate, canonicalPath);
             } else if (status == Module::kEvaluated) {
                 // A top-level-await graph reports kEvaluated while its capability
                 // promise is still pending, so the namespace here may be in its TDZ;
@@ -1497,8 +1502,9 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
             // resolves as pure lookup. A graph of small local files settles inside
             // the call; large ones load in the background while this waits, running
             // no timers or other JS.
-            RunModuleGraphLoadPumped(isolate, context, canonicalPath,
-                                     kModuleEvaluateDeadlineSeconds);
+            nativescript::common::loader::RunModuleGraphLoadPumped(
+                    isolate, context, nativescript::common::loader::ModuleGraphRoot::FilePath(canonicalPath),
+                    kModuleEvaluateDeadlineSeconds);
             if (LoadInterruptedByTermination(isolate)) {
                 // a background job may not have registered the root yet, and
                 // the inline fallback must not compile on a terminating isolate
@@ -1546,7 +1552,8 @@ Local<Value> ModuleInternal::LoadESModule(Isolate* isolate, const std::string& p
     if (module->GetStatus() < Module::kInstantiated) {
         logPhase("instantiate", "begin");
         TryCatch tcLink(isolate);
-        bool linked = module->InstantiateModule(context, &ResolveModuleCallback).FromMaybe(false);
+        bool linked = module->InstantiateModule(
+                context, &nativescript::common::loader::ResolveModuleCallback).FromMaybe(false);
 
         if (!linked) {
             logPhase("instantiate", "fail",

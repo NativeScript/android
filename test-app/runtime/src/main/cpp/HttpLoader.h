@@ -37,8 +37,8 @@ using nativescript::common::http::SetModuleHttpCacheEnabled;
 // The module registry key of an HTTP(S) URL: anything that is not HTTP(S)
 // comes back unchanged; an http(s) URL is spelled by NormalizeHttpModuleUrl,
 // then canonicalized with the calling isolate's vocabulary (ns:module
-// `configureLoader({ canonicalization })`, see SetCanonicalizationConfig in
-// ModuleInternalCallbacks.h). Isolate thread only.
+// `configureLoader({ canonicalization })`, see loader::SetCanonicalizationConfig in
+// ns/loader/LoaderState.h). Isolate thread only.
 std::string CanonicalizeHttpUrlKey(const std::string& url);
 
 // CanonicalizeHttpUrlKey for a URL already spelled by NormalizeHttpModuleUrl.

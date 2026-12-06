@@ -425,13 +425,14 @@ void EventLoop::SetTimerSource(OrderedTaskSource* source) {
     timerSource_ = source;
 }
 
-void EventLoop::PostV8Task(std::unique_ptr<Task> task, bool nestable, double delaySeconds) {
+bool EventLoop::PostV8Task(std::unique_ptr<Task> task, bool nestable, double delaySeconds) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (stopped_) {
-        return;
+        return false;
     }
     PostInternalLocked(Entry{std::move(task), nullptr, nestable, false, 0},
                        delaySeconds * 1000.0);
+    return true;
 }
 
 bool EventLoop::IsStopped() {

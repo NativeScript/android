@@ -38,7 +38,10 @@
 #include "NativeScriptPlatform.h"
 #include "RuntimeCommonPlatform.h"
 #include "ns/AppFiles.h"
+#include "ns/loader/GraphLoad.h"
 #include "ns/loader/LoaderState.h"
+#include "ns/loader/ModuleImport.h"
+#include "ns/loader/ModuleRegistry.h"
 #include "RuntimeState.h"
 #include "napi/NapiEnv.h"
 #include "Performance.h"
@@ -358,7 +361,7 @@ static void HoldBootBackstop(v8::Isolate* isolate, const std::string& entryPath)
   bool entryPending = entryState == EntryEvaluationState::kPending;
   bool entryRejected = entryState == EntryEvaluationState::kRejected;
 
-  if (!entryPending && !entryRejected && !tns::HasPendingAsyncModuleGraphWork()) {
+  if (!entryPending && !entryRejected && !nativescript::common::loader::HasPendingGraphWork()) {
     return;
   }
 
@@ -385,7 +388,7 @@ static void HoldBootBackstop(v8::Isolate* isolate, const std::string& entryPath)
                 entryRejected = state == EntryEvaluationState::kRejected;
               }
               return entryRejected ||
-                     (!entryPending && !tns::HasPendingAsyncModuleGraphWork());
+                     (!entryPending && !nativescript::common::loader::HasPendingGraphWork());
             },
             nativescript::common::PumpMode::kPlatformWork);
     if (result == nativescript::common::PumpResult::kTerminated && !entryRejected) {
@@ -402,13 +405,13 @@ static void HoldBootBackstop(v8::Isolate* isolate, const std::string& entryPath)
   // kEvaluated with a failed capability, and the registry-hit path of a later
   // RunModule on this isolate would never surface the failure again.
   if (entryRejected) {
-    tns::RemoveModuleFromRegistry(isolate, entryPath);
+    nativescript::common::loader::RemoveModuleFromRegistry(isolate, entryPath);
     throw NativeScriptException(
             "Fatal: the main entry module's evaluation rejected during boot: " +
             entryRejectionReason);
   }
   if (entryPending) {
-    tns::RemoveModuleFromRegistry(isolate, entryPath);
+    nativescript::common::loader::RemoveModuleFromRegistry(isolate, entryPath);
     throw NativeScriptException("Fatal: the main entry module '" + entryPath +
                                 "' never settled within " +
                                 std::to_string(static_cast<int>(deadlineSeconds)) + "s");
@@ -855,7 +858,6 @@ static void InitializeV8() {
   // per isolate. Runtime::Init has already read them out of the Java config.
   V8::SetFlagsFromString(Constants::V8_STARTUP_FLAGS.c_str(),
                          Constants::V8_STARTUP_FLAGS.size());
-  tns::NoteAppliedV8Flags(Constants::V8_STARTUP_FLAGS);
   // wrap the default platform so foreground tasks ride each runtime thread's
   // Java Looper instead of sitting in never-pumped libplatform queues
   Runtime::platform =
@@ -1014,7 +1016,7 @@ Isolate* Runtime::PrepareV8Runtime(const string& filesPath,
 
   // Enable dynamic import() support
   isolate->SetHostImportModuleDynamicallyCallback(
-      ImportModuleDynamicallyCallback);
+      nativescript::common::loader::ImportModuleDynamicallyCallback);
 
   isolate->AddMessageListener(NativeScriptException::OnUncaughtError);
   isolate->SetPromiseRejectCallback(NativeScriptException::OnPromiseRejected);
@@ -1285,19 +1287,15 @@ void Runtime::DestroyRuntime() {
     std::lock_guard<std::mutex> lock(s_runtimeCacheMutex);
     s_id2RuntimeCache.erase(m_id);
   }
-  // Flag this isolate's in-flight async graph loads dead and Reset their
-  // context Globals while the isolate is still alive, so fetch completions
-  // still queued on background threads become no-ops. This MUST precede the
-  // event-loop Shutdown: a post the stopped loop rejects is destroyed on the
-  // POSTING (background) thread, and quiescing first guarantees such a task
-  // holds only already-Reset Globals by then. The rest of the loader state
-  // (registries, waiters, loader vocabulary) lives in a RuntimeState slot and
-  // is destroyed with it below. Worker isolates quiesce the same way.
-  tns::QuiesceModuleLoadsForIsolate(m_isolate);
-  // The isolate->runtime mapping must outlive the quiesce: a fetch completion
-  // that finds GetRuntime(isolate) == nullptr bails without decrementing its
-  // load's accounting, so erasing first would leave a not-yet-dead load
-  // permanently un-completable.
+  // Before the loop shuts down: it drains the compile pool through the loop's
+  // nestable V8 tasks. Before the isolate->runtime erase below: the core finds
+  // its loader state through platform::StateBag, which looks the runtime up
+  // there, so quiescing after it would do nothing and the state bag's close
+  // would abort a debug build.
+  {
+    v8::HandleScope handleScope(m_isolate);
+    nativescript::common::loader::Quiesce(m_isolate);
+  }
   {
     std::lock_guard<std::mutex> lock(s_runtimeCacheMutex);
     s_isolate2RuntimesCache.erase(m_isolate);
