@@ -1816,10 +1816,6 @@ void CallbackHandlers::NewThreadCallback(const v8::FunctionCallbackInfo<v8::Valu
                     workerPath, callerDir, nativescript::common::loader::LoaderConfigFor(isolate),
                     packages);
             using Kind = nativescript::common::loader::RequireResolution::Kind;
-            // Only an http(s) URL names a worker entry the loader can fetch.
-            if (resolution.kind == Kind::kUrl) {
-                resolution.kind = Kind::kInvalidEntryPath;
-            }
             if (resolution.kind != Kind::kFile) {
                 throw nativescript::common::loader::RequireError(isolate, resolution);
             }
