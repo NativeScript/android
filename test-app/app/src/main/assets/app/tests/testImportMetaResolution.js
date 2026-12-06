@@ -189,6 +189,9 @@ describe("module and script URLs of files with unusual names", function () {
         }).catch(rejected(done));
     });
 
+    // A root-absolute path is folded before it is tested against the app root;
+    // "~/", bare and prefixed root-absolute paths then drop a ".." at the app
+    // root, as a URL drops one at its root.
     it("does not let '..' in a root-absolute path leave the app root", function (done) {
         import(appRoot + "/../ident-outside ö.mjs").then(function () {
             expect("resolved").toBe("rejected");
@@ -198,6 +201,19 @@ describe("module and script URLs of files with unusual names", function () {
                                    appRoot + outsidePath + ")");
             done();
         });
+    });
+
+    it("clamps '..' at the app root for '~/', root-absolute and bare specifiers", function (done) {
+        Promise.all([
+            import("~/../../esm/ident ö/meta.mjs"),
+            import("/../../esm/ident ö/meta.mjs"),
+            import("esm/../../esm/ident ö/meta.mjs"),
+            import("~/esm/ident ö/meta.mjs"),
+        ]).then(function (r) {
+            expect([r[0] === r[3], r[1] === r[3], r[2] === r[3]]).toEqual([true, true, true]);
+            expect(r[3].url).toBe("file://" + fixtureDir + "/meta.mjs");
+            done();
+        }, rejected(done));
     });
 
     it("spells a file outside the app root the same way", function (done) {
