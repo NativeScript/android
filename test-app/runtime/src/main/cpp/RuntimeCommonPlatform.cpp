@@ -23,7 +23,9 @@
 
 #include "ArgConverter.h"
 #include "Constants.h"
+#include "CrashBreadcrumbs.h"
 #include "HttpLoader.h"
+#include "ManualInstrumentation.h"
 #include "ModuleUrl.h"
 #include "NativeScriptAssert.h"
 #include "NativeScriptException.h"
@@ -81,6 +83,17 @@ bool ReadExactly(int fd, size_t size, std::string& out) {
     }
 }
 
+// LoaderConfig::moduleRunScope. The frame's name is built only for a run
+// long enough to be logged.
+void RunInModuleScope(const char* name, void (*body)(void*), void* data) {
+    tns::CrashBreadcrumbs::ModuleScope breadcrumb(name);
+    tns::instrumentation::Frame frame;
+    body(data);
+    if (frame.check()) {
+        frame.log(std::string("LoadModule ") + name);
+    }
+}
+
 }  // namespace
 
 namespace tns {
@@ -104,6 +117,7 @@ void InitLoaderConfig(std::string appRoot, std::string codeCacheDir,
         config.nativeLibraryScheme = "system_lib://";
         config.nativeAddonExtensions = {".so"};
         config.commonJsThisHasExtends = true;
+        config.moduleRunScope = RunInModuleScope;
         config.isDebug = IsDebuggable();
         config.codeCacheEnabled = Constants::V8_CACHE_COMPILED_CODE && !config.isDebug;
         config.codeCacheDir = std::move(codeCacheDir);
