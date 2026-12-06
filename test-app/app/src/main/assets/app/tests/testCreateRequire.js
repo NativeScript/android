@@ -58,13 +58,15 @@ describe("createRequire", function () {
             });
         });
 
-        // Absent rather than present-but-throwing, so a feature check that
-        // guards on them takes the fallback path.
-        it("mints a require without resolve, cache or main", function () {
+        // cache is absent rather than present-but-throwing, so a feature check
+        // that guards on it takes the fallback path.
+        it("mints a require with resolve and main, without cache", function () {
             var req = nsModule.createRequire(fixtureDir + "/anything.js");
-            expect(req.resolve).toBeUndefined();
+            expect(typeof req.resolve).toBe("function");
+            expect(req.resolve("./target.js")).toBe(fixtureDir + "/target.js");
+            expect(req.main.id).toBe(".");
+            expect(req.main.filename).toBe(appRoot + "/boot.js");
             expect(req.cache).toBeUndefined();
-            expect(req.main).toBeUndefined();
         });
     });
 

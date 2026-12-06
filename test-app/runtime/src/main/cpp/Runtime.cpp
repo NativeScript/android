@@ -344,13 +344,8 @@ void Runtime::RunMainModule(const std::string& filePath) {
   // Null hand-off: boot holds this thread until the entry has settled and the
   // isolate has no graph walk left, so Java's run() returns to a finished boot.
   const nativescript::common::loader::BootOptions options;
-  nativescript::common::loader::BootOutcome outcome;
-  if (nativescript::common::loader::IsEsModuleEntry(filePath)) {
-    outcome = nativescript::common::loader::RunMainEntry(context, filePath, options).outcome;
-  } else {
-    m_module.Load(context, filePath);
-    outcome = nativescript::common::loader::HoldBoot(context, options);
-  }
+  const auto outcome =
+      nativescript::common::loader::RunMainEntry(context, filePath, options).outcome;
   // Only a hand-off predicate ends the hold early, and none is passed: an
   // entry still pending here would have nothing to report its failure.
   if (outcome == nativescript::common::loader::BootOutcome::kHandedOff) {
@@ -364,10 +359,6 @@ void Runtime::RunModule(JNIEnv* _env, jobject obj, jstring scriptFile) {
 
   string filePath = ArgConverter::jstringToString(scriptFile);
   m_module.Load(this->GetContext(), filePath);
-}
-
-void Runtime::RunModule(const char* moduleName) {
-  m_module.Load(this->GetContext(), moduleName);
 }
 
 v8::MaybeLocal<v8::Promise> Runtime::RunWorker(const std::string& filePath) {
@@ -1106,7 +1097,7 @@ Isolate* Runtime::PrepareV8Runtime(const string& filesPath,
 
   m_objectManager->Init(isolate);
 
-  m_module.Init(isolate, callingDir);
+  m_module.Init(isolate);
 
   Local<Value> gcFunc;
   global->Get(context, ArgConverter::ConvertToV8String(isolate, "gc"))

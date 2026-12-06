@@ -9,10 +9,12 @@
 #include "ExactUtf8.h"
 #include "HttpLoader.h"
 #include "ModuleUrl.h"
-#include "ModuleInternal.h"
 #include "EventLoop.h"
 #include "ns/JsError.h"
+#include "ns/LoaderConfig.h"
 #include "ns/loader/CodeCacheQueue.h"
+#include "ns/loader/PackageJson.h"
+#include "ns/loader/RequireResolver.h"
 #include <cstring>
 #include <optional>
 #include <sstream>
@@ -614,4 +616,57 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_notifyCanaryObjectsCollected(JNIE
     std::vector<jint> values(count);
     env->GetIntArrayRegion(ids, 0, count, values.data());
     WrapperLifetimeCanary::NotifyCollected(runtimeId, values.data(), count);
+}
+
+namespace {
+
+// The resolved path, or null with a com.tns.NativeScriptException pending
+// carrying require()'s message for `resolution`.
+jstring EntryPathOrThrow(JNIEnv* env, const nativescript::common::loader::RequireResolution& resolution) {
+    if (resolution.kind == nativescript::common::loader::RequireResolution::Kind::kFile) {
+        return env->NewStringUTF(resolution.path.c_str());
+    }
+    jclass exceptionClass = env->FindClass("com/tns/NativeScriptException");
+    if (exceptionClass != nullptr) {
+        env->ThrowNew(exceptionClass,
+                      nativescript::common::loader::RequireErrorMessage(resolution).c_str());
+    }
+    return nullptr;
+}
+
+std::shared_ptr<const nativescript::common::LoaderConfig> LoaderConfigOrThrow(JNIEnv* env) {
+    auto config = nativescript::common::platform::LoaderSnapshot();
+    if (config == nullptr) {
+        jclass exceptionClass = env->FindClass("com/tns/NativeScriptException");
+        if (exceptionClass != nullptr) {
+            env->ThrowNew(exceptionClass, "The module loader is not configured yet");
+        }
+    }
+    return config;
+}
+
+}  // namespace
+
+extern "C" JNIEXPORT jstring Java_com_tns_Module_resolveMainEntry(JNIEnv* env, jclass) {
+    auto config = LoaderConfigOrThrow(env);
+    if (config == nullptr) {
+        return nullptr;
+    }
+    nativescript::common::loader::PackageJsonCache packages;
+    const auto resolution = nativescript::common::loader::ResolveMainEntry(*config, packages);
+    if (resolution.kind == nativescript::common::loader::RequireResolution::Kind::kUnresolved) {
+        return nullptr;
+    }
+    return EntryPathOrThrow(env, resolution);
+}
+
+extern "C" JNIEXPORT jstring Java_com_tns_Module_resolveEntry(JNIEnv* env, jclass, jstring specifier) {
+    auto config = LoaderConfigOrThrow(env);
+    if (config == nullptr) {
+        return nullptr;
+    }
+    nativescript::common::loader::PackageJsonCache packages;
+    return EntryPathOrThrow(
+        env, nativescript::common::loader::ResolveEntry(ArgConverter::jstringToString(specifier),
+                                                        "", *config, packages));
 }

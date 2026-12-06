@@ -21,6 +21,8 @@
 #include "File.h"
 #include "HttpLoader.h"
 #include "ns/JsError.h"
+#include "ns/loader/CommonJs.h"
+#include "ns/loader/LoaderState.h"
 #include "ns/loader/ModuleIdentity.h"
 #include "Util.h"
 #include "Utils.h"
@@ -1430,9 +1432,14 @@ void JsV8InspectorClient::registerModules() {
     NS_DCHECK(success);
 
     TryCatch tc(isolate);
-    Runtime::GetRuntime(isolate)->RunModule("inspector_modules");
+    Local<Value> name = ArgConverter::ConvertToV8String(isolate, "inspector_modules");
+    const bool loaded = !nativescript::common::loader::RequireFunctionFor(
+            context, nativescript::common::loader::LoaderConfigFor(isolate).appRoot,
+            nativescript::common::loader::ModuleEvaluationOptions::Require(
+                    nativescript::common::loader::ModuleEvaluationPolicy::kSyncStrict))
+            ->Call(context, global, 1, &name).IsEmpty();
 
-    if(tc.HasCaught()) {
+    if(!loaded || tc.HasCaught()) {
         throw NativeScriptException(tc, "Error loading inspector modules");
     }
 }

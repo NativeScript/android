@@ -52,99 +52,44 @@ describe("Tests require exceptions ", function () {
 		//expect(partialMessage).toBe(thrownException);
 	});
 	
+	var appRoot = __dirname.replace(/\/tests$/, "");
+
+	// The core's text: "Cannot find module '<specifier>' (tried <last candidate>)".
+	function expectModuleNotFound(specifier, triedPrefix) {
+		var error;
+		try {
+			require(specifier);
+		} catch (e) {
+			error = e;
+		}
+
+		expect(error instanceof Error).toBe(true);
+		expect(error.code).toBe("MODULE_NOT_FOUND");
+		expect(Array.isArray(error.requireStack) && error.requireStack.length).toBe(0);
+		var prefix = "Cannot find module '" + specifier + "' (tried " + triedPrefix;
+		expect(error.message.substr(0, prefix.length)).toBe(prefix);
+	}
+
 	it("when requiring a relative (../) non existing module and error should be thrown", function () {
-		
-		var exceptionCaught = false;
-		var partialMessage = "Error: com.tns.NativeScriptException: Failed to find module: \"../aaa.js\", relative to: app/tests/";
-		var thrownException;
-		try
-		{
-			require("../aaa.js");
-		}
-		catch(e)
-		{
-			thrownException = e.toString().substr(0, partialMessage.length);			
-			exceptionCaught = true;
-		}
-
-		expect(exceptionCaught).toBe(true);
-		expect(partialMessage).toBe(thrownException);
+		expectModuleNotFound("../aaa.js", appRoot + "/aaa.js");
 	});
-	
+
 	it("when requiring a relative (~/) non existing module and error should be thrown", function () {
-		
-		var exceptionCaught = false;
-		try
-		{
-			require("~/a.js");
-		}
-		catch(e)
-		{
-			exceptionCaught = true;
-			// Just verify the exception contains the expected error type
-			expect(e.toString()).toContain("Failed to find module");
-		}
-
-		expect(exceptionCaught).toBe(true);
+		expectModuleNotFound("~/a.js", appRoot + "/a.js");
 	});
-	
+
 	it("when requiring a relative (./) non existing module and error should be thrown", function () {
-		
-		var exceptionCaught = false;
-		var partialMessage = "Error: com.tns.NativeScriptException: Failed to find module: \"./a.js\", relative to: app/tests";
-		var thrownException;
-		try
-		{
-			require("./a.js");
-		}
-		catch(e)
-		{
-			thrownException = e.toString().substr(0, partialMessage.length);			
-			exceptionCaught = true;
-		}
-
-		expect(exceptionCaught).toBe(true);
-		expect(partialMessage).toBe(thrownException);
+		expectModuleNotFound("./a.js", __dirname + "/a.js");
 	});
-	
+
 	it("when requiring a relative non existing tns_module an error should be thrown", function () {
-		
-		var exceptionCaught = false;
-		var partialMessage = "Error: com.tns.NativeScriptException: Failed to find module: \"a.js\", relative to: app/tns_modules/";
-		var thrownException;
-		try
-		{
-			require("a.js");
-		}
-		catch(e)
-		{
-			thrownException = e.toString().substr(0, partialMessage.length);			
-			exceptionCaught = true;
-		}
-
-		expect(exceptionCaught).toBe(true);
-		expect(partialMessage).toBe(thrownException);
+		expectModuleNotFound("a.js", appRoot + "/tns_modules/tns-core-modules/a.js");
 	});
-	
+
 	it("when requiring a relative non existing tns_module from folder an error should be thrown", function () {
-		
-		var exceptionCaught = false;
-		var partialMessage = "Error: com.tns.NativeScriptException: Failed to find module: \"a/a.js\", relative to: app/tns_modules/";
-		var thrownException;
-		try
-		{
-			require("a/a.js");
-		}
-		catch(e)
-		{
-			thrownException = e.toString().substr(0, partialMessage.length);			
-			exceptionCaught = true;
-		}
-
-		expect(exceptionCaught).toBe(true);
-		expect(partialMessage).toBe(thrownException);
+		expectModuleNotFound("a/a.js", appRoot + "/tns_modules/tns-core-modules/a/a.js");
 	});
-	
+
 	it("TestRequire", function () {
 		
 		__log("TEST: TestRequire");

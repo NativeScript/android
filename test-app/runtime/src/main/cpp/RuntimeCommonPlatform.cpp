@@ -6,6 +6,7 @@
 
 #include "RuntimeCommonPlatform.h"
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -23,7 +24,6 @@
 #include "ArgConverter.h"
 #include "Constants.h"
 #include "HttpLoader.h"
-#include "ModuleInternal.h"
 #include "ModuleUrl.h"
 #include "NativeScriptAssert.h"
 #include "NativeScriptException.h"
@@ -31,6 +31,7 @@
 #include "NsBuiltinModules.h"
 #include "Runtime.h"
 #include "TraceLog.h"
+#include "napi/NapiModules.h"
 #include "ada/ada.h"
 #include "ns/AppFiles.h"
 #include "ns/IsolateState.h"
@@ -40,7 +41,6 @@
 #include "ns/Platform.h"
 #include "ns/RuntimeAccess.h"
 #include "ns/Thread.h"
-#include "ns/loader/Transitional.h"
 
 namespace {
 
@@ -96,6 +96,11 @@ void InitLoaderConfig(std::string appRoot, std::string codeCacheDir,
             config.legacyOrigins = true;
         }
         config.virtualFileRoots = {"/app", "/android_asset/app"};
+        config.globalModuleRoots = {config.appRoot + "/tns_modules",
+                                    config.appRoot + "/tns_modules/tns-core-modules"};
+        config.nativeLibraryScheme = "system_lib://";
+        config.nativeAddonExtensions = {".so"};
+        config.commonJsThisHasExtends = true;
         config.isDebug = IsDebuggable();
         config.codeCacheEnabled = Constants::V8_CACHE_COMPILED_CODE && !config.isDebug;
         config.codeCacheDir = std::move(codeCacheDir);
@@ -272,21 +277,123 @@ v8::MaybeLocal<v8::Module> BuiltinModule(v8::Local<v8::Context> context,
     return v8::MaybeLocal<v8::Module>();
 }
 
-v8::MaybeLocal<v8::Value> RequireFileForImport(v8::Local<v8::Context> context,
-                                               const std::string& path) {
-    v8::Isolate* isolate = v8::Isolate::GetCurrent();
-    tns::Runtime* runtime = tns::Runtime::TryGetRuntime(isolate);
-    tns::ModuleInternal* modules = runtime != nullptr ? runtime->GetModuleInternal() : nullptr;
-    if (modules == nullptr) {
-        isolate->ThrowException(v8::Exception::Error(tns::ArgConverter::ConvertToV8String(
-            isolate, "Cannot load " + path + ": this isolate has no module loader")));
-        return v8::MaybeLocal<v8::Value>();
-    }
-    return modules->RequireFileForImport(context, path);
+namespace {
+
+void CallNsMain(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    auto nsMain = reinterpret_cast<v8::FunctionCallback>(
+        info.Data().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault));
+    nsMain(info);
 }
 
-bool InstallCreateRequireBinding(v8::Local<v8::Context> context, v8::Local<v8::Object> binding) {
-    return tns::ModuleInternal::InstallCreateRequireBinding(context, binding);
+v8::MaybeLocal<v8::Value> ThrowAddonError(v8::Isolate* isolate, const std::string& message) {
+    isolate->ThrowException(
+        v8::Exception::Error(tns::ArgConverter::ConvertToV8String(isolate, message)));
+    return v8::MaybeLocal<v8::Value>();
+}
+
+// A `.so` file, or a library named after nativeLibraryScheme, which dlopen
+// looks up on the system library path.
+v8::MaybeLocal<v8::Value> LoadNativeLibrary(v8::Local<v8::Context> context,
+                                            const std::string& path,
+                                            v8::Local<v8::Object> module) {
+    v8::Isolate* isolate = v8::Isolate::GetCurrent();
+
+    // Registrations from libraries this loader did not dlopen (statically
+    // linked addons whose constructors ran at app start) must not be
+    // attributed to the library loaded here.
+    tns::NapiModules::ClaimPendingModule();
+
+    void* handle = dlopen(path.c_str(), RTLD_LAZY);
+    if (handle == nullptr) {
+        const char* error = dlerror();
+        return ThrowAddonError(isolate, error != nullptr ? error : "dlopen failed for " + path);
+    }
+
+    // A library whose constructors registered a Node-API module is a Node-API
+    // addon, whose exports come from the addon registry (Node's dlopen
+    // consumes `modpending` the same way). One carrying the NAPI_MODULE /
+    // node-addon-api registration symbol instead is initialized through it,
+    // which is also what a second dlopen of a loaded addon takes, since
+    // constructors run on the first load only. NSMain is the protocol of
+    // plain native modules.
+    const std::string napiModuleName = tns::NapiModules::ClaimPendingModule();
+    void* napiInitSymbol =
+        napiModuleName.empty() ? dlsym(handle, "napi_register_module_v1") : nullptr;
+    if (!napiModuleName.empty() || napiInitSymbol != nullptr) {
+        v8::Local<v8::Object> exports;
+        const bool initialized =
+            napiModuleName.empty()
+                ? tns::NapiModules::InitAddonFromSymbol(context, napiInitSymbol, path)
+                      .ToLocal(&exports)
+                : tns::NapiModules::GetExports(context, napiModuleName).ToLocal(&exports);
+        return initialized ? v8::MaybeLocal<v8::Value>(exports) : v8::MaybeLocal<v8::Value>();
+    }
+
+    void* nsMain = dlsym(handle, "NSMain");
+    if (nsMain == nullptr) {
+        return ThrowAddonError(isolate, "Cannot find 'NSMain' in " + path);
+    }
+    v8::Local<v8::Function> main;
+    if (!v8::Function::New(context, CallNsMain,
+                           v8::External::New(isolate, nsMain, v8::kExternalPointerTypeTagDefault))
+             .ToLocal(&main)) {
+        return v8::MaybeLocal<v8::Value>();
+    }
+
+    auto key = [isolate](const char* name) {
+        return tns::ArgConverter::ConvertToV8String(isolate, name);
+    };
+    v8::Local<v8::Value> exports;
+    v8::Local<v8::Value> require;
+    v8::Local<v8::Value> extendsFunction;
+    if (!module->Get(context, key("exports")).ToLocal(&exports) ||
+        !module->Get(context, key("require")).ToLocal(&require) ||
+        !context->Global()->Get(context, key("__extends")).ToLocal(&extendsFunction)) {
+        return v8::MaybeLocal<v8::Value>();
+    }
+    const size_t lastSlash = path.find_last_of('/');
+    const std::string dir = lastSlash == std::string::npos ? "."
+                            : lastSlash == 0                ? "/"
+                                                            : path.substr(0, lastSlash);
+    v8::Local<v8::Object> receiver = v8::Object::New(isolate);
+    if (receiver->Set(context, key("__extends"), extendsFunction).IsNothing()) {
+        return v8::MaybeLocal<v8::Value>();
+    }
+    // NSMain reads its arguments by index, in this order, not Node's.
+    v8::Local<v8::Value> args[] = {module, exports, require,
+                                   tns::ArgConverter::ConvertToV8String(isolate, path),
+                                   tns::ArgConverter::ConvertToV8String(isolate, dir)};
+    if (main->Call(context, receiver, 5, args).IsEmpty()) {
+        return v8::MaybeLocal<v8::Value>();
+    }
+    return module->Get(context, key("exports"));
+}
+
+}  // namespace
+
+std::optional<v8::MaybeLocal<v8::Value>> RequireNativeAddon(v8::Local<v8::Context> context,
+                                                            const std::string& request,
+                                                            v8::Local<v8::Object> module) {
+    v8::Isolate* isolate = v8::Isolate::GetCurrent();
+    try {
+        if (!module.IsEmpty()) {
+            return LoadNativeLibrary(context, request, module);
+        }
+        if (!tns::NapiModules::IsRegistered(request)) {
+            return std::nullopt;
+        }
+        v8::Local<v8::Object> exports;
+        if (tns::NapiModules::GetExports(context, request).ToLocal(&exports)) {
+            return v8::MaybeLocal<v8::Value>(exports);
+        }
+    } catch (tns::NativeScriptException& e) {
+        e.ReThrowToV8();
+    } catch (JsError& e) {
+        e.ThrowToV8(isolate);
+    } catch (Terminated& e) {
+        e.ThrowToV8(isolate);
+    }
+    return v8::MaybeLocal<v8::Value>();
 }
 
 IsolateStateBag* StateBag(v8::Isolate* isolate) {

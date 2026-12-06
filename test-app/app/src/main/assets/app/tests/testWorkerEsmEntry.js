@@ -1,9 +1,9 @@
 // A local ES module worker entry is evaluated without a pump: one whose
 // top-level await is still running comes back pending, finishes from the
 // worker's own event loop, and the worker's message queue enables when it
-// settles. A worker specifier is resolved through Java resolvePath whatever route the
-// entry ends up taking, so app-root-absolute, relative and extension-less
-// paths all reach an `.mjs` entry.
+// settles. A worker specifier is resolved as require() resolves it whatever
+// route the entry ends up taking, so app-root-absolute, relative and
+// extension-less paths all reach an `.mjs` entry.
 describe("worker ES module entries", function () {
     var originalTimeout;
 

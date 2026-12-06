@@ -306,17 +306,13 @@ describe("Tests exception handling ", function () {
 	});
 
 	it("should successfully catch syntax errors", function () {
-	    var exceptionCaught = false;
-	    var errMsg;
+	    var error;
 	    try {
 	        require("./syntaxErrors.js");
 	    } catch (e) {
-	        exceptionCaught = true;
-	        errMsg = e.fullMessage;
+	        error = e;
 	    }
-	    expect(exceptionCaught).toBe(true);
-	    expect(errMsg).toContain("Cannot compile /data/data/com.tns.testapplication/files/app/tests/syntaxErrors.js");
-	    expect(errMsg).toContain("SyntaxError: Unexpected token 'class'");
-	    expect(errMsg).toContain("File: (file:///data/data/com.tns.testapplication/files/app/tests/syntaxErrors.js:3:4)");
+	    expect(error instanceof SyntaxError).toBe(true);
+	    expect(error.message).toBe("Unexpected token 'class'");
 	});
 });

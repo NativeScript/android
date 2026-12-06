@@ -872,7 +872,7 @@ public class Runtime {
             }
 
             try {
-                Module.init(logger, rootDir, appDir);
+                Module.init(appDir);
             } catch (IOException ex) {
                 throw new RuntimeException("Fail to initialize Require class", ex);
             }
@@ -924,9 +924,8 @@ public class Runtime {
     public void run() throws NativeScriptException {
         ManualInstrumentation.Frame frame = ManualInstrumentation.start("Runtime.run");
         try {
-            String mainModule = Module.bootstrapApp();
             // Returns once the entry and everything it loads have settled.
-            runMainModule(getRuntimeId(), Module.resolveEntryPath(new File(mainModule).getPath()));
+            runMainModule(getRuntimeId(), Module.bootstrapApp());
         } finally {
             frame.close();
         }

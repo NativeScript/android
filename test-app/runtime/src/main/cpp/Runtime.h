@@ -249,7 +249,6 @@ class Runtime {
          */
         void RunMainModule(const std::string& filePath);
         void RunModule(JNIEnv* _env, jobject obj, jstring scriptFile);
-        void RunModule(const char *moduleName);
         // An ES module entry's evaluation promise while its top-level await runs.
         v8::MaybeLocal<v8::Promise> RunWorker(const std::string& filePath);
         jobject RunScript(JNIEnv* _env, jobject obj, jstring scriptFile);
@@ -321,10 +320,6 @@ class Runtime {
          * requires through it, so the require it hands out is the very one the
          * loader builds for every module.
          */
-        ModuleInternal* GetModuleInternal() {
-            return &m_module;
-        }
-
         /*
          * Milliseconds since this runtime's time origin, on the monotonic
          * clock. Not inline: v8::Platform is only forward-declared through
