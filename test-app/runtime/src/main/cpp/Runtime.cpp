@@ -344,12 +344,19 @@ void Runtime::RunMainModule(const std::string& filePath) {
   // Null hand-off: boot holds this thread until the entry has settled and the
   // isolate has no graph walk left, so Java's run() returns to a finished boot.
   const nativescript::common::loader::BootOptions options;
+  nativescript::common::loader::BootOutcome outcome;
   if (nativescript::common::loader::IsEsModuleEntry(filePath)) {
-    nativescript::common::loader::RunMainEntry(context, filePath, options);
-    return;
+    outcome = nativescript::common::loader::RunMainEntry(context, filePath, options).outcome;
+  } else {
+    m_module.Load(context, filePath);
+    outcome = nativescript::common::loader::HoldBoot(context, options);
   }
-  m_module.Load(context, filePath);
-  nativescript::common::loader::HoldBoot(context, options);
+  // Only a hand-off predicate ends the hold early, and none is passed: an
+  // entry still pending here would have nothing to report its failure.
+  if (outcome == nativescript::common::loader::BootOutcome::kHandedOff) {
+    throw NativeScriptException("The main entry module '" + filePath +
+                                "' was handed off before it settled");
+  }
 }
 
 void Runtime::RunModule(JNIEnv* _env, jobject obj, jstring scriptFile) {
