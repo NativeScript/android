@@ -199,7 +199,7 @@ ObjectManager* Runtime::GetObjectManager(v8::Isolate* isolate) {
 void Runtime::Init(JNIEnv* _env, jobject obj, int runtimeId, jstring filesPath,
                    jstring nativeLibDir, jboolean verboseLoggingEnabled,
                    jboolean isDebuggable, jstring packageName,
-                   const StartupOptions& options, jstring callingDir,
+                   const StartupOptions& options,
                    int maxLogcatObjectSize, bool forceLog) {
   JEnv env(_env);
 
@@ -209,7 +209,7 @@ void Runtime::Init(JNIEnv* _env, jobject obj, int runtimeId, jstring filesPath,
 
   try {
     runtime->Init(env, filesPath, nativeLibDir, enableLog, isDebuggable,
-                  packageName, options, callingDir, maxLogcatObjectSize, forceLog);
+                  packageName, options, maxLogcatObjectSize, forceLog);
   } catch (...) {
     // The Java side rolls back its own state and rethrows; without this the
     // native half of a failed bootstrap would stay allocated and registered.
@@ -221,13 +221,12 @@ void Runtime::Init(JNIEnv* _env, jobject obj, int runtimeId, jstring filesPath,
 void Runtime::Init(JNIEnv* env, jstring filesPath, jstring nativeLibDir,
                    bool verboseLoggingEnabled, bool isDebuggable,
                    jstring packageName, const StartupOptions& options,
-                   jstring callingDir, int maxLogcatObjectSize, bool forceLog) {
+                   int maxLogcatObjectSize, bool forceLog) {
   LogEnabled = verboseLoggingEnabled;
 
   auto filesRoot = ArgConverter::jstringToString(filesPath);
   auto nativeLibDirStr = ArgConverter::jstringToString(nativeLibDir);
   auto packageNameStr = ArgConverter::jstringToString(packageName);
-  auto callingDirStr = ArgConverter::jstringToString(callingDir);
 
   // Runs on this runtime's own thread, for the main runtime and for workers
   // alike, so the calling thread is the one the breadcrumb should name.
@@ -255,7 +254,7 @@ void Runtime::Init(JNIEnv* env, jstring filesPath, jstring nativeLibDir,
   NativeScriptException::Init();
   try {
     m_isolate = PrepareV8Runtime(
-        filesRoot, nativeLibDirStr, packageNameStr, isDebuggable, callingDirStr,
+        filesRoot, nativeLibDirStr, packageNameStr, isDebuggable,
         profilerOutputDirStr, maxLogcatObjectSize, forceLog);
   } catch (NativeScriptException& e) {
     // The isolate is about to go away and this exception outlives it, so it
@@ -859,7 +858,6 @@ void Runtime::UnwindFailedInit() {
 Isolate* Runtime::PrepareV8Runtime(const string& filesPath,
                                    const string& nativeLibDir,
                                    const string& packageName, bool isDebuggable,
-                                   const string& callingDir,
                                    const string& profilerOutputDir,
                                    const int maxLogcatObjectSize,
                                    const bool forceLog) {

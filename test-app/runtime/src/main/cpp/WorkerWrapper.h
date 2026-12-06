@@ -62,7 +62,7 @@ struct IsolateGate {
 class WorkerWrapper : public std::enable_shared_from_this<WorkerWrapper> {
 public:
     WorkerWrapper(v8::Isolate* parentIsolate, int workerId, std::string workerPath,
-                  std::string callingDir, int priority, IsolateLimits limits,
+                  int priority, IsolateLimits limits,
                   v8::Local<v8::Object> workerObject);
 
     int WorkerId() const { return workerId_; }
@@ -224,7 +224,6 @@ private:
     // the parent's thread: the worker has its own module registry and working
     // directory, so nothing on this side can redo a relative resolution.
     const std::string workerPath_;
-    const std::string callingDir_;
     const std::string threadName_;
     const int priority_;
     const IsolateLimits limits_;

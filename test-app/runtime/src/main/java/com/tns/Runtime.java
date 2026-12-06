@@ -40,7 +40,7 @@ public class Runtime {
     private native void initNativeScript(int runtimeId, String filesPath, String nativeLibDir, boolean verboseLoggingEnabled, boolean isDebuggable, String packageName,
                                          String v8Flags, boolean codeCache, String codeCacheDir, String profilerOutputDir, boolean discardUncaughtJsExceptions, String uncaughtErrorPolicy,
                                          String wrapperLifetimeMode, String wrapperLifetimeScope, boolean multithreadedJavascript,
-                                         boolean enforceImportAttributes, boolean appSchemeOrigins, String callingDir, int maxLogcatObjectSize, boolean forceLog);
+                                         boolean enforceImportAttributes, boolean appSchemeOrigins, int maxLogcatObjectSize, boolean forceLog);
 
     private native void runMainModule(int runtimeId, String filePath) throws NativeScriptException;
 
@@ -765,11 +765,11 @@ public class Runtime {
         Should only be called after the static configuration has been initialized.
      */
     @RuntimeCallable
-    public static int initWorkerRuntime(int workerId, String callingJsDir) {
+    public static int initWorkerRuntime(int workerId) {
         Looper.prepare();
 
         WorkThreadScheduler workThreadScheduler = new WorkThreadScheduler(new Handler(Looper.myLooper()));
-        DynamicConfiguration dynamicConfiguration = new DynamicConfiguration(workerId, workThreadScheduler, null, callingJsDir);
+        DynamicConfiguration dynamicConfiguration = new DynamicConfiguration(workerId, workThreadScheduler, null);
 
         if (staticConfiguration.logger.isEnabled()) {
             staticConfiguration.logger.write("Worker (id=" + workerId + ")'s Runtime is initializing!");
@@ -852,10 +852,10 @@ public class Runtime {
     }
 
     public void init() {
-        init(config.logger, config.appName, config.nativeLibDir, config.rootDir, config.appDir, config.codeCacheDir, config.classLoader, config.dexDir, config.dexThumb, config.appConfig, dynamicConfig.callingJsDir, config.isDebuggable);
+        init(config.logger, config.appName, config.nativeLibDir, config.rootDir, config.appDir, config.codeCacheDir, config.classLoader, config.dexDir, config.dexThumb, config.appConfig, config.isDebuggable);
     }
 
-    private void init(Logger logger, String appName, String nativeLibDir, File rootDir, File appDir, File codeCacheDir, ClassLoader classLoader, File dexDir, String dexThumb, AppConfig appConfig, String callingJsDir, boolean isDebuggable) throws RuntimeException {
+    private void init(Logger logger, String appName, String nativeLibDir, File rootDir, File appDir, File codeCacheDir, ClassLoader classLoader, File dexDir, String dexThumb, AppConfig appConfig, boolean isDebuggable) throws RuntimeException {
         if (initialized) {
             throw new RuntimeException("NativeScriptApplication already initialized");
         }
@@ -889,7 +889,7 @@ public class Runtime {
                     appConfig.getProfilerOutputDir(),
                     appConfig.getDiscardUncaughtJsExceptions(), appConfig.getUncaughtErrorPolicy(),
                     appConfig.getWrapperLifetimeMode(), appConfig.getWrapperLifetimeScope(), multithreadedJavascript,
-                    appConfig.getEnforceImportAttributes(), appConfig.getAppSchemeOrigins(), callingJsDir, appConfig.getMaxLogcatObjectSize(), forceConsoleLog);
+                    appConfig.getEnforceImportAttributes(), appConfig.getAppSchemeOrigins(), appConfig.getMaxLogcatObjectSize(), forceConsoleLog);
 
             if (logger.isEnabled()) {
                 Date d = new Date();

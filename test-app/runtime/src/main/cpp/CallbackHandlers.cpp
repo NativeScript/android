@@ -1825,9 +1825,6 @@ void CallbackHandlers::NewThreadCallback(const v8::FunctionCallbackInfo<v8::Valu
             }
             entryPath = resolution.path;
         }
-        const std::string& currentDir =
-                callerDir.empty() ? nativescript::common::loader::LoaderConfigFor(isolate).appRoot
-                                  : callerDir;
 
         auto workerId = WorkerWrapper::NextWorkerId();
         V8SetPrivateValue(isolate, thiz, ArgConverter::ConvertToV8String(isolate, "workerId"),
@@ -1837,7 +1834,7 @@ void CallbackHandlers::NewThreadCallback(const v8::FunctionCallbackInfo<v8::Valu
         // here on the main thread where class loading is safe.
         WorkerWrapper::EnsureJniCached();
 
-        auto wrapper = std::make_shared<WorkerWrapper>(isolate, workerId, entryPath, currentDir,
+        auto wrapper = std::make_shared<WorkerWrapper>(isolate, workerId, entryPath,
                                                        priority, std::move(resourceLimits), thiz);
         WorkerWrapper::Insert(workerId, wrapper);
 

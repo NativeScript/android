@@ -172,7 +172,7 @@ void ReportEntryRejection(Isolate* isolate, Local<Value> reason,
 }  // namespace
 
 WorkerWrapper::WorkerWrapper(Isolate* parentIsolate, int workerId, std::string workerPath,
-                             std::string callingDir, int priority, IsolateLimits limits,
+                             int priority, IsolateLimits limits,
                              Local<Object> workerObject)
         : parentIsolate_(parentIsolate),
           // runs on the parent's thread, where the parent runtime is alive
@@ -181,7 +181,6 @@ WorkerWrapper::WorkerWrapper(Isolate* parentIsolate, int workerId, std::string w
           runtime_(nullptr),
           workerId_(workerId),
           workerPath_(std::move(workerPath)),
-          callingDir_(std::move(callingDir)),
           // workerPath_ (not workerPath) - the parameter was just moved from
           threadName_("W" + std::to_string(workerId) + ": " + workerPath_),
           priority_(priority),
@@ -569,7 +568,6 @@ void WorkerWrapper::BackgroundLooper(std::shared_ptr<WorkerWrapper> self) {
             // Prepares the Java Looper for this thread and creates the
             // per-worker com.tns.Runtime (which creates the worker isolate on
             // this thread via initNativeScript -> PrepareV8Runtime).
-            JniLocalRef callingDir(env.NewStringUTF(callingDir_.c_str()));
             // The isolate is created on this thread inside the call below,
             // which has no parameter to carry any of this; the thread-local
             // slot is the channel. The near-heap-limit callback is armed for
@@ -579,7 +577,7 @@ void WorkerWrapper::BackgroundLooper(std::shared_ptr<WorkerWrapper> self) {
             Runtime::SetPendingIsolateSetup({limits_, WorkerWrapper::OnNearHeapLimit, this,
                                              std::move(inheritedLoaderConfig_)});
             runtimeId = env.CallStaticIntMethod(RUNTIME_CLASS, INIT_WORKER_RUNTIME_METHOD_ID,
-                                                workerId_, (jstring) callingDir);
+                                                workerId_);
             runtime_ = Runtime::GetRuntime(runtimeId);
             CrashBreadcrumbs::SetWorkerScript(runtimeId, workerPath_.c_str());
 
@@ -955,7 +953,7 @@ void WorkerWrapper::EnsureJniCached() {
     RUNTIME_CLASS = env.FindClass("com/tns/Runtime");
     NS_CHECK(RUNTIME_CLASS != nullptr);
     INIT_WORKER_RUNTIME_METHOD_ID =
-            env.GetStaticMethodID(RUNTIME_CLASS, "initWorkerRuntime", "(ILjava/lang/String;)I");
+            env.GetStaticMethodID(RUNTIME_CLASS, "initWorkerRuntime", "(I)I");
     RUN_WORKER_LOOP_METHOD_ID = env.GetStaticMethodID(RUNTIME_CLASS, "runWorkerLoop", "()V");
     DETACH_WORKER_RUNTIME_METHOD_ID =
             env.GetStaticMethodID(RUNTIME_CLASS, "detachWorkerRuntime", "(I)V");
