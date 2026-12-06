@@ -416,6 +416,24 @@ describe("createRequire", function () {
                 done();
             });
         });
+
+        // The Context names the data directory /data/user/<id>/<pkg>; the app
+        // root is spelled under its canonical /data/data/<pkg>.
+        it("keys a file reached through the data directory's other spelling as one module", function () {
+            var dataDir = String(com.tns.NativeScriptApplication.getInstance().getApplicationInfo().dataDir);
+            var canonical = String(new java.io.File(dataDir).getCanonicalPath());
+            if (dataDir === canonical || fixtureDir.indexOf(canonical + "/") !== 0) {
+                pending("the data directory has one spelling on this device");
+                return;
+            }
+            var aliasDir = dataDir + fixtureDir.substr(canonical.length);
+            var req = nsModule.createRequire(fixtureDir + "/anything.js");
+
+            var viaAlias = req(aliasDir + "/target.js");
+
+            expect(viaAlias).toBe(req(fixtureDir + "/target.js"));
+            expect(req.resolve(aliasDir + "/target.js")).toBe(fixtureDir + "/target.js");
+        });
     });
 });
 
