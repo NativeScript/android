@@ -40,7 +40,7 @@ public class Runtime {
     private native void initNativeScript(int runtimeId, String filesPath, String nativeLibDir, boolean verboseLoggingEnabled, boolean isDebuggable, String packageName,
                                          String v8Flags, boolean codeCache, String codeCacheDir, String profilerOutputDir, boolean discardUncaughtJsExceptions, String uncaughtErrorPolicy,
                                          String wrapperLifetimeMode, String wrapperLifetimeScope, boolean multithreadedJavascript,
-                                         boolean enforceImportAttributes, boolean appSchemeOrigins, int maxLogcatObjectSize, boolean forceLog);
+                                         boolean enforceImportAttributes, boolean appSchemeOrigins, String[] appRootAliases, int maxLogcatObjectSize, boolean forceLog);
 
     private native void runMainModule(int runtimeId, String filePath) throws NativeScriptException;
 
@@ -889,7 +889,7 @@ public class Runtime {
                     appConfig.getProfilerOutputDir(),
                     appConfig.getDiscardUncaughtJsExceptions(), appConfig.getUncaughtErrorPolicy(),
                     appConfig.getWrapperLifetimeMode(), appConfig.getWrapperLifetimeScope(), multithreadedJavascript,
-                    appConfig.getEnforceImportAttributes(), appConfig.getAppSchemeOrigins(), appConfig.getMaxLogcatObjectSize(), forceConsoleLog);
+                    appConfig.getEnforceImportAttributes(), appConfig.getAppSchemeOrigins(), appRootAliases(rootDir), appConfig.getMaxLogcatObjectSize(), forceConsoleLog);
 
             if (logger.isEnabled()) {
                 Date d = new Date();
@@ -904,6 +904,21 @@ public class Runtime {
             initialized = true;
         } finally {
             frame.close();
+        }
+    }
+
+    /**
+     * The data directory's spelling as the Context names it (/data/user/0/<pkg>)
+     * paired with its canonical one (/data/data/<pkg>), which the app root is
+     * spelled under; empty when the two are the same.
+     */
+    private static String[] appRootAliases(File dataDir) {
+        try {
+            String alias = dataDir.getAbsolutePath();
+            String spelling = dataDir.getCanonicalPath();
+            return alias.equals(spelling) ? new String[0] : new String[] {alias, spelling};
+        } catch (IOException e) {
+            return new String[0];
         }
     }
 

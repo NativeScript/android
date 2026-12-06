@@ -86,11 +86,14 @@ bool ReadExactly(int fd, size_t size, std::string& out) {
 namespace tns {
 
 void InitLoaderConfig(std::string appRoot, std::string codeCacheDir,
-                      bool enforceImportAttributes, bool appSchemeOrigins) {
+                      bool enforceImportAttributes, bool appSchemeOrigins,
+                      std::vector<std::pair<std::string, std::string>> appRootAliases) {
     static std::once_flag once;
-    std::call_once(once, [&appRoot, &codeCacheDir, enforceImportAttributes, appSchemeOrigins] {
+    std::call_once(once, [&appRoot, &codeCacheDir, enforceImportAttributes, appSchemeOrigins,
+                          &appRootAliases] {
         nativescript::common::LoaderConfig config;
         config.appRoot = std::move(appRoot);
+        config.appRootAliases = std::move(appRootAliases);
         if (!appSchemeOrigins) {
             config.appRootOrigin = "file://" + config.appRoot;
             config.legacyOrigins = true;

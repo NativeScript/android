@@ -5,6 +5,7 @@
 #include "NativeScriptException.h"
 #include "CallbackHandlers.h"
 #include "ArgConverter.h"
+#include "JniLocalRef.h"
 #include "MetadataNode.h"
 #include "ExactUtf8.h"
 #include "HttpLoader.h"
@@ -117,7 +118,7 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_setManualInstrumentationModeLegac
     setManualInstrumentationModeFast_impl(_env, clazz, mode);
 }
 
-extern "C" JNIEXPORT void Java_com_tns_Runtime_initNativeScript(JNIEnv* _env, jobject obj, jint runtimeId, jstring filesPath, jstring nativeLibDir, jboolean verboseLoggingEnabled, jboolean isDebuggable, jstring packageName, jstring v8Flags, jboolean codeCache, jstring codeCacheDir, jstring profilerOutputDir, jboolean discardUncaughtJsExceptions, jstring uncaughtErrorPolicy, jstring wrapperLifetimeMode, jstring wrapperLifetimeScope, jboolean multithreadedJavascript, jboolean enforceImportAttributes, jboolean appSchemeOrigins, jint maxLogcatObjectSize, jboolean forceLog) {
+extern "C" JNIEXPORT void Java_com_tns_Runtime_initNativeScript(JNIEnv* _env, jobject obj, jint runtimeId, jstring filesPath, jstring nativeLibDir, jboolean verboseLoggingEnabled, jboolean isDebuggable, jstring packageName, jstring v8Flags, jboolean codeCache, jstring codeCacheDir, jstring profilerOutputDir, jboolean discardUncaughtJsExceptions, jstring uncaughtErrorPolicy, jstring wrapperLifetimeMode, jstring wrapperLifetimeScope, jboolean multithreadedJavascript, jboolean enforceImportAttributes, jboolean appSchemeOrigins, jobjectArray appRootAliases, jint maxLogcatObjectSize, jboolean forceLog) {
     JEnv::EntryScope envScope(_env);
     try {
         Runtime::StartupOptions options{
@@ -132,6 +133,13 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_initNativeScript(JNIEnv* _env, jo
             multithreadedJavascript == JNI_TRUE,
             enforceImportAttributes == JNI_TRUE,
             appSchemeOrigins == JNI_TRUE};
+        const jsize aliasStrings = appRootAliases != nullptr ? _env->GetArrayLength(appRootAliases) : 0;
+        for (jsize i = 0; i + 1 < aliasStrings; i += 2) {
+            JniLocalRef alias(_env->GetObjectArrayElement(appRootAliases, i));
+            JniLocalRef spelling(_env->GetObjectArrayElement(appRootAliases, i + 1));
+            options.appRootAliases.emplace_back(ArgConverter::jstringToString((jstring) alias),
+                                                ArgConverter::jstringToString((jstring) spelling));
+        }
         Runtime::Init(_env, obj, runtimeId, filesPath, nativeLibDir, verboseLoggingEnabled, isDebuggable, packageName, options, maxLogcatObjectSize, forceLog);
     } catch (NativeScriptException& e) {
         e.ReThrowToJava();

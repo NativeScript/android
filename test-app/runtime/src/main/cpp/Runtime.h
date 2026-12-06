@@ -171,6 +171,8 @@ class Runtime {
             bool multithreadedJavascript;
             bool enforceImportAttributes;
             bool appSchemeOrigins;
+            // LoaderConfig::appRootAliases.
+            std::vector<std::pair<std::string, std::string>> appRootAliases;
         };
 
         static void Init(JNIEnv* _env, jobject obj, int runtimeId, jstring filesPath, jstring nativeLibsDir, jboolean verboseLoggingEnabled, jboolean isDebuggable, jstring packageName, const StartupOptions& options, int maxLogcatObjectSize,
