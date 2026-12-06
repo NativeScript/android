@@ -52,4 +52,35 @@ describe("Worker entry names", function () {
         };
         worker.postMessage("app-root");
     });
+
+    it("runs a ~name entry from the app root", function (done) {
+        var worker = new Worker("~tests/eventLoopEchoWorker.js");
+        worker.onmessage = function (msg) {
+            expect(msg.data).toBe("tilde");
+            worker.terminate();
+            done();
+        };
+        worker.onerror = function (e) {
+            expect("worker error: " + e.message).toBe("no error");
+            worker.terminate();
+            done();
+        };
+        worker.postMessage("tilde");
+    });
+
+    it("reports a JSON entry as not a JavaScript module", function (done) {
+        var worker = new Worker("~/tests/package.json");
+        worker.onmessage = function (msg) {
+            expect("worker message: " + msg.data).toBe("no message");
+            worker.terminate();
+            done();
+        };
+        // Returns true so the error is not re-reported on the main global scope.
+        worker.onerror = function (e) {
+            expect(e.message).toContain("Cannot run " + __dirname + "/package.json as an entry: it is not a JavaScript module");
+            worker.terminate();
+            done();
+            return true;
+        };
+    });
 });
