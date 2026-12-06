@@ -347,6 +347,73 @@ describe("createRequire", function () {
             expect(messageOf(function () { req("./tla-foreground-task.mjs"); }))
                 .toContain("the module graph contains top-level await");
         });
+
+        it("waits for a module whose top-level await is still running", function (done) {
+            import("~/esm/createrequire/tla-still-running.mjs").catch(function () {});
+
+            function whenStarted() {
+                if (!globalThis.__nsTlaStillRunningStarted) {
+                    __ns__setTimeout(whenStarted, 5);
+                    return;
+                }
+                onFreshTask(function () {
+                    var req = nsModule.createPumpingRequire(fixtureDir + "/anything.js",
+                                                            { pumpRunLoop: true });
+                    var result = "";
+                    try {
+                        result = String(req("./tla-still-running.mjs").value);
+                    } catch (e) {
+                        result = "threw: " + ((e && e.message) || e);
+                    }
+                    expect(result).toBe("settled");
+                    done();
+                });
+            }
+            whenStarted();
+        });
+
+        it("throws ERR_REQUIRE_CYCLE_MODULE for a module still evaluating up the stack",
+           function (done) {
+            import("~/esm/createrequire/cycle-root.mjs").then(function (ns) {
+                expect(ns.outcome).toContain("ERR_REQUIRE_CYCLE_MODULE: Cannot require() ES Module ");
+                expect(ns.outcome).toContain("cycle-root.mjs in a cycle.");
+                done();
+            }).catch(function (e) {
+                expect("rejected: " + String((e && e.message) || e)).toBe("resolved");
+                done();
+            });
+        });
+    });
+
+    describe("module identity", function () {
+        function evaluations() {
+            return globalThis.__nsIdentityEvaluations || {};
+        }
+
+        it("shares one module between import() and a later require()", function (done) {
+            import("~/esm/createrequire/identity-import-first.mjs").then(function (ns) {
+                var req = nsModule.createRequire(fixtureDir + "/anything.js");
+                expect(req("./identity-import-first.mjs").token).toBe(ns.token);
+                expect(evaluations().importFirst).toBe(1);
+                done();
+            }).catch(function (e) {
+                expect("rejected: " + String((e && e.message) || e)).toBe("resolved");
+                done();
+            });
+        });
+
+        it("shares one module between require() and a later import()", function (done) {
+            var req = nsModule.createRequire(fixtureDir + "/anything.js");
+            var required = req("./identity-require-first.mjs");
+            import("~/esm/createrequire/identity-require-first.mjs").then(function (ns) {
+                expect(ns.token).toBe(required.token);
+                expect(evaluations().requireFirst).toBe(1);
+                done();
+            }).catch(function (e) {
+                expect("rejected: " + String((e && e.message) || e)).toBe("resolved");
+                done();
+            });
+        });
     });
 });
 
