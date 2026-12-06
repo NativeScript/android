@@ -153,6 +153,8 @@ require('./tests/testEsmHttpLoader');
 require('./tests/testDynamicImport');
 // JSON modules: strict JSON.parse, and the SyntaxError they reject with
 require('./tests/testJsonModules');
+// import() of CommonJS files and of .js files with either syntax
+require('./tests/testImportCommonJs');
 // File modules large enough to load off the JS thread
 require('./tests/testFileModuleLoad');
 // Node-API addon surface
