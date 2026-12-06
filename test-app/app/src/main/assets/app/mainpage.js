@@ -36,6 +36,7 @@ require("./tests/testWorkerTerminateDuringRequireMint");
 require("./tests/testWorkerTerminateCaughtRequire");
 require("./tests/testWorkerTerminateAfterClose");
 require("./tests/testWorkerOptions");
+require("./tests/testWorkerEntryNames");
 require("./tests/testWorkerResourceLimits");
 require("./tests/testWorkerNestedConsole");
 require("./tests/testWorkerConcurrentStartup");

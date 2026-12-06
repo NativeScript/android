@@ -80,6 +80,19 @@ describe("Prebuilt classes of anonymous extends", function () {
         expect(generatedDexFiles(instance)).toEqual([]);
     });
 
+    it("names the classes of extends on the first line of a CommonJS file by the file's columns", function () {
+        var minified = require("./prebuiltExtendLineOneMinified");
+        var first = new minified.First();
+        var second = new minified.Second();
+
+        expect(first.toString()).toBe("first");
+        expect(second.toString()).toBe("second");
+        expect(String(first.getClass().getName())).toMatch(/_1_30_$/);
+        expect(String(second.getClass().getName())).toMatch(/_1_142_$/);
+        expect(generatedDexFiles(first)).toEqual([]);
+        expect(generatedDexFiles(second)).toEqual([]);
+    });
+
     it("loads the class of an extend on the first line of an ES module from the APK", function () {
         var LineOneObject = require("./prebuiltExtendLineOne.mjs").LineOneObject;
         var instance = new LineOneObject();
