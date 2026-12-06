@@ -242,9 +242,16 @@ class Runtime {
             return m_publishedConstructionClass;
         }
 
+        /*
+         * The app's main entry. Returns once it settled, or throws
+         * NativeScriptException, nativescript::common::JsError or
+         * nativescript::common::Terminated; the JNI boundary makes each fatal.
+         */
+        void RunMainModule(const std::string& filePath);
         void RunModule(JNIEnv* _env, jobject obj, jstring scriptFile);
         void RunModule(const char *moduleName);
-        void RunWorker(const std::string& filePath);
+        // An ES module entry's evaluation promise while its top-level await runs.
+        v8::MaybeLocal<v8::Promise> RunWorker(const std::string& filePath);
         jobject RunScript(JNIEnv* _env, jobject obj, jstring scriptFile);
         jobject CallJSMethodNative(JNIEnv* _env, jobject obj, jobject javaObject, jint javaObjectID, jstring methodName, jint methodNameId, jint retType, jboolean isConstructor, const JavaCallArgs& args, jlongArray primitiveResult);
         void CreateJSInstanceNative(JNIEnv* _env, jobject obj, jobject javaObject, jint javaObjectID, jstring className);

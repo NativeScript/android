@@ -42,6 +42,8 @@ public class Runtime {
                                          String wrapperLifetimeMode, String wrapperLifetimeScope, boolean multithreadedJavascript,
                                          boolean enforceImportAttributes, boolean appSchemeOrigins, String callingDir, int maxLogcatObjectSize, boolean forceLog);
 
+    private native void runMainModule(int runtimeId, String filePath) throws NativeScriptException;
+
     private native void runModule(int runtimeId, String filePath) throws NativeScriptException;
 
     private native Object runScript(int runtimeId, String filePath) throws NativeScriptException;
@@ -923,7 +925,8 @@ public class Runtime {
         ManualInstrumentation.Frame frame = ManualInstrumentation.start("Runtime.run");
         try {
             String mainModule = Module.bootstrapApp();
-            runModule(new File(mainModule));
+            // Returns once the entry and everything it loads have settled.
+            runMainModule(getRuntimeId(), Module.resolveEntryPath(new File(mainModule).getPath()));
         } finally {
             frame.close();
         }

@@ -200,7 +200,7 @@ public:
      * Looper::pollInner holds a Response& into its response vector across
      * each callback; a nested ALooper_pollOnce on the same looper clears and
      * reallocates that vector, so the outer poll resumes over freed memory. Any code that pumps the looper (module
-     * evaluation, the boot backstop, the fetch yield) must consult this and
+     * evaluation, the boot hold, the fetch yield) must consult this and
      * drain queues directly instead of polling when it is set.
      */
     bool IsInLooperCallback() const { return looperCallbackDepth_ > 0; }

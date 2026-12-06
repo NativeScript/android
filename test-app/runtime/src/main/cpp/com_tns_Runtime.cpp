@@ -219,8 +219,14 @@ void LogDropped(jint runtimeId, const std::string& what) {
 
 }  // namespace
 
-extern "C" JNIEXPORT void Java_com_tns_Runtime_runModule(JNIEnv* _env, jobject obj, jint runtimeId, jstring scriptFile) {
-    JEnv::EntryScope envScope(_env);
+namespace {
+
+// Runs `run` with the runtime's isolate locked and its context entered, and
+// turns what it throws into a Java NativeScriptException. A termination is
+// reported as `terminatedMessage`, or not at all when it is null.
+template <typename Run>
+void RunModuleCall(JNIEnv* env, jint runtimeId, const char* terminatedMessage, Run&& run) {
+    JEnv::EntryScope envScope(env);
     auto runtime = TryGetRuntime(runtimeId);
     if (runtime == nullptr) {
         return;
@@ -234,7 +240,7 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_runModule(JNIEnv* _env, jobject o
     v8::Context::Scope context_scope(context);
 
     try {
-        runtime->RunModule(_env, obj, scriptFile);
+        run(runtime);
     } catch (NativeScriptException& e) {
         e.ReThrowToJava();
     } catch (nativescript::common::JsError& e) {
@@ -245,7 +251,9 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_runModule(JNIEnv* _env, jobject o
             NativeScriptException(isolate, error, e.message()).ReThrowToJava();
         }
     } catch (nativescript::common::Terminated&) {
-        // A terminated boot has no outcome to report.
+        if (terminatedMessage != nullptr) {
+            NativeScriptException(std::string(terminatedMessage)).ReThrowToJava();
+        }
     } catch (std::exception e) {
         stringstream ss;
         ss << "Error: c++ exception: " << e.what() << endl;
@@ -255,6 +263,24 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_runModule(JNIEnv* _env, jobject o
         NativeScriptException nsEx(std::string("Error: c++ exception!"));
         nsEx.ReThrowToJava();
     }
+}
+
+}  // namespace
+
+// Every failure of the main entry is fatal, in every build: Java's run()
+// rethrows it out of Application.onCreate.
+extern "C" JNIEXPORT void Java_com_tns_Runtime_runMainModule(JNIEnv* _env, jobject obj, jint runtimeId, jstring scriptFile) {
+    RunModuleCall(_env, runtimeId, "The main entry module was terminated during boot",
+                  [scriptFile](tns::Runtime* runtime) {
+                      runtime->RunMainModule(ArgConverter::jstringToString(scriptFile));
+                  });
+}
+
+extern "C" JNIEXPORT void Java_com_tns_Runtime_runModule(JNIEnv* _env, jobject obj, jint runtimeId, jstring scriptFile) {
+    // A terminating isolate is being torn down; the load has nothing to report.
+    RunModuleCall(_env, runtimeId, nullptr, [_env, obj, scriptFile](tns::Runtime* runtime) {
+        runtime->RunModule(_env, obj, scriptFile);
+    });
 }
 
 extern "C" JNIEXPORT jobject Java_com_tns_Runtime_runScript(JNIEnv* _env, jobject obj, jint runtimeId, jstring scriptFile) {

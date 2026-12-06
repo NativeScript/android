@@ -20,6 +20,7 @@
 #include "Constants.h"
 #include "File.h"
 #include "HttpLoader.h"
+#include "ns/JsError.h"
 #include "ns/loader/ModuleIdentity.h"
 #include "Util.h"
 #include "Utils.h"
@@ -1237,11 +1238,12 @@ void JsV8InspectorClient::init() {
 
     createInspectorSession();
 
+    // A failure to register the inspector's modules must not fail init().
     try {
         this->registerModules();
     } catch (NativeScriptException& e) {
-        // we don't want to throw if registering modules failed.
-        // e.ReThrowToV8();
+    } catch (nativescript::common::JsError& e) {
+    } catch (nativescript::common::Terminated&) {
     }
 }
 

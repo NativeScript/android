@@ -37,10 +37,9 @@
 #include "NativeScriptPlatform.h"
 #include "RuntimeCommonPlatform.h"
 #include "ns/AppFiles.h"
-#include "ns/loader/GraphLoad.h"
+#include "ns/loader/Boot.h"
 #include "ns/loader/LoaderState.h"
 #include "ns/loader/ModuleImport.h"
-#include "ns/loader/ModuleRegistry.h"
 #include "RuntimeState.h"
 #include "napi/NapiEnv.h"
 #include "Performance.h"
@@ -339,105 +338,33 @@ void Runtime::Unlock() {
   UnlockAppFilesForLiveSync();
 }
 
-// The boot backstop: hold the launching thread until boot has actually
-// finished. Two independent things can leave it unfinished, and BOTH must hold
-// the pump — an in-flight module-graph load, and an entry whose own evaluation
-// promise is still pending (a top-level await parked on anything at all: a
-// nested import() doing its own async work, a native init that completes
-// later). Gating on graph work alone let the second case return to Java with
-// the entry half-evaluated.
-//
-// A settled entry simply exits the loop — a script-style app finishing
-// normally, Node-like. Only the two failures below are fatal, and both are
-// reported in every build.
-static void HoldBootBackstop(v8::Isolate* isolate, const std::string& entryPath) {
-  // The entry can already be rejected on the first poll: LoadESModule takes the
-  // registry-hit path for an already-evaluated module without re-entering
-  // EvaluateModuleGraph, so a re-run of a previously failed entry arrives here
-  // carrying its rejection.
-  std::string entryRejectionReason;
-  EntryEvaluationState entryState =
-          ModuleInternal::PollEntryEvaluation(isolate, entryPath, &entryRejectionReason);
-  bool entryPending = entryState == EntryEvaluationState::kPending;
-  bool entryRejected = entryState == EntryEvaluationState::kRejected;
-
-  if (!entryPending && !entryRejected && !nativescript::common::loader::HasPendingGraphWork()) {
+void Runtime::RunMainModule(const std::string& filePath) {
+  auto context = this->GetContext();
+  v8::Context::Scope contextScope(context);
+  // Null hand-off: boot holds this thread until the entry has settled and the
+  // isolate has no graph walk left, so Java's run() returns to a finished boot.
+  const nativescript::common::loader::BootOptions options;
+  if (nativescript::common::loader::IsEsModuleEntry(filePath)) {
+    nativescript::common::loader::RunMainEntry(context, filePath, options);
     return;
   }
-
-  const double deadlineSeconds = 2 * kModuleEvaluateDeadlineSeconds;
-  Runtime* runtime = Runtime::TryGetRuntime(isolate);
-  std::shared_ptr<EventLoop> eventLoop =
-          runtime != nullptr ? runtime->GetEventLoop() : nullptr;
-
-  if (!entryRejected && eventLoop != nullptr) {
-    // The backstop always takes the looper-equivalent drain — it stands where
-    // iOS pumps its runloop, and Java Handler messages cannot dispatch while
-    // this frame holds the launching thread — so an entry parked on a JS
-    // timer or a worker reply settles here.
-    const nativescript::common::PumpResult result = eventLoop->PumpUntil(
-            nativescript::common::DeadlineAfterSeconds(deadlineSeconds),
-            [&]() {
-              if (entryPending) {
-                // No reason here: stringifying it can run JS, which a pump's
-                // predicate must not.
-                EntryEvaluationState state =
-                        ModuleInternal::PollEntryEvaluation(isolate, entryPath, nullptr);
-                // Once it settles, stop probing for good.
-                entryPending = state == EntryEvaluationState::kPending;
-                entryRejected = state == EntryEvaluationState::kRejected;
-              }
-              return entryRejected ||
-                     (!entryPending && !nativescript::common::loader::HasPendingGraphWork());
-            },
-            nativescript::common::PumpMode::kPlatformWork);
-    if (result == nativescript::common::PumpResult::kTerminated && !entryRejected) {
-      // terminating isolate or stopped loop: no outcome to report, and no
-      // timeout to mislabel it with
-      return;
-    }
-    if (entryRejected) {
-      ModuleInternal::PollEntryEvaluation(isolate, entryPath, &entryRejectionReason);
-    }
-  }
-
-  // Evict before throwing: the entry would otherwise stay registered at
-  // kEvaluated with a failed capability, and the registry-hit path of a later
-  // RunModule on this isolate would never surface the failure again.
-  if (entryRejected) {
-    nativescript::common::loader::RemoveModuleFromRegistry(isolate, entryPath);
-    throw NativeScriptException(
-            "Fatal: the main entry module's evaluation rejected during boot: " +
-            entryRejectionReason);
-  }
-  if (entryPending) {
-    nativescript::common::loader::RemoveModuleFromRegistry(isolate, entryPath);
-    throw NativeScriptException("Fatal: the main entry module '" + entryPath +
-                                "' never settled within " +
-                                std::to_string(static_cast<int>(deadlineSeconds)) + "s");
-  }
+  m_module.Load(context, filePath);
+  nativescript::common::loader::HoldBoot(context, options);
 }
 
 void Runtime::RunModule(JNIEnv* _env, jobject obj, jstring scriptFile) {
   JEnv env(_env);
 
   string filePath = ArgConverter::jstringToString(scriptFile);
-  auto context = this->GetContext();
-  m_module.Load(context, filePath);
-  // Java resolves package.json's `main` before handing the path over, so the
-  // entry the backstop probes is the very one that was just evaluated.
-  HoldBootBackstop(m_isolate, filePath);
+  m_module.Load(this->GetContext(), filePath);
 }
 
 void Runtime::RunModule(const char* moduleName) {
-  auto context = this->GetContext();
-  m_module.Load(context, moduleName);
-  HoldBootBackstop(m_isolate, moduleName);
+  m_module.Load(this->GetContext(), moduleName);
 }
 
-void Runtime::RunWorker(const std::string& filePath) {
-  auto context = this->GetContext();
-  m_module.LoadWorker(context, filePath);
+v8::MaybeLocal<v8::Promise> Runtime::RunWorker(const std::string& filePath) {
+  return m_module.LoadWorker(this->GetContext(), filePath);
 }
 
 jobject Runtime::RunScript(JNIEnv* _env, jobject obj, jstring scriptFile) {

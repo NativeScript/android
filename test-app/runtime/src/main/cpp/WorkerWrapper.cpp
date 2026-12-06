@@ -625,22 +625,21 @@ void WorkerWrapper::BackgroundLooper(std::shared_ptr<WorkerWrapper> self) {
 #endif
 
                 if (!isTerminating_) {
-                    runtime_->RunWorker(workerPath_);
+                    Local<Promise> pendingEntry;
+                    const bool entryPending =
+                            runtime_->RunWorker(workerPath_).ToLocal(&pendingEntry);
 
                     // The near-heap-limit callback has already reported to
                     // the parent and asked v8 to terminate this isolate;
                     // everything below would run JS on it.
                     if (!HeapLimitExceeded()) {
                         // WHATWG parity: enable the implicit port's message queue
-                        // once the entry has finished evaluating. RunWorker returns
-                        // settled for classic scripts and pumped HTTP entries; a
-                        // local top-level-await entry that outlived its settle
-                        // window enables when its evaluation promise settles —
-                        // rejected included, since a broken worker still drains its
-                        // inbox into a listenerless global, as on the web.
-                        Local<Promise> pendingEntry;
-                        if (!ModuleInternal::PendingEntryEvaluation(isolate, workerPath_)
-                                     .ToLocal(&pendingEntry)) {
+                        // once the entry has finished evaluating. A local
+                        // top-level-await entry comes back still pending and
+                        // enables when its evaluation promise settles — rejected
+                        // included, since a broken worker still drains its inbox
+                        // into a listenerless global, as on the web.
+                        if (!entryPending) {
                             EnableMessageQueue();
                         } else {
                             // Neither handler may capture anything: they resolve the

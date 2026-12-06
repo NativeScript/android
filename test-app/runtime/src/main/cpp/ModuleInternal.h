@@ -10,6 +10,7 @@
 
 #include "JEnv.h"
 #include "v8.h"
+#include "ns/loader/EvaluationPolicy.h"
 
 #include <ctime>
 #include <string>
@@ -17,55 +18,8 @@
 
 namespace tns {
 
-// The single deadline for every module-graph settle wait: the entry
-// top-level-await pump in LoadESModule, the pumped module-graph walk, and
-// (doubled, as the outermost backstop) the app-boot handoff in Runtime.cpp.
-// One knob, so the waits stay ordered: transport timeouts < this < the boot
-// backstop.
-inline constexpr double kModuleEvaluateDeadlineSeconds = 60.0;
-
-// How a module graph's evaluation promise is settled.
-//   kSyncStrict  - Node's `require(esm)`: an async graph is refused before it
-//                  ever evaluates, and the capability promise must already be
-//                  settled when Evaluate() returns.
-//   kSyncPumping - drive this thread in place until the promise settles or the
-//                  window closes: nestable V8 tasks, microtask checkpoints,
-//                  and due ordered-lane work (JS timers). Non-nestable tasks
-//                  stay queued, as in the inspector pause loops.
-//   kAsync       - evaluate and hand the caller the capability promise.
-enum class ModuleEvaluationPolicy { kSyncStrict, kSyncPumping, kAsync };
-
-// The state of an entry module's evaluation promise. kNone covers everything
-// that has no promise to report on: a path naming no registered ES module (a
-// classic script settles synchronously and never has one, so it needs no boot
-// backstop), a torn-down isolate with no registry left, a module that has not
-// reached kEvaluated, and an Evaluate() that failed or returned a non-promise.
-enum class EntryEvaluationState { kNone, kPending, kFulfilled, kRejected };
-
-struct ModuleEvaluationOptions {
-    enum class TimeoutBehavior { kReturnPending, kThrow };
-
-    ModuleEvaluationPolicy policy = ModuleEvaluationPolicy::kSyncStrict;
-    // kSyncPumping only: how long the graph gets to settle in-pump.
-    double deadlineSeconds = 0.0;
-    // kSyncPumping only: what an expired window means.
-    TimeoutBehavior timeoutBehavior = TimeoutBehavior::kReturnPending;
-    // kSyncPumping only. Contract surface (createPumpingRequire validates and
-    // carries it); on Android the pump always drains this loop's own lanes —
-    // internal v8 tasks and due JS timers — and never re-enters the platform
-    // looper, so the option adds nothing here.
-    bool pumpRunLoop = false;
-};
-
-// Evaluates an instantiated graph under `options`. Returns the capability
-// promise for kAsync and an empty handle otherwise; the namespace always comes
-// from the module itself. Throws NativeScriptException on failure, in every
-// build. `canonicalPath` names the registry entry to evict on failure.
-v8::MaybeLocal<v8::Promise> EvaluateModuleGraph(v8::Isolate* isolate,
-                                                v8::Local<v8::Context> context,
-                                                v8::Local<v8::Module> module,
-                                                const std::string& canonicalPath,
-                                                const ModuleEvaluationOptions& options);
+using nativescript::common::loader::ModuleEvaluationOptions;
+using nativescript::common::loader::ModuleEvaluationPolicy;
 
 class ModuleInternal {
     public:
@@ -75,13 +29,21 @@ class ModuleInternal {
 
         void Init(v8::Isolate* isolate, const std::string& baseDir = "");
 
+        /*
+         * Runs the module at `path` to completion: CommonJS through require(),
+         * an ES module through a pumping load that waits for its top-level
+         * await (Java needs what it defines as soon as this returns).
+         */
         void Load(v8::Local<v8::Context> context, const std::string& path);
 
         /*
-         * Reuses `Load` logic and adds TryCatch exception handling to push any unhandled exceptions
-         * during script's initial load through the worker scope's `onerror` handler (if implemented before the exception was thrown)
+         * A worker's entry. Failures go to the worker scope's `onerror`
+         * handler (if implemented before the exception was thrown). Returns
+         * an ES module entry's evaluation promise while its top-level await
+         * is still running, for the worker's own loop to settle; otherwise
+         * empty.
          */
-        void LoadWorker(v8::Local<v8::Context> context, const std::string& path);
+        v8::MaybeLocal<v8::Promise> LoadWorker(v8::Local<v8::Context> context, const std::string& path);
 
         /*
          * Resolves `path` against `baseDir` through the Java module resolver and returns the
@@ -92,9 +54,6 @@ class ModuleInternal {
          */
         static std::string CheckFileExists(v8::Isolate* isolate, const std::string& path, const std::string& baseDir);
 
-        // Helper functions for ES module support
-        static bool IsESModule(const std::string& path);
-
         /*
          * Whether `path` names a module the HTTP loader owns. Classifies the
          * NORMALIZED form: a scheme separator collapsed by a path normalizer
@@ -103,14 +62,6 @@ class ModuleInternal {
          * taking the wrong branch.
          */
         static bool IsHttpModulePath(const std::string& path);
-
-        /*
-         * Compile/link/evaluate an ES module; returns its namespace object. `options`
-         * decide how the graph's evaluation promise is settled — see
-         * ModuleEvaluationPolicy.
-         */
-        static v8::Local<v8::Value> LoadESModule(v8::Isolate* isolate, const std::string& path,
-                                                 const ModuleEvaluationOptions& options);
 
         /*
          * Installs `createRequire` on the `ns:module` binding object. Kept here rather
@@ -127,43 +78,6 @@ class ModuleInternal {
          */
         v8::MaybeLocal<v8::Value> RequireFileForImport(v8::Local<v8::Context> context,
                                                        const std::string& path);
-
-        /*
-         * Read + compile `path` as an ES module WITHOUT registering, instantiating or
-         * evaluating it. On compile failure the exception is left pending on the isolate
-         * and the result is empty; a nativescript::common::JsError is thrown instead
-         * when the file does not exist, cannot be read, or the compile could not be
-         * set up.
-         * This is the resolver's file loader: the resolver must only ever hand V8 a
-         * compiled module — evaluation order belongs to V8. `query` is the module
-         * key's query: it is part of the reported URL (script origin,
-         * import.meta.url), never of the file read or of the code cache's name.
-         */
-        static v8::MaybeLocal<v8::Module> CompileFileEsModule(v8::Isolate* isolate, const std::string& path,
-                                                              const std::string& query = std::string());
-
-        /*
-         * The entry module's still-pending evaluation promise, or empty when
-         * evaluation has settled (classic scripts settle synchronously and always
-         * return empty). Callers use this after the entry load to observe a
-         * top-level await that outlived the settle window. Note a TLA-parked module
-         * reports kEvaluated while its capability promise is still pending, so this
-         * probes the promise (Evaluate() hands back the same capability), not the
-         * status enum.
-         */
-        static v8::MaybeLocal<v8::Promise> PendingEntryEvaluation(v8::Isolate* isolate,
-                                                                  const std::string& path);
-
-        /*
-         * The same probe, but reporting the promise's state rather than only
-         * "pending or not" — the boot backstop must tell a rejection from a
-         * successful settle. Cheap enough to call once per pump slice: a registry
-         * hit plus Evaluate(), which returns the existing capability promise.
-         * `rejectionReason` (when non-null) receives the reason's text on kRejected.
-         */
-        static EntryEvaluationState PollEntryEvaluation(v8::Isolate* isolate,
-                                                        const std::string& path,
-                                                        std::string* rejectionReason);
 
         static int MODULE_PROLOGUE_LENGTH;
     private:
