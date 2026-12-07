@@ -9,12 +9,13 @@
 // spec), percent-decoding and path canonicalization all follow the spec
 // instead of an approximation.
 
-const { URL, URLSearchParams } = binding;
+const { URL, URLSearchParams, fileUrlToPath } = binding;
 const {
   decodeURIComponent,
   ObjectFreeze,
   StringPrototypeCharCodeAt,
   StringPrototypeStartsWith,
+  StringPrototypeToLowerCase,
   TypeError,
 } = primordials;
 
@@ -40,15 +41,20 @@ function toUrl(input) {
   }
 }
 
+// An app: URL (`app:///<path below the app root>`), and any spelling of an
+// app file the runtime itself hands out (a virtual root such as iOS's
+// file:///app/), converts to the file's real path, which file APIs take.
 function fileURLToPath(input) {
   const url = toUrl(input);
+  const app = url.protocol === "app:";
 
-  if (url.protocol !== "file:") {
+  if (!app && url.protocol !== "file:") {
     throw new TypeError("The URL must be of scheme file");
   }
-  // The URL parser already folded a "localhost" authority to the empty host,
-  // so anything left here is a real remote host and names no local file.
-  if (url.hostname !== "") {
+  // The URL parser already folded a file: URL's "localhost" authority to the
+  // empty host, so anything left here is a real remote host and names no
+  // local file. An app: URL keeps its host as written, in any case.
+  if (url.hostname !== "" && !(app && StringPrototypeToLowerCase(url.hostname) === "localhost")) {
     throw new TypeError('File URL host must be "localhost" or empty');
   }
 
@@ -65,7 +71,20 @@ function fileURLToPath(input) {
     }
   }
 
-  return decodeURIComponent(pathname);
+  // Throws URIError on a malformed escape such as %zz, as Node does; the
+  // loader's own decoding keeps those as written.
+  const decoded = decodeURIComponent(pathname);
+  const path = fileUrlToPath(url.href);
+  if (path === undefined) {
+    if (app) {
+      throw new TypeError("File URL path must be absolute");
+    }
+    // An encoded '\\' or NUL, which the loader refuses and Node decodes.
+    return decoded;
+  }
+  return pathname[pathname.length - 1] === "/" && path[path.length - 1] !== "/"
+    ? path + "/"
+    : path;
 }
 
 const kHexDigits = "0123456789ABCDEF";

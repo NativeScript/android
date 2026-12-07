@@ -15,6 +15,7 @@ TNSGetOutput = function () {
 __approot = __dirname.substr(0, __dirname.length - 4);
 var shared = require("./shared");
 shared.runRequireTests();
+shared.runImportTests();
 shared.runWeakRefTests();
 shared.runRuntimeTests();
 shared.runWorkerTests();
@@ -36,6 +37,7 @@ require("./tests/testWorkerTerminateDuringRequireMint");
 require("./tests/testWorkerTerminateCaughtRequire");
 require("./tests/testWorkerTerminateAfterClose");
 require("./tests/testWorkerOptions");
+require("./tests/testWorkerEntryNames");
 require("./tests/testWorkerResourceLimits");
 require("./tests/testWorkerNestedConsole");
 require("./tests/testWorkerConcurrentStartup");
@@ -151,6 +153,10 @@ require('./tests/testConcurrentProxyGeneration');
 require('./tests/testEsmHttpLoader');
 // What import() settles with, per importer kind and specifier shape
 require('./tests/testDynamicImport');
+// JSON modules: strict JSON.parse, and the SyntaxError they reject with
+require('./tests/testJsonModules');
+// import() of CommonJS files and of .js files with either syntax
+require('./tests/testImportCommonJs');
 // File modules large enough to load off the JS thread
 require('./tests/testFileModuleLoad');
 // Node-API addon surface

@@ -8,12 +8,12 @@
 #include "ArrayHelper.h"
 #include "BuiltinLoader.h"
 #include "CallbackHandlers.h"
+#include "HttpLoader.h"
 #include "Interop.h"
 #ifdef APPLICATION_IN_DEBUG
 #include "LeakProbe.h"
 #endif
 #include "Messaging.h"
-#include "ModuleInternalCallbacks.h"
 #include "NativeScriptAssert.h"
 #include "NativeScriptException.h"
 #include "Runtime.h"
@@ -25,6 +25,8 @@
 #include "URLSearchParamsImpl.h"
 #include "WrapperLifetime.h"
 #include "console/Console.h"
+#include "ns/JsError.h"
+#include "ns/loader/NsModuleBinding.h"
 #include "robin_hood.h"
 
 using namespace v8;
@@ -292,14 +294,52 @@ MaybeLocal<Object> NsInteropAndroidBinding(Local<Context> context) {
     return binding;
 }
 
+// Debug builds only: fetch through the platform transport even when OkHttp is
+// available, process-wide, from the next fetch on.
+void ForcePlatformHttpTransportCallback(const FunctionCallbackInfo<Value>& info) {
+    Isolate* isolate = info.GetIsolate();
+    try {
+        if (info.Length() < 1 || !info[0]->IsBoolean()) {
+            isolate->ThrowException(Exception::TypeError(ArgConverter::ConvertToV8String(
+                    isolate, "forcePlatformHttpTransport expects a boolean")));
+            return;
+        }
+        SetForcePlatformModuleTransport(info[0]->BooleanValue(isolate));
+    } catch (NativeScriptException& e) {
+        e.ReThrowToV8();
+    } catch (nativescript::common::JsError& e) {
+        e.ThrowToV8(isolate);
+    } catch (nativescript::common::Terminated& e) {
+        e.ThrowToV8(isolate);
+    } catch (std::exception& e) {
+        NativeScriptException nsEx(std::string("Error: c++ exception: ") + e.what() + "\n");
+        nsEx.ReThrowToV8();
+    } catch (...) {
+        NativeScriptException nsEx(std::string("Error: c++ exception!"));
+        nsEx.ReThrowToV8();
+    }
+}
+
 MaybeLocal<Object> NsModuleBinding(Local<Context> context) {
     Isolate* isolate = v8::Isolate::GetCurrent();
     Local<Object> binding = Object::New(isolate);
-    // The module loader's control surface (ModuleInternalCallbacks.cpp). The
-    // binding builder decides build-dependent membership; ns-module.js only
-    // shapes and freezes whatever arrives.
-    if (!BuildNsModuleBinding(context, binding)) {
+    // Membership depends on the build; ns-module.js only shapes and freezes
+    // whatever arrives.
+    const bool diagnostics = IsDebuggable();
+    if (!nativescript::common::loader::BuildNsModuleBinding(context, binding, diagnostics)) {
         return MaybeLocal<Object>();
+    }
+    if (diagnostics) {
+        Local<v8::Function> force;
+        Local<String> name =
+                ArgConverter::ConvertToV8String(isolate, "forcePlatformHttpTransport");
+        if (!v8::Function::New(context, ForcePlatformHttpTransportCallback).ToLocal(&force)) {
+            return MaybeLocal<Object>();
+        }
+        force->SetName(name);
+        if (!binding->CreateDataProperty(context, name, force).FromMaybe(false)) {
+            return MaybeLocal<Object>();
+        }
     }
     return binding;
 }
@@ -341,7 +381,7 @@ MaybeLocal<Object> NsRuntimeBinding(Local<Context> context) {
 /*
  * URL and URLSearchParams for ns:url: the context's own, from the templates
  * their Init installed, rather than whatever the globals name by the time the
- * module is first required.
+ * module is first required. Plus the core's appUrlToPath.
  */
 MaybeLocal<Object> NsUrlBinding(Local<Context> context) {
     Isolate* isolate = v8::Isolate::GetCurrent();
@@ -354,7 +394,8 @@ MaybeLocal<Object> NsUrlBinding(Local<Context> context) {
                  .FromMaybe(false) ||
         !binding->Set(context, ArgConverter::ConvertToV8String(isolate, "URLSearchParams"),
                       searchParams)
-                 .FromMaybe(false)) {
+                 .FromMaybe(false) ||
+        !nativescript::common::loader::BuildNsUrlBinding(context, binding)) {
         return MaybeLocal<Object>();
     }
     return binding;

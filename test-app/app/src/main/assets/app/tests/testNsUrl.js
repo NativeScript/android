@@ -54,6 +54,14 @@ describe("ns:url", function () {
         expect(nsUrl.fileURLToPath(url)).toBe("/foo/bar baz.txt");
     });
 
+    it("takes an app: URL's localhost host in any case", function () {
+        expect(nsUrl.fileURLToPath("app://LOCALHOST/x.js")).toBe(nsUrl.fileURLToPath("app:///x.js"));
+    });
+
+    it("throws URIError on a malformed escape, as Node does", function () {
+        expect(function () { nsUrl.fileURLToPath("file:///data/a%zz.txt"); }).toThrowError(URIError);
+    });
+
     it("is re-exported member for member by a distinct, frozen node:url", function () {
         var shim = require("node:url");
         expect(shim).not.toBe(nsUrl);

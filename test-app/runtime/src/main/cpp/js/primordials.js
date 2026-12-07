@@ -109,6 +109,7 @@ const intrinsics = {
   StringPrototypeLastIndexOf: uncurryThis(String.prototype.lastIndexOf),
   StringPrototypeSlice: uncurryThis(String.prototype.slice),
   StringPrototypeStartsWith: uncurryThis(String.prototype.startsWith),
+  StringPrototypeToLowerCase: uncurryThis(String.prototype.toLowerCase),
   SymbolPrototypeToString: uncurryThis(Symbol.prototype.toString),
   WeakMapPrototypeDelete: uncurryThis(WeakMap.prototype.delete),
   WeakMapPrototypeGet: uncurryThis(WeakMap.prototype.get),

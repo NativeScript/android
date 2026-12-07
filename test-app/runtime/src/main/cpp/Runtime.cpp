@@ -21,7 +21,6 @@
 #include "ErrorEvents.h"
 #include "EventLoop.h"
 #include "Events.h"
-#include "File.h"
 #include "FrameCallbacks.h"
 #include "HttpLoader.h"
 #include "IsolateTracked.h"
@@ -33,10 +32,14 @@
 #include "MetadataNode.h"
 #include "ModuleBinding.h"
 #include "ModuleInternal.h"
-#include "ModuleInternalCallbacks.h"
 #include "NativeScriptAssert.h"
 #include "NativeScriptException.h"
 #include "NativeScriptPlatform.h"
+#include "RuntimeCommonPlatform.h"
+#include "ns/AppFiles.h"
+#include "ns/loader/Boot.h"
+#include "ns/loader/LoaderState.h"
+#include "ns/loader/ModuleImport.h"
 #include "RuntimeState.h"
 #include "napi/NapiEnv.h"
 #include "Performance.h"
@@ -147,6 +150,7 @@ Runtime::Runtime(JNIEnv* env, jobject runtime, int id)
   m_runtime = env->NewGlobalRef(runtime);
   m_objectManager = new ObjectManager(m_runtime);
   m_state = std::make_unique<RuntimeState>();
+  m_stateBag = std::make_unique<nativescript::common::IsolateStateBag>();
   RuntimeGates::Open(id, this);
   {
     std::lock_guard<std::mutex> lock(s_runtimeCacheMutex);
@@ -195,7 +199,7 @@ ObjectManager* Runtime::GetObjectManager(v8::Isolate* isolate) {
 void Runtime::Init(JNIEnv* _env, jobject obj, int runtimeId, jstring filesPath,
                    jstring nativeLibDir, jboolean verboseLoggingEnabled,
                    jboolean isDebuggable, jstring packageName,
-                   const StartupOptions& options, jstring callingDir,
+                   const StartupOptions& options,
                    int maxLogcatObjectSize, bool forceLog) {
   JEnv env(_env);
 
@@ -205,7 +209,7 @@ void Runtime::Init(JNIEnv* _env, jobject obj, int runtimeId, jstring filesPath,
 
   try {
     runtime->Init(env, filesPath, nativeLibDir, enableLog, isDebuggable,
-                  packageName, options, callingDir, maxLogcatObjectSize, forceLog);
+                  packageName, options, maxLogcatObjectSize, forceLog);
   } catch (...) {
     // The Java side rolls back its own state and rethrows; without this the
     // native half of a failed bootstrap would stay allocated and registered.
@@ -217,13 +221,12 @@ void Runtime::Init(JNIEnv* _env, jobject obj, int runtimeId, jstring filesPath,
 void Runtime::Init(JNIEnv* env, jstring filesPath, jstring nativeLibDir,
                    bool verboseLoggingEnabled, bool isDebuggable,
                    jstring packageName, const StartupOptions& options,
-                   jstring callingDir, int maxLogcatObjectSize, bool forceLog) {
+                   int maxLogcatObjectSize, bool forceLog) {
   LogEnabled = verboseLoggingEnabled;
 
   auto filesRoot = ArgConverter::jstringToString(filesPath);
   auto nativeLibDirStr = ArgConverter::jstringToString(nativeLibDir);
   auto packageNameStr = ArgConverter::jstringToString(packageName);
-  auto callingDirStr = ArgConverter::jstringToString(callingDir);
 
   // Runs on this runtime's own thread, for the main runtime and for workers
   // alike, so the calling thread is the one the breadcrumb should name.
@@ -233,6 +236,8 @@ void Runtime::Init(JNIEnv* env, jstring filesPath, jstring nativeLibDir,
   Constants::APP_ROOT_FOLDER_PATH = filesRoot + "/app/";
   Constants::V8_STARTUP_FLAGS = options.v8Flags;
   Constants::V8_CACHE_COMPILED_CODE = options.codeCache;
+  InitLoaderConfig(filesRoot + "/app", options.codeCacheDir, options.enforceImportAttributes,
+                   options.appSchemeOrigins, options.appRootAliases);
   m_discardUncaughtJsExceptions = options.discardUncaughtJsExceptions;
   // AppConfig validates and warns about unknown values; anything that is not
   // "throw" behaves as the default.
@@ -249,7 +254,7 @@ void Runtime::Init(JNIEnv* env, jstring filesPath, jstring nativeLibDir,
   NativeScriptException::Init();
   try {
     m_isolate = PrepareV8Runtime(
-        filesRoot, nativeLibDirStr, packageNameStr, isDebuggable, callingDirStr,
+        filesRoot, nativeLibDirStr, packageNameStr, isDebuggable,
         profilerOutputDirStr, maxLogcatObjectSize, forceLog);
   } catch (NativeScriptException& e) {
     // The isolate is about to go away and this exception outlives it, so it
@@ -310,102 +315,41 @@ Runtime::~Runtime() {
 }
 
 std::string Runtime::ReadFileText(const std::string& filePath) {
-#ifdef APPLICATION_IN_DEBUG
-  std::lock_guard<std::mutex> lock(m_fileWriteMutex);
-#endif
-  return File::ReadText(filePath);
+  bool ok;
+  return ReadFileText(filePath, ok);
 }
 
 std::string Runtime::ReadFileText(const std::string& filePath, bool& ok) {
-#ifdef APPLICATION_IN_DEBUG
-  std::lock_guard<std::mutex> lock(m_fileWriteMutex);
-#endif
-  return File::ReadText(filePath, ok);
+  std::string content;
+  ok = nativescript::common::platform::ReadFile(filePath, content);
+  if (!ok) {
+    DEBUG_WRITE_FORCE("Cannot read %s", filePath.c_str());
+    return std::string();
+  }
+  return content;
 }
 
 void Runtime::Lock() {
-#ifdef APPLICATION_IN_DEBUG
-  m_fileWriteMutex.lock();
-#endif
+  LockAppFilesForLiveSync();
 }
 
 void Runtime::Unlock() {
-#ifdef APPLICATION_IN_DEBUG
-  m_fileWriteMutex.unlock();
-#endif
+  UnlockAppFilesForLiveSync();
 }
 
-// The boot backstop: hold the launching thread until boot has actually
-// finished. Two independent things can leave it unfinished, and BOTH must hold
-// the pump — an in-flight module-graph load, and an entry whose own evaluation
-// promise is still pending (a top-level await parked on anything at all: a
-// nested import() doing its own async work, a native init that completes
-// later). Gating on graph work alone let the second case return to Java with
-// the entry half-evaluated.
-//
-// A settled entry simply exits the loop — a script-style app finishing
-// normally, Node-like. Only the two failures below are fatal, and both are
-// reported in every build.
-static void HoldBootBackstop(v8::Isolate* isolate, const std::string& entryPath) {
-  // The entry can already be rejected on the first poll: LoadESModule takes the
-  // registry-hit path for an already-evaluated module without re-entering
-  // EvaluateModuleGraph, so a re-run of a previously failed entry arrives here
-  // carrying its rejection.
-  std::string entryRejectionReason;
-  EntryEvaluationState entryState =
-          ModuleInternal::PollEntryEvaluation(isolate, entryPath, &entryRejectionReason);
-  bool entryPending = entryState == EntryEvaluationState::kPending;
-  bool entryRejected = entryState == EntryEvaluationState::kRejected;
-
-  if (!entryPending && !entryRejected && !tns::HasPendingAsyncModuleGraphWork()) {
-    return;
-  }
-
-  const double deadlineSeconds = 2 * kModuleEvaluateDeadlineSeconds;
-  Runtime* runtime = Runtime::TryGetRuntime(isolate);
-  std::shared_ptr<EventLoop> eventLoop =
-          runtime != nullptr ? runtime->GetEventLoop() : nullptr;
-
-  if (!entryRejected && eventLoop != nullptr) {
-    // The backstop always takes the looper-equivalent drain — it stands where
-    // iOS pumps its runloop, and Java Handler messages cannot dispatch while
-    // this frame holds the launching thread — so an entry parked on a JS
-    // timer or a worker reply settles here.
-    const EventLoop::PumpResult result = eventLoop->PumpUntil(
-            deadlineSeconds,
-            [&]() {
-              if (entryPending) {
-                EntryEvaluationState state = ModuleInternal::PollEntryEvaluation(
-                        isolate, entryPath, &entryRejectionReason);
-                // Once it settles, stop probing for good.
-                entryPending = state == EntryEvaluationState::kPending;
-                entryRejected = state == EntryEvaluationState::kRejected;
-              }
-              return entryRejected ||
-                     (!entryPending && !tns::HasPendingAsyncModuleGraphWork());
-            },
-            /*drainLooperWork=*/true);
-    if (result == EventLoop::PumpResult::kTerminated && !entryRejected) {
-      // terminating isolate or stopped loop: no outcome to report, and no
-      // timeout to mislabel it with
-      return;
-    }
-  }
-
-  // Evict before throwing: the entry would otherwise stay registered at
-  // kEvaluated with a failed capability, and the registry-hit path of a later
-  // RunModule on this isolate would never surface the failure again.
-  if (entryRejected) {
-    tns::RemoveModuleFromRegistry(isolate, tns::CanonicalizeRegistryKey(entryPath));
-    throw NativeScriptException(
-            "Fatal: the main entry module's evaluation rejected during boot: " +
-            entryRejectionReason);
-  }
-  if (entryPending) {
-    tns::RemoveModuleFromRegistry(isolate, tns::CanonicalizeRegistryKey(entryPath));
-    throw NativeScriptException("Fatal: the main entry module '" + entryPath +
-                                "' never settled within " +
-                                std::to_string(static_cast<int>(deadlineSeconds)) + "s");
+void Runtime::RunMainModule(const std::string& filePath) {
+  auto context = this->GetContext();
+  v8::Context::Scope contextScope(context);
+  // Null hand-off: boot holds this thread until the entry has settled and the
+  // isolate has no graph walk left, so Java's run() returns to a finished boot.
+  const nativescript::common::loader::BootOptions options;
+  const auto outcome =
+      nativescript::common::loader::RunMainEntry(context, filePath, options).outcome;
+  // Only a hand-off predicate ends the hold early, and none is passed: an
+  // entry still pending here would have nothing to report its failure.
+  if (outcome == nativescript::common::loader::BootOutcome::kHandedOff) {
+    throw NativeScriptException("The main entry module '" + filePath +
+                                "' was handed off before it settled");
   }
 }
 
@@ -413,22 +357,11 @@ void Runtime::RunModule(JNIEnv* _env, jobject obj, jstring scriptFile) {
   JEnv env(_env);
 
   string filePath = ArgConverter::jstringToString(scriptFile);
-  auto context = this->GetContext();
-  m_module.Load(context, filePath);
-  // Java resolves package.json's `main` before handing the path over, so the
-  // entry the backstop probes is the very one that was just evaluated.
-  HoldBootBackstop(m_isolate, filePath);
+  m_module.Load(this->GetContext(), filePath);
 }
 
-void Runtime::RunModule(const char* moduleName) {
-  auto context = this->GetContext();
-  m_module.Load(context, moduleName);
-  HoldBootBackstop(m_isolate, moduleName);
-}
-
-void Runtime::RunWorker(const std::string& filePath) {
-  auto context = this->GetContext();
-  m_module.LoadWorker(context, filePath);
+v8::MaybeLocal<v8::Promise> Runtime::RunWorker(const std::string& filePath) {
+  return m_module.LoadWorker(this->GetContext(), filePath);
 }
 
 jobject Runtime::RunScript(JNIEnv* _env, jobject obj, jstring scriptFile) {
@@ -849,7 +782,6 @@ static void InitializeV8() {
   // per isolate. Runtime::Init has already read them out of the Java config.
   V8::SetFlagsFromString(Constants::V8_STARTUP_FLAGS.c_str(),
                          Constants::V8_STARTUP_FLAGS.size());
-  tns::NoteAppliedV8Flags(Constants::V8_STARTUP_FLAGS);
   // wrap the default platform so foreground tasks ride each runtime thread's
   // Java Looper instead of sitting in never-pumped libplatform queues
   Runtime::platform =
@@ -926,7 +858,6 @@ void Runtime::UnwindFailedInit() {
 Isolate* Runtime::PrepareV8Runtime(const string& filesPath,
                                    const string& nativeLibDir,
                                    const string& packageName, bool isDebuggable,
-                                   const string& callingDir,
                                    const string& profilerOutputDir,
                                    const int maxLogcatObjectSize,
                                    const bool forceLog) {
@@ -993,16 +924,16 @@ Isolate* Runtime::PrepareV8Runtime(const string& filesPath,
   isolate->SetData((uint32_t)Runtime::IsolateData::CONSTANTS, consts);
   isolate->SetData((uint32_t)Runtime::IsolateData::OBJECT_MANAGER, m_objectManager);
 
+  // After the RUNTIME slot: the loader state lives in this runtime's state bag.
+  nativescript::common::loader::InstallLoader(
+      isolate, setup.loaderConfig != nullptr
+                   ? std::move(setup.loaderConfig)
+                   : nativescript::common::platform::LoaderSnapshot());
+
   isolate->SetCaptureStackTraceForUncaughtExceptions(true, 100,
                                                      StackTrace::kOverview);
 
-  // Set up import.meta callback
-  isolate->SetHostInitializeImportMetaObjectCallback(
-      InitializeImportMetaObject);
-
-  // Enable dynamic import() support
-  isolate->SetHostImportModuleDynamicallyCallback(
-      ImportModuleDynamicallyCallback);
+  nativescript::common::loader::InstallHostCallbacks(isolate);
 
   isolate->AddMessageListener(NativeScriptException::OnUncaughtError);
   isolate->SetPromiseRejectCallback(NativeScriptException::OnPromiseRejected);
@@ -1164,7 +1095,7 @@ Isolate* Runtime::PrepareV8Runtime(const string& filesPath,
 
   m_objectManager->Init(isolate);
 
-  m_module.Init(isolate, callingDir);
+  m_module.Init(isolate);
 
   Local<Value> gcFunc;
   global->Get(context, ArgConverter::ConvertToV8String(isolate, "gc"))
@@ -1273,19 +1204,15 @@ void Runtime::DestroyRuntime() {
     std::lock_guard<std::mutex> lock(s_runtimeCacheMutex);
     s_id2RuntimeCache.erase(m_id);
   }
-  // Flag this isolate's in-flight async graph loads dead and Reset their
-  // context Globals while the isolate is still alive, so fetch completions
-  // still queued on background threads become no-ops. This MUST precede the
-  // event-loop Shutdown: a post the stopped loop rejects is destroyed on the
-  // POSTING (background) thread, and quiescing first guarantees such a task
-  // holds only already-Reset Globals by then. The rest of the loader state
-  // (registries, waiters, loader vocabulary) lives in a RuntimeState slot and
-  // is destroyed with it below. Worker isolates quiesce the same way.
-  tns::QuiesceModuleLoadsForIsolate(m_isolate);
-  // The isolate->runtime mapping must outlive the quiesce: a fetch completion
-  // that finds GetRuntime(isolate) == nullptr bails without decrementing its
-  // load's accounting, so erasing first would leave a not-yet-dead load
-  // permanently un-completable.
+  // Before the loop shuts down: it drains the compile pool through the loop's
+  // nestable V8 tasks. Before the isolate->runtime erase below: the core finds
+  // its loader state through platform::StateBag, which looks the runtime up
+  // there, so quiescing after it would do nothing and the state bag's close
+  // would abort a debug build.
+  {
+    v8::HandleScope handleScope(m_isolate);
+    nativescript::common::loader::Quiesce(m_isolate);
+  }
   {
     std::lock_guard<std::mutex> lock(s_runtimeCacheMutex);
     s_isolate2RuntimesCache.erase(m_isolate);
@@ -1370,6 +1297,9 @@ void Runtime::DestroyRuntime() {
   // v8::Persistents, which have to be released while the isolate is alive.
   if (m_state != nullptr) {
     m_state->Clear();
+  }
+  if (m_stateBag != nullptr) {
+    m_stateBag->Close();
   }
 
   // New pins are refused from here on; the isolate is disposed only once the

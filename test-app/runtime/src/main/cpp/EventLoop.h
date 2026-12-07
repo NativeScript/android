@@ -14,6 +14,8 @@
 #include <vector>
 #include "v8.h"
 #include "v8-platform.h"
+#include "ns/Deadline.h"
+#include "ns/Loop.h"
 
 namespace tns {
 
@@ -76,11 +78,11 @@ public:
  * sibling, possibly on this loop), so Shutdown moves the lanes out and lets
  * them die after the unlock.
  */
-class EventLoop {
+class EventLoop : public nativescript::common::Loop {
 public:
     explicit EventLoop(v8::Isolate* isolate) : isolate_(isolate) {}
 
-    ~EventLoop();
+    ~EventLoop() override;
 
     /**
      * Attaches both lanes to the calling thread (Java handler on the thread's
@@ -157,8 +159,8 @@ public:
     void SetTimerSource(OrderedTaskSource* source);
 
     // internal lane: runs on the home thread as soon as the looper polls
-    void PostInternal(std::function<void()> fn);
-    void PostInternalDelayed(std::function<void()> fn, double delayMs);
+    bool PostInternal(std::function<void()> fn) override;
+    bool PostInternalDelayed(std::function<void()> fn, double delayMs) override;
 
     /**
      * Internal-lane post whose fn does its OWN isolate ceremony: RunEntry
@@ -172,15 +174,16 @@ public:
 
     /**
      * Posts a v8 foreground task into the internal lane. Called by the
-     * platform's per-isolate v8::TaskRunner adapter, from any thread.
+     * platform's per-isolate v8::TaskRunner adapter, from any thread. False,
+     * with the task dropped, once the loop has stopped.
      */
-    void PostV8Task(std::unique_ptr<v8::Task> task, bool nestable, double delaySeconds);
+    bool PostV8Task(std::unique_ptr<v8::Task> task, bool nestable, double delaySeconds) override;
 
     /**
      * True once Shutdown ran. A stopped loop found in the platform registry
      * for a (reused) isolate pointer is stale and must be replaced.
      */
-    bool IsStopped();
+    bool IsStopped() override;
 
     /**
      * Runs the internal-lane v8 tasks that are due and nestable, bounded to
@@ -189,7 +192,7 @@ public:
      * non-nestable tasks and plain function posts stay queued and run from
      * their own wakeups after the loop unwinds.
      */
-    void RunNestableV8Tasks();
+    void RunNestableV8Tasks() override;
 
     /**
      * True while this loop's home thread is inside one of the loop's ALooper
@@ -197,21 +200,25 @@ public:
      * Looper::pollInner holds a Response& into its response vector across
      * each callback; a nested ALooper_pollOnce on the same looper clears and
      * reallocates that vector, so the outer poll resumes over freed memory. Any code that pumps the looper (module
-     * evaluation, the boot backstop, the fetch yield) must consult this and
+     * evaluation, the boot hold, the fetch yield) must consult this and
      * drain queues directly instead of polling when it is set.
      */
     bool IsInLooperCallback() const { return looperCallbackDepth_ > 0; }
 
     /**
      * Marks this loop's isolate as termination-requested. Callable from any
-     * thread. Pumps consult it alongside Isolate::IsExecutionTerminating,
-     * which per its contract is true only while JS frames are unwinding with
-     * the termination exception active - a pump parked with nothing queued
-     * never runs JS, so TerminateExecution alone cannot end it before the
-     * deadline.
+     * thread, and called before the isolate's TerminateExecution. Pumps
+     * consult it alongside Isolate::IsExecutionTerminating, which per its
+     * contract is true only while JS frames are unwinding with the
+     * termination exception active - a pump parked with nothing queued never
+     * runs JS, so TerminateExecution alone cannot end it before the deadline.
      */
     void NoteTerminationRequested() {
         terminationRequested_.store(true, std::memory_order_release);
+    }
+
+    bool TerminationRequested() const override {
+        return terminationRequested_.load(std::memory_order_acquire);
     }
 
     /**
@@ -240,52 +247,37 @@ public:
      */
     int RunDueOrderedEntries();
 
-    enum class PumpResult { kSettled, kDeadline, kTerminated };
-
     /**
-     * Drives this loop in place on the home thread until `settled()` returns
-     * true or `deadlineSeconds` elapses, idling in WaitForInternalWork
-     * between slices. The one pump primitive behind module evaluation, the
-     * graph walk, and the boot backstop; `settled` may throw and the
-     * exception propagates. Returns kTerminated when the isolate is
-     * terminating or the loop has been shut down.
-     *
-     * `drainLooperWork` picks what a pump iteration runs, mirroring the iOS
-     * pump's pumpRunLoop split:
-     *  - false: nestable v8 tasks and a microtask checkpoint only, exactly
-     *    like the inspector pause loops (iOS's default pump body).
-     *  - true (the looper-equivalent drain, standing in for iOS's runloop
-     *    slice): additionally runs due ordered-lane work (JS timers included)
-     *    and plain internal-lane posts (worker->parent messages, Node-API
-     *    completions), plus the registered pump drain hook. Non-nestable v8
-     *    tasks stay queued in both modes (the v8 nestability contract: JS
-     *    frames are on the stack throughout), and so do bare posts - their
-     *    fns lock a DIFFERENT isolate, and running one under a caller
-     *    holding this isolate's Locker nests Lockers across isolates.
+     * Loop::PumpUntil. What each mode runs per slice:
+     *  - kNestableOnly: nestable v8 tasks with microtasks suppressed, then
+     *    `idle(kQuietPumpPollMs)` (WaitForInternalWork when `idle` is null).
+     *    No timer, plain post, worker message or promise job runs inside it.
+     *    V8 asks for the GC a background compile is blocked on with a
+     *    nestable PostTask, which only the next slice runs - hence the bound
+     *    on `idle`.
+     *  - kV8Tasks: nestable v8 tasks and a microtask checkpoint, exactly like
+     *    the inspector pause loops; idles in WaitForInternalWork.
+     *  - kPlatformWork: additionally due ordered-lane work (JS timers
+     *    included), plain internal-lane posts (worker->parent messages,
+     *    Node-API completions) and the registered pump drain hook.
+     * Non-nestable v8 tasks stay queued in every mode (the v8 nestability
+     * contract: JS frames are on the stack throughout), and so do bare posts
+     * - their fns lock a DIFFERENT isolate, and running one under a caller
+     * holding this isolate's Locker nests Lockers across isolates.
      */
-    PumpResult PumpUntil(double deadlineSeconds, const std::function<bool()>& settled,
-                         bool drainLooperWork);
+    nativescript::common::PumpResult PumpUntil(
+            const nativescript::common::Deadline& deadline, const std::function<bool()>& settled,
+            nativescript::common::PumpMode mode,
+            const std::function<void(int waitMs)>& idle = nullptr) override;
 
-    /**
-     * A quieter PumpUntil for waits whose completions all arrive as nestable
-     * v8 tasks: each iteration runs only those, with microtasks suppressed,
-     * then calls `idle(kQuietPumpPollMs)` instead of waiting on the looper's
-     * fds. No timer, plain post, worker message or promise job runs inside
-     * it. `idle` must return within that bound even when nothing signals it:
-     * V8 asks for the GC a background compile is blocked on with a nestable
-     * PostTask, which only the next iteration runs.
-     */
     static constexpr int kQuietPumpPollMs = 2;
-    PumpResult PumpNestableV8TasksUntil(double deadlineSeconds,
-                                        const std::function<bool()>& settled,
-                                        const std::function<void(int timeoutMs)>& idle);
 
     /**
      * True on the thread BindToCurrentThread ran on. Any thread may ask: with
      * multithreaded JavaScript, JS also runs on threads that only hold the
      * isolate's Locker, and those must not wait on work this loop delivers.
      */
-    bool IsOnHomeThread() const;
+    bool IsOnHomeThread() const override;
 
     /**
      * True while the calling thread is inside PumpUntil. Callback code that
@@ -439,7 +431,7 @@ private:
     Lane internal_;
     Lane ordered_;
     std::atomic<uint64_t> claimCells_[kClaimCells] = {};
-    // Set by NoteTerminationRequested (any thread), read by PumpUntil.
+    // Set by NoteTerminationRequested (any thread), read by the pumps.
     std::atomic_bool terminationRequested_{false};
     // Depth, not a flag: an fd callback can dispatch JS that lands back in
     // another callback through a nested drain. Home thread only, like the fd

@@ -6,7 +6,7 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * The HTTP module loader's transport when the app ships OkHttp (okhttp3), driven
- * synchronously from HttpLoader's fetch threads over JNI.
+ * synchronously over JNI by the native transport in HttpLoader.cpp.
  *
  * okhttp3 is compileOnly: {@link #isAvailable()} must answer true before
  * anything else here runs. Outside the private nested Client class no field or
@@ -19,16 +19,24 @@ final class OkHttpModuleFetcher {
 
     private static final long CACHE_MAX_BYTES = 256L * 1024 * 1024;
 
-    /** Read by HttpLoader through JNI. {@code body} is null when reading the body failed. */
+    /**
+     * Read by HttpLoader through JNI. {@code body} is null when reading the body
+     * failed. {@code clearSiteData} holds every Clear-Site-Data value of the final
+     * response, unparsed.
+     */
     static final class Result {
         final int status;
         final String contentType;
         final byte[] body;
+        final String finalUrl;
+        final String[] clearSiteData;
 
-        Result(int status, String contentType, byte[] body) {
+        Result(int status, String contentType, byte[] body, String finalUrl, String[] clearSiteData) {
             this.status = status;
             this.contentType = contentType;
             this.body = body;
+            this.finalUrl = finalUrl;
+            this.clearSiteData = clearSiteData;
         }
     }
 
@@ -51,18 +59,18 @@ final class OkHttpModuleFetcher {
     }
 
     /**
-     * One GET of {@code url}, following redirects within the same protocol.
-     * {@code timeoutMs} bounds the connect and each read; {@code defaultTimeoutMs}
-     * and {@code maxIdleConnections} configure the shared client on the first call
-     * only. {@code useCache} false neither reads nor writes the cache and asks
-     * every cache on the way for a fresh response. Null, without throwing, when
-     * this OkHttp version is missing a call used here; {@link #isAvailable()} is
-     * false from then on.
+     * One GET of {@code url}, following redirects within the same protocol, with
+     * {@code headers} (alternating names and values) added in order.
+     * {@code timeoutMs} bounds the connect and each read; the shared client is
+     * configured with the first call's {@code timeoutMs} and
+     * {@code maxIdleConnections}. {@code useCache} false neither reads nor writes
+     * the cache. Null, without throwing, when this OkHttp version is missing a
+     * call used here; {@link #isAvailable()} is false from then on.
      */
-    static Result fetch(String url, int timeoutMs, int defaultTimeoutMs, int maxIdleConnections,
+    static Result fetch(String url, String[] headers, int timeoutMs, int maxIdleConnections,
                         boolean useCache) throws IOException {
         try {
-            return Client.fetch(url, timeoutMs, defaultTimeoutMs, maxIdleConnections, useCache);
+            return Client.fetch(url, headers, timeoutMs, maxIdleConnections, useCache);
         } catch (LinkageError e) {
             available = false;
             android.util.Log.w("JS", "HTTP modules: the app's OkHttp is incompatible; using HttpURLConnection instead: " + e);
@@ -71,18 +79,29 @@ final class OkHttpModuleFetcher {
     }
 
     /**
-     * Empties the client's cache, or only its entries with the same scheme, host
-     * and port as {@code sameOriginAs} when that is not null. False when there is
-     * no client yet, no cache to clear through it, or {@code sameOriginAs} is not
-     * an HTTP URL; the caller then deletes the files itself. Call under
+     * Empties the client's cache. False when there is no client yet or no cache
+     * to clear through it; the caller then deletes the files itself. Call under
      * {@link ModuleHttpCache#LOCK}.
      */
-    static boolean clearClientCache(String sameOriginAs) throws IOException {
+    static boolean clearClientCache() throws IOException {
         try {
-            return Client.clearCache(sameOriginAs);
+            return Client.clearCache();
         } catch (LinkageError e) {
             available = false;
             return false;
+        }
+    }
+
+    /**
+     * Removes the client's cache entries whose URL has the scheme, host and port
+     * of {@code origin}. Nothing to do when there is no client yet or it has no
+     * cache. Call under {@link ModuleHttpCache#LOCK}.
+     */
+    static void clearClientCacheOrigin(String origin) throws IOException {
+        try {
+            Client.clearCacheOrigin(origin);
+        } catch (LinkageError e) {
+            available = false;
         }
     }
 
@@ -130,42 +149,48 @@ final class OkHttpModuleFetcher {
             client = built;
         }
 
-        static boolean clearCache(String sameOriginAs) throws IOException {
+        private static okhttp3.Cache openCache() {
             Object created = client;
-            okhttp3.Cache cache = created != null ? ((okhttp3.OkHttpClient) created).cache() : null;
+            return created != null ? ((okhttp3.OkHttpClient) created).cache() : null;
+        }
+
+        static boolean clearCache() throws IOException {
+            okhttp3.Cache cache = openCache();
             if (cache == null) {
                 return false;
             }
-            // Cache keys are HttpUrl strings, which can hold characters
-            // java.net.URI rejects, such as a raw | in the query.
-            okhttp3.HttpUrl origin = null;
-            if (sameOriginAs != null) {
-                origin = okhttp3.HttpUrl.parse(sameOriginAs);
-                if (origin == null) {
-                    return false;
-                }
-            }
             // Removing an entry deletes its files at once, so the wipe outlives
             // a process kill; the flush also persists the journal's record of it.
-            if (origin == null) {
-                cache.evictAll();
-            } else {
-                for (java.util.Iterator<String> urls = cache.urls(); urls.hasNext(); ) {
-                    okhttp3.HttpUrl entry = okhttp3.HttpUrl.parse(urls.next());
-                    if (entry != null && entry.port() == origin.port()
-                            && entry.scheme().equals(origin.scheme())
-                            && entry.host().equals(origin.host())) {
-                        urls.remove();
-                    }
-                }
-            }
+            cache.evictAll();
             cache.flush();
             return true;
         }
 
-        static Result fetch(String url, int timeoutMs, int defaultTimeoutMs, int maxIdleConnections,
+        static void clearCacheOrigin(String origin) throws IOException {
+            okhttp3.Cache cache = openCache();
+            if (cache == null) {
+                return;
+            }
+            // Cache keys are HttpUrl strings, which can hold characters
+            // java.net.URI rejects, such as a raw | in the query.
+            okhttp3.HttpUrl originUrl = okhttp3.HttpUrl.parse(origin);
+            if (originUrl == null) {
+                throw new IOException("not an HTTP origin: " + origin);
+            }
+            for (java.util.Iterator<String> urls = cache.urls(); urls.hasNext(); ) {
+                okhttp3.HttpUrl entry = okhttp3.HttpUrl.parse(urls.next());
+                if (entry != null && entry.port() == originUrl.port()
+                        && entry.scheme().equals(originUrl.scheme())
+                        && entry.host().equals(originUrl.host())) {
+                    urls.remove();
+                }
+            }
+            cache.flush();
+        }
+
+        static Result fetch(String url, String[] headers, int timeoutMs, int maxIdleConnections,
                             boolean useCache) throws IOException {
-            okhttp3.OkHttpClient http = base(defaultTimeoutMs, maxIdleConnections, useCache);
+            okhttp3.OkHttpClient http = base(timeoutMs, maxIdleConnections, useCache);
             if (timeoutMs != clientTimeoutMs) {
                 // Shares the pool, and the cache if any, with the base client.
                 http = http.newBuilder()
@@ -173,17 +198,13 @@ final class OkHttpModuleFetcher {
                         .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
                         .build();
             }
-            okhttp3.Request.Builder request = new okhttp3.Request.Builder()
-                    .url(url)
-                    .header("Accept", "application/javascript, text/javascript, */*;q=0.1")
-                    // Also turns off OkHttp's transparent gzip.
-                    .header("Accept-Encoding", "identity")
-                    .header("User-Agent", "NativeScript-HTTP-ESM");
-            if (!useCache) {
-                request.header("Cache-Control", "no-cache").header("Pragma", "no-cache");
+            // An Accept-Encoding among the headers also turns off OkHttp's
+            // transparent gzip.
+            okhttp3.Request.Builder request = new okhttp3.Request.Builder().url(url);
+            for (int i = 0; i + 1 < headers.length; i += 2) {
+                request.addHeader(headers[i], headers[i + 1]);
             }
             okhttp3.Response response = http.newCall(request.build()).execute();
-            Result result;
             try {
                 byte[] body;
                 okhttp3.ResponseBody responseBody = response.body();
@@ -196,13 +217,16 @@ final class OkHttpModuleFetcher {
                         body = null;
                     }
                 }
-                result = new Result(response.code(), response.header("Content-Type"), body);
+                // Unredirected, the URL stays as requested: HttpUrl respells it
+                // (lowercase host, no default port), and the loader checks the
+                // final URL against its own spelling.
+                String finalUrl = response.priorResponse() == null
+                        ? url : response.request().url().toString();
+                return new Result(response.code(), response.header("Content-Type"), body, finalUrl,
+                        response.headers("Clear-Site-Data").toArray(new String[0]));
             } finally {
                 response.close();
             }
-            ModuleHttpCache.onClearSiteData(response.headers("Clear-Site-Data"),
-                    response.request().url().toString());
-            return result;
         }
     }
 }

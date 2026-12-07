@@ -20,6 +20,12 @@
 #include <chrono>
 #include "HttpLoader.h"
 #include "ModuleUrl.h"
+#include "ns/JsError.h"
+#include "ns/loader/CommonJs.h"
+#include "ns/loader/LoaderState.h"
+#include "ns/loader/ModuleIdentity.h"
+#include "ns/loader/PackageJson.h"
+#include "ns/loader/RequireResolver.h"
 #include "MethodCache.h"
 #include "ModuleInternal.h"
 #include "SimpleProfiler.h"
@@ -1772,42 +1778,24 @@ void CallbackHandlers::NewThreadCallback(const v8::FunctionCallbackInfo<v8::Valu
         // canonicalized or path-resolved.
         const bool isHttpEntry = ModuleInternal::IsHttpModulePath(workerPath);
 
-        // Resolve tilde paths before creating the worker
-        std::string resolvedPath = workerPath;
-        if (!isHttpEntry && !workerPath.empty() && workerPath[0] == '~') {
-            // Convert ~/path to ApplicationPath/path
-            std::string tail = workerPath.size() >= 2 && workerPath[1] == '/' ? workerPath.substr(2) : workerPath.substr(1);
-            resolvedPath = Constants::APP_ROOT_FOLDER_PATH + tail;
-        }
-
-        /*
-         * Relative worker paths are resolved against the calling module's
-         * directory. The caller may have no script name (e.g. eval'd code) or
-         * the script may not be found there - in both cases fall back to
-         * app-root-relative resolution, mirroring the iOS runtime.
-         */
-        std::string currentDir = Constants::APP_ROOT_FOLDER_PATH;
+        // The calling module's directory, for a "./" or "../" entry; empty,
+        // which ResolveEntry reads as the app root, when the caller has no
+        // file of its own (eval'd code, an http(s) module).
+        std::string callerDir;
         auto stack = isHttpEntry
                              ? Local<StackTrace>()
                              : StackTrace::CurrentStackTrace(isolate, 1, StackTrace::kScriptName);
         if (!stack.IsEmpty() && stack->GetFrameCount() > 0) {
-            auto currentExecutingScriptName = stack->GetFrame(isolate, 0)->GetScriptName();
-            auto currentExecutingScriptNameStr = ArgConverter::ConvertToString(
-                    currentExecutingScriptName);
             // A file module's script URL carries its query, whose slashes are
             // not path syntax.
-            const std::string callerPath = FileModulePath(currentExecutingScriptNameStr);
-            if (!callerPath.empty()) {
-                currentExecutingScriptNameStr = callerPath;
-            }
-            auto lastForwardSlash = currentExecutingScriptNameStr.find_last_of("/");
-            if (lastForwardSlash != std::string::npos) {
-                auto callerDir = currentExecutingScriptNameStr.substr(0, lastForwardSlash + 1);
-                string fileSchema("file://");
-                if (callerDir.compare(0, fileSchema.length(), fileSchema) == 0) {
-                    callerDir = callerDir.substr(fileSchema.length());
-                }
-                currentDir = callerDir;
+            const std::optional<std::string> callerPath =
+                    nativescript::common::loader::OriginToPath(
+                            ArgConverter::ConvertToString(
+                                    stack->GetFrame(isolate, 0)->GetScriptName()),
+                            nativescript::common::loader::LoaderConfigFor(isolate));
+            if (callerPath && !callerPath->empty() && (*callerPath)[0] == '/') {
+                const size_t lastSlash = callerPath->find_last_of('/');
+                callerDir = lastSlash == 0 ? "/" : callerPath->substr(0, lastSlash);
             }
         }
 
@@ -1821,20 +1809,17 @@ void CallbackHandlers::NewThreadCallback(const v8::FunctionCallbackInfo<v8::Valu
             // worker's own canonicalization vocabulary, which is installed on
             // its isolate, and both the loader and the settle gate derive it
             // there from this URL.
-            entryPath = NormalizeHttpModuleUrl(resolvedPath);
+            entryPath = NormalizeHttpModuleUrl(workerPath);
         } else {
-            // Throws if the path is invalid or the file doesn't exist.
-            try {
-                entryPath = ModuleInternal::CheckFileExists(isolate, resolvedPath, currentDir);
-            } catch (NativeScriptException& e) {
-                if (currentDir == Constants::APP_ROOT_FOLDER_PATH) {
-                    throw;
-                }
-                // not found next to the caller - retry against the app root
-                entryPath = ModuleInternal::CheckFileExists(isolate, resolvedPath,
-                                                            Constants::APP_ROOT_FOLDER_PATH);
-                currentDir = Constants::APP_ROOT_FOLDER_PATH;
+            nativescript::common::loader::PackageJsonCache packages;
+            auto resolution = nativescript::common::loader::ResolveEntry(
+                    workerPath, callerDir, nativescript::common::loader::LoaderConfigFor(isolate),
+                    packages);
+            using Kind = nativescript::common::loader::RequireResolution::Kind;
+            if (resolution.kind != Kind::kFile) {
+                throw nativescript::common::loader::RequireError(isolate, resolution);
             }
+            entryPath = resolution.path;
         }
 
         auto workerId = WorkerWrapper::NextWorkerId();
@@ -1845,7 +1830,7 @@ void CallbackHandlers::NewThreadCallback(const v8::FunctionCallbackInfo<v8::Valu
         // here on the main thread where class loading is safe.
         WorkerWrapper::EnsureJniCached();
 
-        auto wrapper = std::make_shared<WorkerWrapper>(isolate, workerId, entryPath, currentDir,
+        auto wrapper = std::make_shared<WorkerWrapper>(isolate, workerId, entryPath,
                                                        priority, std::move(resourceLimits), thiz);
         WorkerWrapper::Insert(workerId, wrapper);
 
@@ -1854,6 +1839,8 @@ void CallbackHandlers::NewThreadCallback(const v8::FunctionCallbackInfo<v8::Valu
         wrapper->Start();
     } catch (NativeScriptException &e) {
         e.ReThrowToV8();
+    } catch (nativescript::common::JsError &e) {
+        e.ThrowToV8(v8::Isolate::GetCurrent());
     } catch (std::exception e) {
         stringstream ss;
         ss << "Error: c exception: " << e.what() << endl;

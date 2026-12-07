@@ -416,7 +416,8 @@ public final class ModuleTestServer {
             } else {
                 body = "export const path = \"" + jsStringLiteral(path) + "\";\n"
                         + "export const query = \"" + jsStringLiteral(query) + "\";\n"
-                        + "export const url = import.meta.url;\n";
+                        + "export const url = import.meta.url;\n"
+                        + "export const hasDirname = \"dirname\" in import.meta;\n";
             }
             respond(socket, "200 OK", JS_MIME, body.getBytes(UTF8));
             return;
@@ -433,6 +434,15 @@ public final class ModuleTestServer {
 
         if ("/esm/data.json".equals(path)) {
             String body = "{\"kind\":\"json-module\",\"n\":41}";
+            respond(socket, "200 OK", "application/json; charset=utf-8", body.getBytes(UTF8));
+            return;
+        }
+
+        // Serves the `text` param, decoded, as a JSON module: any text, JSON
+        // or not, under its own URL per text.
+        if ("/esm/json-text.json".equals(path)) {
+            String raw = param(query, "text=");
+            String body = raw == null ? "" : URLDecoder.decode(raw, "UTF-8");
             respond(socket, "200 OK", "application/json; charset=utf-8", body.getBytes(UTF8));
             return;
         }

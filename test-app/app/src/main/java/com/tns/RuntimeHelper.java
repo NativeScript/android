@@ -160,7 +160,7 @@ public final class RuntimeHelper {
 
                 boolean isDebuggable = Util.isDebuggableApp(context);
                 StaticConfiguration config = new StaticConfiguration(logger, appName, nativeLibDir, rootDir,
-                        appDir, classLoader, dexDir, dexThumb, appConfig, isDebuggable);
+                        appDir, classLoader, dexDir, dexThumb, appConfig, isDebuggable, context.getCodeCacheDir());
 
                 runtime = Runtime.initializeRuntimeWithConfiguration(config);
                 if (isDebuggable) {

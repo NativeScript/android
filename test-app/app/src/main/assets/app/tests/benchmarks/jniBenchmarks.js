@@ -578,7 +578,10 @@ exports.run = function () {
     // Yield to the looper between benchmarks so GC and queued work run outside timed rounds.
     function next() {
         if (index >= benchmarks.length) {
-            runContention();
+            require("./moduleBenchmarks").run(report, skipped, ROUNDS, SCALE, function (r) {
+                results.push.apply(results, r);
+                runContention();
+            });
             return;
         }
         gc();
