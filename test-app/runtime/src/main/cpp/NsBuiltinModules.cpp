@@ -381,7 +381,7 @@ MaybeLocal<Object> NsRuntimeBinding(Local<Context> context) {
 /*
  * URL and URLSearchParams for ns:url: the context's own, from the templates
  * their Init installed, rather than whatever the globals name by the time the
- * module is first required.
+ * module is first required. Plus the core's appUrlToPath.
  */
 MaybeLocal<Object> NsUrlBinding(Local<Context> context) {
     Isolate* isolate = v8::Isolate::GetCurrent();
@@ -394,7 +394,8 @@ MaybeLocal<Object> NsUrlBinding(Local<Context> context) {
                  .FromMaybe(false) ||
         !binding->Set(context, ArgConverter::ConvertToV8String(isolate, "URLSearchParams"),
                       searchParams)
-                 .FromMaybe(false)) {
+                 .FromMaybe(false) ||
+        !nativescript::common::loader::BuildNsUrlBinding(context, binding)) {
         return MaybeLocal<Object>();
     }
     return binding;

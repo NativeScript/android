@@ -667,7 +667,7 @@ shim re-exports every member unchanged. **Experimental.**
 |---|---|
 | `URL` | The runtime's `URL` constructor: the very function the global of that name was created with, so `require("ns:url").URL === globalThis.URL` unless the app has reassigned the global. `toJSON()` returns `href`, as WHATWG specifies, so `JSON.stringify(url)` is the href string. |
 | `URLSearchParams` | Likewise the runtime's `URLSearchParams` constructor. |
-| `fileURLToPath(url)` | Converts a `file:` URL (a string, or any object with a string `href`, so a `URL` from another realm works) to an absolute path, percent-decoding it. |
+| `fileURLToPath(url)` | Converts a `file:` or `app:` URL (a string, or any object with a string `href`, so a `URL` from another realm works) to an absolute path, percent-decoding it. |
 | `pathToFileURL(path)` | Converts an absolute path to a `file:` URL, returning this module's `URL`. |
 
 `URLPattern` stays a global only: Node's `node:url` has no counterpart, and
@@ -682,17 +682,27 @@ so this package ships no declaration of its own for it.
 The converters parse through the module's own `URL`, so `file://localhost/x` is
 accepted (the URL spec folds a `localhost` authority to none) while any other
 host throws, and the query and fragment are never part of the path.
-`fileURLToPath` rejects a non-`file:` scheme and rejects `%2F` in the path
-rather than decoding a separator into it. `pathToFileURL` returns a real `URL`
+`fileURLToPath` rejects any other scheme and rejects `%2F` in the path
+rather than decoding a separator into it. An `app:` URL (`app:///<path below
+the app root>`, the runtime's name for an app file, also taken by `import`,
+`require` and `new Worker`) converts to the file's real path in every origin
+mode, so the result works with file APIs; Node accepts only `file:`. A
+`file:` URL in the runtime's own spelling of an app file (the `/app` virtual
+root, so iOS's default `import.meta.url`) gives the real path the same way,
+and every result is the canonical path `require.resolve` gives. Its host
+must be empty or `localhost` too: `app://images/x.png` names no file, where
+`app:///images/x.png` does. A trailing `/` is kept, as for `file:`. `pathToFileURL` returns a real `URL`
 and requires an **absolute** path: Node resolves a relative one against the
 process working directory, and there is no such thing here.
 
 ```js
 const { fileURLToPath, pathToFileURL } = require("ns:url");
 
-fileURLToPath("file:///app/src/main.js"); // "/app/src/main.js"
-fileURLToPath("file://localhost/app/a.js"); // "/app/a.js"
-fileURLToPath("file:///app/a.js?v=2#frag"); // "/app/a.js"
+fileURLToPath("file:///data/src/main.js"); // "/data/src/main.js"
+fileURLToPath("file://localhost/data/a.js"); // "/data/a.js"
+fileURLToPath("file:///data/a.js?v=2#frag"); // "/data/a.js"
+fileURLToPath("app:///images/logo.png"); // "<app root>/images/logo.png"
+fileURLToPath("file:///app/images/logo.png"); // the same file
 
 pathToFileURL("/app/my file.js").href; // "file:///app/my%20file.js"
 ```
@@ -702,7 +712,8 @@ Its `TypeError` messages are Node's:
 | condition | message |
 |---|---|
 | argument is neither a string nor a URL-like object, or is unparseable | `The "path" argument must be of type string or an instance of URL.` |
-| non-`file:` scheme | `The URL must be of scheme file` |
+| a scheme other than `file:` and `app:` | `The URL must be of scheme file` |
+| an `app:` URL with an opaque path (`app:x.png`) | `File URL path must be absolute` |
 | a host other than `localhost` or empty | `File URL host must be "localhost" or empty` |
 | `%2F` in the path | `File URL path must not include encoded / characters` |
 | `pathToFileURL` given a non-string | `The "path" argument must be of type string.` |
@@ -775,7 +786,7 @@ unmodified where a shim exists:
 | module | exports | notes |
 |---|---|---|
 | `node:util` | `inspect`, `format`, `TextEncoder`, `TextDecoder` | Re-exports `ns:util`'s members unchanged (`nodeUtil.inspect === nsUtil.inspect`) from a **distinct, separately frozen module object**. `TextEncoder`/`TextDecoder` are the globals of those names, as they are in Node. Documented as partial. |
-| `node:url` | `URL`, `URLSearchParams`, `fileURLToPath`, `pathToFileURL` | Re-exports `ns:url`'s members unchanged (`nodeUrl.fileURLToPath === nsUrl.fileURLToPath`) from a **distinct, separately frozen module object**; the converters are Node-strict and throw Node's messages. Documented as partial — no legacy `url.parse`/`format`/`resolve`, and no `URLPattern` (Node's `node:url` has none). |
+| `node:url` | `URL`, `URLSearchParams`, `fileURLToPath`, `pathToFileURL` | Re-exports `ns:url`'s members unchanged (`nodeUrl.fileURLToPath === nsUrl.fileURLToPath`) from a **distinct, separately frozen module object**; the converters throw Node's messages, and `fileURLToPath` also takes `app:` URLs. Documented as partial — no legacy `url.parse`/`format`/`resolve`, and no `URLPattern` (Node's `node:url` has none). |
 | `node:module` | `createRequire` | Re-exports `ns:module`'s `createRequire` unchanged from a **distinct, separately frozen module object**. `createPumpingRequire` is deliberately absent: it has no Node counterpart, so code written against this shim keeps running on Node. `require.cache` is not implemented (`require.resolve` and `require.main` are), and neither is any other `node:module` member (`Module`, `builtinModules`, `isBuiltin`, `register`, `syncBuiltinESMExports`). Documented as partial. |
 | `node:worker_threads` | the messaging and thread surface — see [worker-threads.md](worker-threads.md) | The channel half (`MessagePort`, `MessageChannel`, `BroadcastChannel`, `receiveMessageOnPort`) is the real implementation, the same objects the globals of those names hold; the thread half is a bridge over the `Worker` that `ns:worker_threads` exports. The channel half has no `ns:` counterpart — its surface tracks Node's, so there is nothing for a standard module to own. The one place it breaks the absent-not-throwing rule below is deliberate: `postMessageToThread` and `moveMessagePortToContext` are present and throw an `Error` naming themselves, because silently missing thread-addressed messaging reads as a delivery bug rather than as an unsupported call. Documented as partial. |
 

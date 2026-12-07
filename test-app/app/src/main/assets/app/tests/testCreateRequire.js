@@ -91,7 +91,6 @@ describe("createRequire", function () {
             expect(req("./target.js").tag).toBe("createrequire-target");
         });
 
-        // import.meta.url under "appSchemeOrigins": true.
         it("accepts an app: URL string", function () {
             var req = nsModule.createRequire("app:///esm/createrequire/anything.js");
             expect(req("./target.js").tag).toBe("createrequire-target");
