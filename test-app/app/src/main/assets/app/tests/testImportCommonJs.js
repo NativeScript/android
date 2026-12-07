@@ -239,10 +239,10 @@ describe("import() of CommonJS and .js files", function () {
             return Promise.all([moduleCache(fixtureDir + "/plain.js"),
                                 moduleCache(fixtureDir + "/esm-syntax.js")]);
         }).then(function (headers) {
-            expect(headers[0].version).toBe(2);
+            expect(headers[0].version).toBe(3);
             expect(headers[0].format).toBe(1);
             expect(headers[0].payloadLength).toBe(0);
-            expect(headers[1].version).toBe(2);
+            expect(headers[1].version).toBe(3);
             expect(headers[1].format).toBe(2);
             expect(headers[1].payloadLength).toBeGreaterThan(0);
             done();

@@ -64,6 +64,12 @@ std::string ScriptUrlPath(const std::string& url,
     return nativescript::common::loader::OriginToPath(url, config).value_or(std::string());
 }
 
+// A script URL naming a file on the device: file:, or app: for one below the
+// app root (what appSchemeOrigins reports).
+bool IsLocalScriptUrl(const std::string& url) {
+    return url.rfind("file://", 0) == 0 || url.rfind("app:", 0) == 0;
+}
+
 std::string JsonDump(const json& value) {
     // replace invalid UTF-8 instead of throwing across the JNI boundary
     return value.dump(-1, ' ', false, json::error_handler_t::replace);
@@ -327,14 +333,14 @@ std::string MaybeRewriteSourceMapURL(const std::string& message,
     }
 
     std::string path;
-    if (sourceMapURL.rfind("file://", 0) == 0) {
+    if (IsLocalScriptUrl(sourceMapURL)) {
         path = ScriptUrlPath(sourceMapURL, config);
     } else if (sourceMapURL[0] == '/') {
         path = sourceMapURL;
     } else {
         // Relative to the script url, e.g. "bundle.js.map".
         std::string scriptUrl = params.value("url", "");
-        if (scriptUrl.rfind("file://", 0) != 0) {
+        if (!IsLocalScriptUrl(scriptUrl)) {
             return message;
         }
         std::string scriptPath = ScriptUrlPath(scriptUrl, config);
@@ -1009,7 +1015,7 @@ std::string JsV8InspectorClient::HandleLoadNetworkResource(long long msgId, cons
     std::string path;
     if (url.rfind(kSourceMapScheme, 0) == 0) {
         path = url.substr(strlen(kSourceMapScheme));
-    } else if (url.rfind("file://", 0) == 0) {
+    } else if (IsLocalScriptUrl(url)) {
         path = ScriptUrlPath(url, *loaderConfig_);
     } else {
         // Reply with a protocol error (not success:false) so DevTools falls
