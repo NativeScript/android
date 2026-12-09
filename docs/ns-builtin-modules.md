@@ -417,6 +417,105 @@ writable, enumerable, configurable data properties. On Android the global
 `interop` has exactly one member, `escapeException`; it is a plain object, not
 the `ns:interop` namespace. New code should import from the modules.
 
+### `ns:native`
+
+Native APIs as modules (RFC rfcs#58). **Experimental.**
+
+`ns:native` is the base module, with three exports:
+
+| export | description |
+|---|---|
+| `namespace(specifier)` | The namespace object for `ns:native/<platform>/<namespace>`. |
+| `resolve(specifier)` | The value of `ns:native/<platform>/<namespace>/<Name>`; throws an `Error` naming why when the namespace doesn't export it. |
+| `tryResolve(specifier)` | The same value, or `undefined` when it is absent. |
+
+```js
+const { namespace, resolve, tryResolve } = require("ns:native");
+
+const widgets = namespace("ns:native/android/android.widget");
+const button = new widgets.Button(context);
+
+const onClick = resolve("ns:native/android/android.view/View.OnClickListener");
+const RecyclerView = tryResolve("ns:native/android/androidx.recyclerview.widget/RecyclerView"); // undefined unless the app bundles it
+```
+
+#### Specifiers
+
+```
+ns:native/<platform>/<namespace>          a namespace
+ns:native/<platform>/<namespace>/<Name>   a single symbol (resolve() and tryResolve() only)
+ns:native/shared/<library>                a cross-platform native library
+```
+
+- On Android a namespace is a JVM package (`android.view`, `java.util`, the
+  app's own packages), Java and Kotlin declarations alike. On iOS it is a
+  clang module (`Foundation`, `UIKit`); `ios`, `visionos` and `macos` all name
+  the running target's metadata there.
+- A symbol is the last `/` segment. A nested type is `Outer.Inner`, as many
+  levels deep as it nests: `ns:native/android/android.view/View.OnClickListener`.
+- Any other platform segment (`ios` on Android, `windows`, ...) is well
+  formed: its namespace exists, and every name in it is absent.
+- `ns:native/<platform>` alone, an empty segment, or a symbol specifier passed
+  to `namespace()` or imported is an error: a `TypeError` from the functions,
+  an `Error` from `require()` and `import`.
+
+#### Namespace objects
+
+A namespace object is a lazy, read-only view over the runtime's binding cache:
+
+- One object per namespace and realm. `namespace()`, `require()` of the
+  namespace specifier, and the namespace module's `default` export are all the
+  same object.
+- A member is the very value the global of that name holds:
+  `namespace("ns:native/android/android.view").View === android.view.View`,
+  and `resolve("ns:native/android/android.view/View.OnClickListener") ===
+  android.view.View.OnClickListener`. Members are bound on first read and kept
+  as non-enumerable, read-only, non-configurable own properties.
+- A name the namespace doesn't export, one absent from the running app's
+  metadata, and one whose native type the process lacks all read as
+  `undefined`. So does every name of a namespace the metadata has no entry for,
+  and of another platform's namespace.
+- `in` and `hasOwnProperty` report `true` exactly for names that read as a
+  value. The object enumerates nothing: `Object.keys()` lists no members,
+  touched or not.
+- Assigning, defining or deleting a member fails (a `TypeError` in strict
+  code). `Object.freeze()` and `Object.preventExtensions()` throw a
+  `TypeError`: the object stays extensible so members can bind on first read.
+
+#### As modules
+
+`import widgets from "ns:native/android/android.widget"` and `await import(...)`
+load a module whose only export is `default`, the namespace object. Named
+imports from a namespace (`import { Button } from "ns:native/android/android.widget"`)
+are the bundler's to lower to `namespace()` reads; the runtime module has no
+named exports, so unlowered code fails to link.
+
+*Platform note (Android):* a package exports the classes and interfaces it
+declares directly: never a subpackage (`namespace("ns:native/android/android").view`
+is `undefined`), and never a name containing `$`. Nested types are reached
+from their outer type, through `resolve()` or a property read. A Kotlin
+companion is the nested name it has in Kotlin source:
+`resolve(".../KotlinClassWithCompanion.Companion")` is the companion object,
+as `KotlinClassWithCompanion.Companion` is, while the `Outer$Companion` class
+itself is not exported. Only types in the static metadata resolve, as for the
+global package objects; a type the metadata lists but the device lacks (one
+from a later API level) reads as `undefined` here, where the global's package
+property throws. Android metadata describes JVM types only, so every name of
+an `ns:native/shared/<library>` namespace is absent.
+
+*Platform note (iOS):* a namespace exports what its module declares plus
+everything the modules it re-exports declare, as clang and Swift see it, and
+the generator records each module's re-exports in the metadata.
+`ns:native/shared/<library>` resolves against the target's own metadata.
+
+*Platform note:* `namespace()` and `resolve()` share the lazy binding cache
+with the global objects, so whichever path reaches an entry first creates its
+value, and the extras the global path installs (on Android, an interface's
+`Symbol.hasInstance` and `org.json.JSONObject.from`) are there either way. The
+namespace modules are not registry rows: the module resolver serves any
+`ns:native/` specifier from that one family, so they are not listed among the
+rows below.
+
 ### `ns:module`
 
 The module-loader control surface: import-map vocabulary, registry
@@ -1341,9 +1440,10 @@ resolvers read the same table differently:
 - The **`ns:`/`node:` resolver** — the app-facing one, behind `require()`,
   `import` and `import()` — serves only rows *not* marked internal-only. An
   internal-only specifier fails exactly as a name absent from the table does.
-  Eleven rows are public today: `ns:interop`, `ns:interop/android`,
-  `ns:module`, `ns:runtime`, `ns:url`, `ns:util`, `ns:worker_threads`,
-  `node:module`, `node:url`, `node:util`, `node:worker_threads`.
+  Twelve rows are public today: `ns:interop`, `ns:interop/android`,
+  `ns:module`, `ns:native`, `ns:runtime`, `ns:url`, `ns:util`,
+  `ns:worker_threads`, `node:module`, `node:url`, `node:util`,
+  `node:worker_threads`.
 - The **internal require** builtins receive (previous section) is the only
   thing that can name an internal-only row. Seven rows are marked that way:
   `internal/broadcast-channel`, `internal/dom-exception`, `internal/events`,

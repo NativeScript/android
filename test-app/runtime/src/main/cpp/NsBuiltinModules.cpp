@@ -14,6 +14,7 @@
 #include "LeakProbe.h"
 #endif
 #include "Messaging.h"
+#include "NativeNamespaces.h"
 #include "NativeScriptAssert.h"
 #include "NativeScriptException.h"
 #include "Runtime.h"
@@ -72,6 +73,7 @@ constexpr Registration kRegistry[] = {
         {"ns:interop", BuiltinId::kNsInterop, nullptr},
         {"ns:interop/android", BuiltinId::kNsInteropAndroid, NsInteropAndroidBinding},
         {"ns:module", BuiltinId::kNsModule, NsModuleBinding},
+        {"ns:native", BuiltinId::kNsNative, NativeNamespaces::Binding},
         {"ns:runtime", BuiltinId::kNsRuntime, NsRuntimeBinding},
         {"ns:url", BuiltinId::kNsUrl, NsUrlBinding},
         {"ns:util", BuiltinId::kNsUtil, NsUtilBinding},
@@ -584,6 +586,10 @@ MaybeLocal<Object> NsBuiltinModules::GetExports(Local<Context> context,
 
 MaybeLocal<Module> NsBuiltinModules::GetModule(Local<Context> context,
                                                const std::string& specifier) {
+    // A family of specifiers, not a registry entry: one module per namespace.
+    if (NativeNamespaces::IsNamespaceSpecifier(specifier)) {
+        return NativeNamespaces::GetModule(context, specifier);
+    }
     /*
      * The module system is the app-facing entry point; the internal tier only
      * exists behind the require builtins receive.

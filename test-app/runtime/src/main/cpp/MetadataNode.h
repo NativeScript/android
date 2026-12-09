@@ -106,6 +106,28 @@ class MetadataNode {
         }
 
         /*
+         * The package node a dotted JVM package name (`android.view`) names in
+         * the static metadata, or null. Like the package objects, it sees only
+         * the static tree, never the reflection fallback.
+         */
+        static MetadataNode* FindStaticPackage(const std::string& dottedName);
+
+        enum class PackageMemberLookup { kFound, kAbsent, kMissingAtRuntime };
+
+        /*
+         * The value `path` names in `package`: path[0] is a class or interface
+         * the package declares (never a subpackage), each later segment a type
+         * nested in the previous one. `out` is the value the property chain
+         * from the package object reads, extras included, so it is the same
+         * object whichever path reaches it first. kMissingAtRuntime for a type
+         * the metadata lists but the device lacks, where the package object's
+         * property throws instead.
+         */
+        static PackageMemberLookup ResolvePackageMember(v8::Isolate* isolate, MetadataNode* package,
+                                                        const std::vector<std::string>& path,
+                                                        v8::Local<v8::Value>& out);
+
+        /*
          * The mask of an instance of this interface's DEFAULT_OVERRIDING_SUFFIX class: bit i
          * is set when the implementation object has an own property named the i-th of the
          * interface's default method names (com.tns.Runtime.getDefaultMethodNames) that a call
@@ -256,6 +278,9 @@ class MetadataNode {
         static bool GetExtendLocation(v8::Isolate* isolate, std::string& extendLocation, bool isTypeScriptExtend);
         static ExtendedClassCacheData GetCachedExtendedClassData(v8::Isolate* isolate, const std::string& proxyClassName);
 
+        // What a package's class or interface member carries however it is
+        // reached. Idempotent.
+        static void InitPackageMember(v8::Isolate* isolate, MetadataNode* package, MetadataEntry& child, v8::Local<v8::Value> member);
         static void RegisterSymbolHasInstanceCallback(v8::Isolate* isolate, MetadataEntry& entry, v8::Local<v8::Value> interface);
         static void SymbolHasInstanceCallback(const v8::FunctionCallbackInfo<v8::Value>& info);
         static std::string GetJniClassName(MetadataEntry& entry);

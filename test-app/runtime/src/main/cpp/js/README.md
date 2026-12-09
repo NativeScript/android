@@ -78,6 +78,9 @@ module.exports = somethingTheCallSiteNeeds;
   requires both modules (and `ns:runtime` for `escapeException`): the same
   one-file-per-surface split as a `node:` shim, with the compat file as the
   only consumer that knows the globals exist.
+- `ns-native.js` is `ns:native` (`namespace`/`resolve`/`tryResolve`). The
+  `ns:native/<platform>/<package>` namespace modules it reads are no files of
+  their own: `NativeNamespaces.cpp` serves that whole specifier family.
 - Destructure `binding` and `primordials` once, at the top of the file, so the
   file's dependencies are visible and greppable.
 
