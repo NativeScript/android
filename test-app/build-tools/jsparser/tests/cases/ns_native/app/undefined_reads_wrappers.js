@@ -29,8 +29,8 @@ var osStar = __importStar(require("ns:native/android/android.os"));
 var osDefault = __importDefault(require("ns:native/android/android.os"));
 var nsStar = __importStar(require("ns:native"));
 
-exports.star = osStar.Handler.extend({ warnImportStarMember: function () { } });
-exports.starCallback = new osStar.Handler.Callback({ warnImportStarCallback: function () { return true; } });
-exports.importDefault = osDefault.Handler.extend({ warnImportDefaultMember: function () { } });
+exports.star = osStar.Handler.extend({ undefinedImportStarMember: function () { } });
+exports.starCallback = new osStar.Handler.Callback({ undefinedImportStarCallback: function () { return true; } });
+exports.importDefault = osDefault.Handler.extend({ undefinedImportDefaultMember: function () { } });
 exports.starDefault = osStar.default.Handler.extend({ wrapperImportStarDefault: function () { } });
 exports.starNamespace = nsStar.namespace("ns:native/android/android.os").Handler.extend({ wrapperImportStarNamespace: function () { } });

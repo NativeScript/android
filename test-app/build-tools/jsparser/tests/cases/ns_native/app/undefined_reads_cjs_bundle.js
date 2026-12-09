@@ -8,7 +8,7 @@ exports.modules = {
 
 async function lazyMember() {
     const m = await Promise.resolve(/* import() */).then(__webpack_require__.t.bind(__webpack_require__, "ns:native/android/android.os", 23));
-    return m.Handler.extend({ warnFakeNamespaceMember() { } });
+    return m.Handler.extend({ undefinedFakeNamespaceMember() { } });
 }
 async function lazyDefault() {
     const m = await Promise.resolve(/* import() */).then(__webpack_require__.t.bind(__webpack_require__, "ns:native/android/android.os", 23));

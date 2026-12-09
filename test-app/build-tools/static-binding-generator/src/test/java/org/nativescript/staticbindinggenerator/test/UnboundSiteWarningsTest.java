@@ -83,137 +83,45 @@ public class UnboundSiteWarningsTest {
     }
 
     @Test
-    public void reportsNsNativeTypesMissingFromTheClasspathButNotThoseItHas() throws Exception {
+    public void reportsSkippedSitesAndClassSyntaxOnlyForClassesOnTheClasspath() throws Exception {
         Generator generator = generate(Arrays.asList(
-                "ref\tlib.view.Widget\tapp/a.js:1:5\textends\tlib.view\tWidget\t0\tlib.view.Widget*app_a*1*5**draw***",
-                "ref\tlib.view.Widget.Listener\tapp/a.js:2:5\timplements\tlib.view\tWidget.Listener\t0\t",
-                "ref\tlib.view.Missing\tapp/a.js:3:5\textends\tlib.view\tMissing\t0\tlib.view.Missing*app_a*3*5**draw***",
-                "ref\tcom.unknown.Thing\tapp/a.js:4:5\timplements\tcom.unknown\tThing\t0\t"),
-                "lib.view.Widget*app_a*1*5**draw***",
-                "lib.view.Missing*app_a*3*5**draw***");
+                "skip\tlib.view.Widget\tapp/s.js:1:1\tit has a spread or computed member",
+                "skip\tlib.view.Typo\tapp/s.js:2:1\tit has a spread or computed member",
+                "skip\tjQuery.fn\tapp/s.js:3:1\tit has a spread or computed member",
+                "class\tlib.view.Widget\tapp/c.js:1:1\tMine",
+                "class\tlib.view.Widget\tapp/c.js:2:1\t",
+                "class\tReact.Component\tapp/c.js:3:1\tComponent"));
 
-        Assert.assertEquals(Collections.emptyList(), at(generator, "app/a.js:1:5"));
-        Assert.assertEquals(Collections.emptyList(), at(generator, "app/a.js:2:5"));
-        List<String> missing = at(generator, "app/a.js:3:5");
-        Assert.assertEquals(generator.getUnboundSiteWarnings().toString(), 1, missing.size());
-        Assert.assertTrue(missing.get(0), missing.get(0).contains("lib.view.Missing, which it reaches through ns:native, is not on the classpath the static binding generator reads"));
-        Assert.assertTrue(at(generator, "app/a.js:4:5").get(0).contains("the implementation of com.unknown.Thing"));
-        // The row's own missing base is reported once, by the ref.
-        Assert.assertEquals(Collections.emptyList(), at(generator, "app_a:3:5"));
-    }
-
-    @Test
-    public void reportsSkippedSitesAndClassSyntaxOnlyForJavaTypes() throws Exception {
-        Generator generator = generate(Arrays.asList(
-                "warn\tWarning: app/w.js:9:9: printed as is.",
-                "skip\tlib.view.Widget\tapp/s.js:1:1\tit has a spread or computed member\t0",
-                "skip\tlib.view.Typo\tapp/s.js:2:1\tit has a spread or computed member\t0",
-                "skip\tjQuery.fn\tapp/s.js:3:1\tit has a spread or computed member\t0",
-                "skip\tanything.Else\tapp/s.js:4:1\tit has a spread or computed member\t1",
-                "class\tlib.view.Widget\tapp/c.js:1:1\tMine\t0",
-                "class\tReact.Component\tapp/c.js:2:1\tComponent\t0",
-                "class\tcom.unknown.Thing\tapp/c.js:3:1\tFromNs\t1"));
-
-        Assert.assertTrue(generator.getUnboundSiteWarnings().contains("Warning: app/w.js:9:9: printed as is."));
-        Assert.assertEquals(1, at(generator, "app/s.js:1:1").size());
-        Assert.assertEquals(1, at(generator, "app/s.js:2:1").size());
-        Assert.assertEquals(Collections.emptyList(), at(generator, "app/s.js:3:1"));
-        Assert.assertEquals(1, at(generator, "app/s.js:4:1").size());
+        Assert.assertTrue(at(generator, "app/s.js:1:1").get(0).contains("the class extending lib.view.Widget is generated at runtime instead of prebuilt: it has a spread or computed member"));
         Assert.assertTrue(at(generator, "app/c.js:1:1").get(0).contains("class Mine extends lib.view.Widget with class syntax"));
-        Assert.assertEquals(Collections.emptyList(), at(generator, "app/c.js:2:1"));
-        Assert.assertEquals(1, at(generator, "app/c.js:3:1").size());
+        Assert.assertTrue(at(generator, "app/c.js:2:1").get(0).contains("an anonymous class extends lib.view.Widget with class syntax"));
+        Assert.assertEquals(generator.getUnboundSiteWarnings().toString(), 3, generator.getUnboundSiteWarnings().size());
     }
 
     @Test
-    public void reportsRowsWhoseJavaBaseItCannotBind() throws Exception {
+    public void reportsOnlyRowsWhoseClassOnTheClasspathItCannotExtend() throws Exception {
         Generator generator = generate(Collections.singletonList("named\torg.example.Named\tapp/r.js:3:7"),
                 "lib.view.Wigdet*app_r*1*1**draw***",
                 "Backbone.Model*app_r*2*1**render***",
                 "*****run*org.example.Named*app/r.js*",
                 "lib.view.Sealed*app_r*4*1**draw***",
-                "lib.view.Widget*app_r*5*1**draw***lib.view.NoListener");
+                "lib.view.Widget*app_r*5*1**draw***lib.view.NoListener",
+                "lib.view.Sealed*****draw*org.example.SealedNamed*app/r.js*");
 
-        Assert.assertTrue(at(generator, "app_r:1:1").get(0).contains("lib.view.Wigdet is not on the classpath the static binding generator reads"));
-        Assert.assertEquals(Collections.emptyList(), at(generator, "app_r:2:1"));
-        Assert.assertTrue(at(generator, "app/r.js:3:7").get(0).contains("the class org.example.Named is generated at runtime instead of prebuilt: the static binding generator cannot tell its base class"));
         Assert.assertTrue(at(generator, "app_r:4:1").get(0).contains("lib.view.Sealed is final"));
-        Assert.assertTrue(at(generator, "app_r:5:1").get(0).contains("its interface lib.view.NoListener is not on the classpath"));
-    }
-
-    @Test
-    public void dropsRowsWhoseNsNativeNamespaceLacksTheType() throws Exception {
-        Generator generator = generate(Arrays.asList(
-                "ref\tlib.view.Widget\tapp/b.js:1:5\textends\tlib\tview.Widget\t0\tlib.view.Widget*app_b*1*5**draw***",
-                "ref\tlib.view.Widget.Listener\tapp/b.js:2:5\timplements\tlib.view.Widget\tListener\t0\tlib.view.Widget.Listener*app_b*2*5**on***",
-                "ref\tlib.view.Widget\tapp/b.js:3:5\textends\tlib.view\tWidget\t0\tlib.view.Widget*app_b*3*5**draw***",
-                "ref\tlib.view.Widget\tapp/b.js:4:5\textends\tlib\tview.Widget\t1\tlib.view.Widget*****draw*org.example.Named*app/b.js*"),
-                "lib.view.Widget*app_b*1*5**draw***",
-                "lib.view.Widget.Listener*app_b*2*5**on***",
-                "lib.view.Widget*app_b*3*5**draw***",
-                "lib.view.Widget*****draw*org.example.Named*app/b.js*");
-
-        Assert.assertTrue(at(generator, "app/b.js:1:5").get(0).contains(
-                "the class extending lib.view.Widget fails at runtime, so no class is prebuilt for it: ns:native/android/lib has no type view.Widget; lib.view.Widget is a type of ns:native/android/lib.view."));
-        Assert.assertTrue(at(generator, "app/b.js:2:5").get(0).contains("ns:native/android/lib.view.Widget has no type Listener"));
-        Assert.assertEquals(Collections.emptyList(), at(generator, "app/b.js:3:5"));
-        Assert.assertTrue(at(generator, "app/b.js:4:5").get(0).contains("ns:native/android/lib has no type view.Widget"));
-        List<String> generated = generatedJavaFiles();
-        Assert.assertEquals(generated.toString(), 1, generated.size());
-    }
-
-    @Test
-    public void reportsNoMissingTryResolveTypeAndNoDistantPackageMember() throws Exception {
-        Generator generator = generate(Arrays.asList(
-                "ref\tlib.view.Future\tapp/o.js:1:5\textends\tlib.view\tFuture\t1\tlib.view.Future*app_o*1*5**draw***",
-                "skip\tlib.view.extra.Callbacks\tapp/o.js:2:1\tit has a spread or computed member\t0",
-                "class\tlib.view.extra.Callbacks\tapp/o.js:3:1\t\t0",
-                "class\tlib.view.Wigdet\tapp/o.js:4:1\t\t0"),
-                "lib.view.Future*app_o*1*5**draw***",
-                "lib.view.extra.Callbacks*app_o*5*1**onCreate***");
-
-        Assert.assertEquals(Collections.emptyList(), at(generator, "app/o.js:1:5"));
-        Assert.assertEquals(Collections.emptyList(), at(generator, "app_o:1:5"));
-        Assert.assertEquals(Collections.emptyList(), at(generator, "app/o.js:2:1"));
-        Assert.assertEquals(Collections.emptyList(), at(generator, "app/o.js:3:1"));
-        Assert.assertTrue(at(generator, "app/o.js:4:1").get(0).contains("an anonymous class extends lib.view.Wigdet with class syntax"));
-        Assert.assertEquals(Collections.emptyList(), at(generator, "app_o:5:1"));
-    }
-
-    @Test
-    public void dropsOnlyTheRejectedSiteOfANamedClass() throws Exception {
-        generate(Collections.singletonList(
-                "ref\tlib.view.Widget\tapp/n.js:1:5\textends\tlib\tview.Widget\t0\tlib.view.Widget*****draw*org.example.Widget*app/n.js*"),
-                "lib.view.Widget*****draw*org.example.Widget*app/n.js*",
-                "lib.view.Widget*****draw*org.example.Widget*app/m.js*");
-
-        List<String> generated = generatedJavaFiles();
-        Assert.assertEquals(generated.toString(), 1, generated.size());
-        Assert.assertTrue(generated.toString(), generated.get(0).endsWith("Widget.java"));
+        Assert.assertTrue(at(generator, "app/r.js").get(0).contains("lib.view.Sealed is final"));
+        Assert.assertEquals(generator.getUnboundSiteWarnings().toString(), 2, generator.getUnboundSiteWarnings().size());
     }
 
     @Test
     public void skipsRowsItCannotParse() throws Exception {
-        Generator generator = generate(Collections.singletonList(
-                "ref\tlib.view.Widget\tapp/s*t.js:1:5\textends\tlib.view\tWidget\t0\tlib.view.Widget*app_s*t*1*5**draw***"),
+        Generator generator = generate(Collections.emptyList(),
                 "lib.view.Widget*app_s*t*1*5**draw***",
                 "lib.view.Widget*app_v*1*5**draw***");
 
-        Assert.assertEquals(generator.getUnboundSiteWarnings().toString(), Collections.emptyList(), generator.getUnboundSiteWarnings());
+        Assert.assertEquals(Collections.emptyList(), generator.getUnboundSiteWarnings());
         List<String> generated = generatedJavaFiles();
         Assert.assertEquals(generated.toString(), 1, generated.size());
-    }
-
-    @Test
-    public void reportsAGlobalChainTypeAnOptionalNsNativeRefNamesToo() throws Exception {
-        Generator generator = generate(Collections.singletonList(
-                "ref\tlib.view.Future\tapp/f.js:1:5\textends\tlib.view\tFuture\t1\tlib.view.Future*app_f*1*5**draw***"),
-                "lib.view.Future*app_f*1*5**draw***",
-                "lib.view.Future*app_g*2*1**draw***");
-
-        Assert.assertEquals(Collections.emptyList(), at(generator, "app_f:1:5"));
-        List<String> global = at(generator, "app_g:2:1");
-        Assert.assertEquals(generator.getUnboundSiteWarnings().toString(), 1, global.size());
-        Assert.assertTrue(global.get(0), global.get(0).contains("lib.view.Future is not on the classpath the static binding generator reads"));
     }
 
     private List<String> generatedJavaFiles() throws Exception {

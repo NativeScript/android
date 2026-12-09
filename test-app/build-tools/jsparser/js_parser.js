@@ -202,7 +202,6 @@ function traverseAndAnalyseFilesDir(inputDir, err) {
 
 // Module ids of webpack's ns:native externals, from every file: a chunk can require a
 // module another chunk defines. A factory of one requires or imports the ns:native module.
-// A file's own module of an id shadows another file's.
 const nsNativeExternals = {};
 const nsNativeExternalsByFile = {};
 // ASTs the pre-pass parsed, handed to the visit instead of parsing those files again.
@@ -327,7 +326,6 @@ const visitAst = function (path, data, err) {
     const fileNsNative = nsNativeInApp ? nsNative.create({
       externals: nsNativeExternals,
       localExternals: nsNativeExternalsByFile[data.filePath],
-      ast: data.ast,
       isEsModuleFile: isESModule,
     }) : null;
 

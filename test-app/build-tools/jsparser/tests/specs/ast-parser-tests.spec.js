@@ -218,110 +218,32 @@ describe("parser/js_parser tests", function () {
 
         it("binds nothing for other platforms", function () {
             expect(rows.filter(row => /foreignPlatform|foreignShared/.test(row[5]))).toEqual([]);
-            expect(warnings.filter(warning => warning.indexOf("UIView") > -1 || warning.indexOf("sqlite3") > -1)).toEqual([]);
         });
 
-        it("warns about each specifier it cannot read statically", function () {
-            for (const text of ["warnVarSpecifier", "warnConcatenated", "warnTemplate", "notUsedForABinding"]) {
-                expect(warningsAt("warnings.js", text).filter(w => /specifier passed to ns:native's (namespace|tryResolve)\(\) is not a string literal/.test(w)).length)
-                    .withContext(text).toBe(1);
-            }
-            expect(warningsAt("warnings.js", "warnRequire").filter(w => w.indexOf("require() specifier is not a string literal") > -1).length).toBe(1);
-            expect(warningsAt("warnings.js", "warnVarSpecifier").filter(w => w.indexOf("the extend of nsNative.namespace(...).View is generated at runtime instead of prebuilt") > -1).length).toBe(1);
-        });
-
-        it("warns about each class it cannot prebuild, and names the reason", function () {
+        it("warns only about classes on its classpath that it cannot prebuild", function () {
             const expectations = [
-                ["warnings.js", "warnComputed", "a computed member is read from an ns:native value"],
-                ["warnings.js", "warnReassigned", "'reassigned' is reassigned"],
-                ["warnings.js", "warnMissing", "android.view.NoSuchView, which it reaches through ns:native, is not on the classpath the static binding generator reads"],
-                ["warnings.js", "warnMissingInterface", "android.view.View.NoSuchListener, which it reaches through ns:native, is not on the classpath the static binding generator reads"],
-                ["warnings.js", "warnSpread", "it has a spread or computed member"],
-                ["warnings.js", "WarnClassSyntax", "with class syntax"],
-                ["warnings.js", "warnGlobalTypo", "android.view.Viewz is not on the classpath the static binding generator reads", "warnings"],
-                ["warnings.js", "warnGlobalSpread", "it has a spread or computed member"],
-                ["warnings.js", "warnGlobalFinal", "android.widget.FinalWidget is final", "warnings"],
-                ["warnings.js", "WarnGlobalClassSyntax", "with class syntax"],
-                ["warnings.mjs", "warnNamedImport", "has only a default export"],
+                ["sites.js", "reportedSpread", "the class extending android.view.View is generated at runtime instead of prebuilt: it has a spread or computed member"],
+                ["sites.js", "ReportedClassSyntax", "class ReportedClassSyntax extends android.view.View with class syntax"],
+                ["sites.js", "reportedGlobalSpread", "the class extending android.view.View is generated at runtime instead of prebuilt: it has a spread or computed member"],
+                ["sites.js", "reportedGlobalFinal", "android.widget.FinalWidget is final", "sites"],
+                ["sites.js", "ReportedGlobalClassSyntax", "class ReportedGlobalClassSyntax extends android.view.View with class syntax"],
             ];
             for (const [file, text, reason, rowFile] of expectations) {
                 expect(warningsAt(file, text, rowFile).filter(warning => warning.indexOf(reason) > -1).length).withContext(text).toBe(1);
             }
-            expect(warningsAt("warnings.js", "WarnNamedUnknownBase").filter(w => w.indexOf("the class org.example.WarnNamedUnknownBase is generated at runtime instead of prebuilt: the static binding generator cannot tell its base class") > -1).length).toBe(1);
-            expect(warningsAt("warnings.js", "exports.unresolvedInterface").filter(w => w.indexOf("cannot determine its Java interface(s) nsNative.namespace(...).View.OnClickListener") > -1).length).toBe(1);
-            expect(rows.filter(row => /warnSpread|warnUnresolvedInterface|warnComputed|warnReassigned|warnNamedImport/.test(row[5]))).toEqual([]);
+            expect(warnings.length).withContext(warnings.join("\n")).toBe(expectations.length);
         });
 
-        it("binds nothing the module namespace object or its wrappers lack, and warns that it is undefined at runtime", function () {
-            const undefinedHandler = via => new RegExp(" fails at runtime, so no class is prebuilt for it: Handler is undefined at runtime: it is read from " + via +
-                " ns:native/android/android\\.os, whose only member is default; read default\\.Handler, or import the module's default export");
-            const expectations = [
-                ["warnings_esm_bundle.mjs", "warnUndefinedMember", "the module namespace object of"],
-                ["warnings_esm_bundle.mjs", "warnUndefinedDestructured", "the module namespace object of"],
-                ["warnings.mjs", "warnNamespaceMember", "the module namespace object of"],
-                ["warnings_wrappers.js", "warnImportStarMember", "the object __importStar makes of"],
-                ["warnings_wrappers.js", "warnImportStarCallback", "the object __importStar makes of"],
-                ["warnings_wrappers.js", "warnImportDefaultMember", "the object __importDefault makes of"],
-            ];
-            for (const [file, text, via] of expectations) {
-                expect(warningsAt(file, text).filter(warning => undefinedHandler(via).test(warning)).length).withContext(text).toBe(1);
-            }
-            expect(warningsAt("warnings_cjs_bundle.js", "warnFakeNamespaceMember").filter(warning => warning.indexOf(" fails at runtime, so no class is prebuilt for it: Handler is undefined at runtime unless the app read it from ns:native/android/android.os before: it is read from the namespace object webpack's import() makes of ns:native/android/android.os, which copies only the members read so far; read default.Handler") > -1).length).toBe(1);
-            expect(warningsAt("warnings_esm_bundle.mjs", "warnUndefinedInterface").filter(warning => warning.indexOf("fails at runtime, so no class is prebuilt for it: it lists os.Handler.Callback (Handler is undefined at runtime") > -1).length).toBe(1);
-            expect(rows.filter(row => /warnUndefined|warnNamespaceMember|warnImport|warnFakeNamespace/.test(row[5]))).toEqual([]);
-            for (const [file, text, base] of [
-                ["warnings_esm_bundle.mjs", "esmBundleViaDefault", "android.os.Handler"],
-                ["warnings_wrappers.js", "wrapperImportStarDefault", "android.os.Handler"],
-                ["warnings_wrappers.js", "wrapperImportStarNamespace", "android.os.Handler"],
-                ["warnings_cjs_bundle.js", "wrapperFakeNamespaceDefault", "android.os.Handler"],
-            ]) {
-                expect(rowWithMethod(text)[0]).withContext(text).toBe(base);
-                expect(warningsAt(file, text)).withContext(text).toEqual([]);
-            }
+        it("binds the other sites of a file with malformed ns:native sites", function () {
+            expect(rowWithMethod("boundBesideMalformedSites")[0]).toBe("android.view.View");
+            expect(rows.filter(row => /silentBadName/.test(row[5]))).toEqual([]);
         });
 
-        it("leaves JavaScript extends, tryResolve() results and supported forms unreported", function () {
-            const unreported = [
-                ["warnings.js", "notJava"], ["warnings.js", "notJavaEither"], ["warnings.js", "NotJava extends"], ["raw_cjs.js", "rawCjsOptional"],
-                ["warnings_forms.js", "futureView"], ["warnings_forms.js", "localRootSpread"], ["warnings_forms.js", "LocalRootClass"],
-            ];
-            for (const [file, text] of unreported) {
-                expect(warningsAt(file, text)).withContext(text).toEqual([]);
-                expect(warningsAt(file, text, file.replace(/\.m?js$/, ""))).withContext(text).toEqual([]);
+        it("binds nothing the module namespace object or its wrappers lack", function () {
+            expect(rows.filter(row => /^undefined/.test(row[5]))).toEqual([]);
+            for (const text of ["esmBundleViaDefault", "wrapperImportStarDefault", "wrapperImportStarNamespace", "wrapperFakeNamespaceDefault"]) {
+                expect(rowWithMethod(text)[0]).withContext(text).toBe("android.os.Handler");
             }
-            const supported = ["bundle_esm_dev.mjs", "bundle_esm_prod.mjs", "bundle_cjs_dev.js", "bundle_cjs_prod.js", "vendor_cjs_prod.js", "raw.mjs", "raw_cjs.js", "equivalence/"];
-            expect(warnings.filter(warning => supported.some(file => warning.indexOf("Warning: " + file) === 0))).toEqual([]);
-        });
-
-        it("binds nothing the runtime would not find, and says why", function () {
-            const generatedAt = text => generatedFiles.filter(file => new RegExp("_warnings_forms_[0-9a-f]+_" + lineOf("warnings_forms.js", text) + "_").test(path.basename(file)));
-            expect(generatedAt("formsValid").length).toBe(1);
-            const expectations = [
-                ["warnSubpackage", "the class extending android.view.View fails at runtime, so no class is prebuilt for it: ns:native/android/android has no type view.View; android.view.View is a type of ns:native/android/android.view."],
-                ["warnSplitResolve", "ns:native/android/android has no type view.View; android.view.View is a type of ns:native/android/android.view."],
-                ["warnClassAsNamespace", "the implementation of android.view.View.OnClickListener fails at runtime, so no class is prebuilt for it: ns:native/android/android.view.View has no type OnClickListener"],
-                ["warnImportDefaultFunctions", "fails at runtime, so no class is prebuilt for it: namespace is undefined at runtime: it is read from the object __importDefault makes of ns:native, whose only member is default"],
-                ["warnBadPackage", "fails at runtime, so no class is prebuilt for it: 'ns:native/android/android-view' names no Java package, so every member of it is undefined at runtime"],
-                ["exports.noArguments", "the implementation of android.view.View.OnClickListener gets no prebuilt class: it is passed 0 arguments"],
-                ["warnBadName", "the extend of android.view.View gets no prebuilt class: 'not a name!' is not a class name the static binding generator accepts"],
-            ];
-            for (const [text, reason] of expectations) {
-                expect(warningsAt("warnings_forms.js", text).filter(warning => warning.indexOf(reason) > -1).length).withContext(text).toBe(1);
-                expect(generatedAt(text)).withContext(text).toEqual([]);
-            }
-            // A listed interface is reported where the list names it; the row is the extend's.
-            expect(warningsAt("warnings_forms.js", "view.View.OnClickListener]").filter(warning => warning.indexOf("ns:native/android/android has no type view.View.OnClickListener") > -1).length).toBe(1);
-            expect(generatedAt("exports.splitInterface")).toEqual([]);
-            expect(rows.filter(row => /warnImportDefaultFunctions|warnBadPackage|warnBadName/.test(row[5]))).toEqual([]);
-        });
-
-        it("reads a module id a chunk defines itself from that chunk, and only webpack's helper as an exports object", function () {
-            expect(rowWithMethod("cjsProdDefault")[0]).toBe("android.view.ViewGroup");
-            expect(rowWithMethod("shadowedOwnModule")[0]).not.toBe("android.view.View");
-            expect(warningsAt("shadow_cjs_prod.js", "shadowedOwnModule", "shadow_cjs_prod")).toEqual([]);
-            expect(rowWithMethod("helperDevButton")[0]).toBe("android.widget.Button");
-            expect(rowWithMethod("helperProdButton")[0]).toBe("android.widget.Button");
-            expect(rowWithMethod("lookalikeView")[0]).not.toBe("android.view.View");
         });
 
         it("keeps a file's other bindings whatever the evaluator meets in it", function () {

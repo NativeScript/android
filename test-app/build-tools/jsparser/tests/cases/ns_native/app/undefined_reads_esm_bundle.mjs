@@ -9,9 +9,9 @@ var __webpack_modules__ = ({
 const os = __webpack_require__("ns:native/android/android.os");
 const { Handler } = __webpack_require__("ns:native/android/android.os");
 const view = __webpack_require__("ns:native/android/android.view");
-exports.member = new os.Handler.Callback({ warnUndefinedMember() { return true; } });
-exports.destructured = Handler.extend({ warnUndefinedDestructured() { } });
-exports.listed = view.default.View.extend({ interfaces: [os.Handler.Callback], warnUndefinedInterface() { } });
+exports.member = new os.Handler.Callback({ undefinedMember() { return true; } });
+exports.destructured = Handler.extend({ undefinedDestructured() { } });
+exports.listed = view.default.View.extend({ interfaces: [os.Handler.Callback], undefinedListedInterface() { } });
 exports.viaDefault = os.default.Handler.extend({ esmBundleViaDefault() { } });
 
 /***/ }),
