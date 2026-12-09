@@ -369,7 +369,7 @@ MaybeLocal<Object> GetOrCreateNamespace(Local<Context> context, const Namespace&
         // every member nothing has read yet, so point it at
         // Object.prototype before the first instance exists.
         Local<Function> function;
-        Local<Value> objectPrototype = Object::New(isolate)->GetPrototypeV2();
+        Local<Value> objectPrototype = Object::New(isolate)->GetPrototype();
         if (!constructor->GetFunction(context).ToLocal(&function) ||
             function->Set(context, ArgConverter::ConvertToV8String(isolate, "prototype"),
                           objectPrototype).IsNothing()) {
