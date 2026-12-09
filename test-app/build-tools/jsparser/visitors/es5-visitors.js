@@ -8,6 +8,10 @@ var es5_visitors = (function() {
         customExtendsArr = [],
         normalExtendsArr = [],
         interfacesArr = [],
+        siteRecordsArr = [],
+        // The ns:native types the call site being visited needs, and the row it writes for it.
+        pendingNsRefs = [],
+        pendingRowKey = "",
         UNSUPPORTED_TYPESCRIPT_EXTEND_FORMAT_MESSAGE = "[WARN] TypeScript-extended class has a super() call in an unsupported format.",
 
         customExtendsArrGlobal = [];
@@ -25,9 +29,29 @@ var es5_visitors = (function() {
         if (!config.filePath) {
             config.filePath = "No file path provided";
         }
+        currentConfig = config;
 
         if (path.node.skipMeOnVisit) {
             return;
+        }
+
+        pendingNsRefs = [];
+        pendingRowKey = "";
+        try {
+            _visitNode(path, config);
+        } finally {
+            _flushNsRefs();
+        }
+    }
+
+    function _visitNode(path, config) {
+
+        if (config.nsNative && (types.isCallExpression(path.node) || path.node.type === "ImportExpression")) {
+            _checkNsNativeSpecifier(path, config);
+        }
+
+        if ((types.isClassDeclaration(path.node) || types.isClassExpression(path.node)) && path.node.superClass) {
+            traverseClassSyntax(path, config);
         }
 
         // ES5 Syntax
@@ -93,6 +117,27 @@ var es5_visitors = (function() {
     }
 
     /*
+     *	Returns what the visitor tells the static binding generator besides the bindings,
+     *	one tab-separated record per line:
+     *	  warn  <message>                       printed as is
+     *	  ref   <java name> <site> <use> <namespace> <name in it> <optional> <row>
+     *	                                        an ns:native type a binding needs, and the row
+     *	                                        (<file>*<line>*<column>, or the Java name of a
+     *	                                        named extend) the generator drops if the namespace
+     *	                                        has no such type
+     *	  skip  <java name> <site> <reason> <ns>  a call site left to the runtime; reported when
+     *	                                        <ns> is 1 or the name is a Java type or package
+     *	  class <java name> <site> <class name> <ns>  class syntax extending a possibly Java type;
+     *	                                        <class name> is empty for an anonymous class
+     *	  named <java name> <site>             where an extend that names its class is, which its row lacks
+     */
+    es5Visitor.getSiteRecords = function() {
+        var res = siteRecordsArr.slice();
+        siteRecordsArr = [];
+        return res;
+    }
+
+    /*
      *	Traverses the typescript extend case (__extends())
      *	Write results in "normalExtendsArr" or "customExtendsArr".
      */
@@ -104,6 +149,18 @@ var es5_visitors = (function() {
         } catch (e) {
             config.logger.warn(e.message)
             return;
+        }
+
+        var superCall = _getParent(path, 5, config);
+        var nsBase = _nsBase(superCall.node.arguments[0], superCall.scope, config);
+        if (nsBase && nsBase.status !== "type") {
+            if (nsBase.status === "unresolved") {
+                _warnNsUnresolved(config, path.node.loc.start, "the class extending " + _describeNode(superCall.node.arguments[0]), nsBase);
+            }
+            return;
+        }
+        if (nsBase) {
+            extendClass = nsBase.name;
         }
 
         var overriddenMethodNames = _getOverriddenMethodsTypescript(path, 3);
@@ -162,18 +219,21 @@ var es5_visitors = (function() {
         }
 
         if (unresolvedInterfaces.length) {
-            _warnUnresolvedInterfaces(unresolvedInterfaces, "class " + (isDecoratedWithExtend ? customExtendDecoratorValue : declaredClassName || extendClass), config);
+            _warnUnresolvedInterfaces(unresolvedInterfaces, "class " + (isDecoratedWithExtend ? customExtendDecoratorValue : declaredClassName || extendClass), config, path.node.loc.start);
             return;
         }
 
         // The runtime looks an anonymous class up by its call site alone, so its prebuilt class
         // has to list every member. A named class keeps the members the parser can name.
         if (overriddenMethodNames.hasUnnamedMembers && !isDecoratedWithExtend) {
-            _skipIncompleteClass(config, "a computed prototype member");
+            _skipIncompleteClass(config, "a computed prototype member", extendClass, path.node.loc.start, !!nsBase, _isGlobalChain(superCall.node.arguments[0], superCall.scope));
             return;
         }
 
+        _addNsRef(config, nsBase, path.node.loc.start, "extends");
+
         if (isDecoratedWithExtend) {
+            _addSiteRecord(["named", customExtendDecoratorValue, _site(config, path.node.loc.start)]);
             traverseJavaProxyExtend(customExtendDecoratorValue, config, customExtendDecoratorName, extendClass, overriddenMethodNames, implementedInterfaces);
         } else {
             var lineToWrite;
@@ -415,6 +475,16 @@ var es5_visitors = (function() {
             interfaceNames = config.interfaceNames
 
         var currentInterface = interfaceArr.reverse().join(".");
+        var nsBase = _nsBase(o, path.scope, config);
+        if (nsBase) {
+            if (nsBase.status !== "type") {
+                if (nsBase.status === "unresolved" && _isImplementationArguments(path.node.arguments)) {
+                    _warnNsUnresolved(config, path.node.loc.start, "the implementation of " + _describeNode(o), nsBase);
+                }
+                return;
+            }
+            currentInterface = nsBase.name;
+        }
         for (var i in interfaceNames) {
             var interfaceName = interfaceNames[i].trim();
             if (interfaceName === currentInterface) {
@@ -432,6 +502,11 @@ var es5_visitors = (function() {
             } else if (path.node.arguments.length === 2) {
                 arg0 = path.node.arguments[0];
                 arg1 = path.node.arguments[1];
+            } else if (nsBase) {
+                _addSiteRecord(["warn", "Warning: " + _site(config, path.node.loc.start) + ": the implementation of " + currentInterface +
+                    " gets no prebuilt class: it is passed " + path.node.arguments.length + " arguments, where the static binding generator binds" +
+                    " new Interface({ ...members }) and new Interface(\"a.b.C\", { ...members })."]);
+                return;
             } else {
                 throw {
                     message: "JSParser Error: Not enough or too many arguments passed(" + path.node.arguments.length + ") when trying to extend interface: " + interfaceName + " in file: " + config.fullPathName,
@@ -447,12 +522,43 @@ var es5_visitors = (function() {
                 column: path.node.loc.start.column + columnOffset,
                 className: (isCorrectInterfaceName ? arg0.value : "")
             }
+            _addNsRef(config, nsBase, path.node.loc.start, "implements");
             var lineToWrite = _generateLineToWrite("", currentInterface, overriddenInterfaceMethods.join(","), extendInfo, "");
             if (config.logger) {
                 config.logger.info(lineToWrite)
             }
 
             interfacesArr.push(lineToWrite)
+        } else if (nsBase && _isImplementationArguments(path.node.arguments)) {
+            // Not an interface the generator knows: a class, or a type the classpath lacks.
+            _addNsRef(config, nsBase, path.node.loc.start, "implements");
+        }
+    }
+
+    function _isImplementationArguments(args) {
+        return (args.length === 1 && types.isObjectExpression(args[0])) ||
+            (args.length === 2 && types.isStringLiteral(args[0]) && types.isObjectExpression(args[1]));
+    }
+
+    /*
+     *	`class X extends Y {}` in the output is never bound: the generator binds `.extend()` and
+     *	the ES5 form @NativeClass classes compile to.
+     */
+    function traverseClassSyntax(path, config) {
+        var superClass = path.node.superClass;
+        var className = path.node.id ? path.node.id.name : "";
+        var nsBase = _nsBase(superClass, path.scope, config);
+        if (nsBase) {
+            if (nsBase.status === "unresolved") {
+                _warnNsUnresolved(config, superClass.loc.start, "the class " + (className || "") + " extending " + _describeNode(superClass), nsBase);
+            } else if (nsBase.status === "type") {
+                _addSiteRecord(["class", nsBase.name, _site(config, superClass.loc.start), className, "1"]);
+            }
+            return;
+        }
+        var chain = _getWholeName(superClass);
+        if (chain.length > 1 && _isGlobalChain(superClass, path.scope)) {
+            _addSiteRecord(["class", chain.reverse().join("."), _site(config, superClass.loc.start), className, "0"]);
         }
     }
 
@@ -485,6 +591,7 @@ var es5_visitors = (function() {
         if (callee) {
             var o = callee.object
             extendClass = _getWholeName(o);
+            var nsBase = _nsBase(o, path.scope, config);
 
             var extendArguments = path.parent.arguments;
             var arg0,
@@ -525,6 +632,16 @@ var es5_visitors = (function() {
                 }
             }
 
+            if (nsBase && nsBase.status !== "type") {
+                if (nsBase.status === "unresolved") {
+                    _warnNsUnresolved(config, path.node.property.loc.start, "the extend of " + _describeNode(o), nsBase);
+                }
+                return;
+            }
+            if (nsBase) {
+                extendClass = nsBase.name.split(".").reverse();
+            }
+
             className = arg0.value ? arg0.value : "";
 
             // Get all methods from the implementation object
@@ -535,6 +652,11 @@ var es5_visitors = (function() {
 
             var isCorrectExtendClassName = _testJavaProxyName(className);
             var isCorrectClassName = _testClassName(className);
+            if (className && !isCorrectClassName && !isCorrectExtendClassName && nsBase) {
+                _addSiteRecord(["warn", "Warning: " + _site(config, path.node.property.loc.start) + ": the extend of " + nsBase.name +
+                    " gets no prebuilt class: '" + className + "' is not a class name the static binding generator accepts, such as 'a.b.C' or 'C'."]);
+                return;
+            }
             if (className && !isCorrectClassName && !isCorrectExtendClassName) {
                 throw {
                     message: "JSParser Error: The 'extend' you are trying to make has an invalid name. Example: '...extend(\"a.b.C\", {...overrides...})'), for class: " + extendClass + " file: " + config.fullPathName,
@@ -543,19 +665,20 @@ var es5_visitors = (function() {
             }
 
             // The runtime looks an anonymous class up by its call site alone, so its prebuilt
-            // class has to list every member. Vendor code calls `.extend({ ...spread })` too,
-            // so this is not worth a warning.
+            // class has to list every member.
             if (methodsAndInterfaces[3] && !isCorrectExtendClassName) {
-                _skipIncompleteClass(config, "a spread or computed member");
+                _skipIncompleteClass(config, "a spread or computed member", extendClass.slice().reverse().join("."), path.node.property.loc.start, !!nsBase, _isGlobalChain(o, path.scope));
                 return;
             }
 
             if (unresolvedInterfaces.length) {
                 var extendDescription = (className ? "class " + className + ", " : "") +
                     "the extend of " + extendClass.slice().reverse().join(".") + " at line " + path.node.property.loc.start.line;
-                _warnUnresolvedInterfaces(unresolvedInterfaces, extendDescription, config);
+                _warnUnresolvedInterfaces(unresolvedInterfaces, extendDescription, config, path.node.property.loc.start);
                 return;
             }
+
+            _addNsRef(config, nsBase, path.node.property.loc.start, "extends");
 
             var lineToWrite = "";
             if (isCorrectExtendClassName) {
@@ -565,6 +688,7 @@ var es5_visitors = (function() {
 
                 var classNameFromDecorator = isCorrectExtendClassName ? className : "";
                 lineToWrite = _generateLineToWrite(classNameFromDecorator, extendClass.reverse().join("."), overriddenMethodNames, "", config.fullPathName, implementedInterfaces);
+                _addSiteRecord(["named", classNameFromDecorator, _site(config, path.node.property.loc.start)]);
                 addCustomExtend(classNameFromDecorator, config.fullPathName, lineToWrite);
 
                 return;
@@ -823,6 +947,15 @@ var es5_visitors = (function() {
         if (types.isMemberExpression(node) && !node.computed && types.isIdentifier(node.property)) {
             return _describeNode(node.object) + "." + node.property.name;
         }
+        if (types.isMemberExpression(node) && node.computed && types.isStringLiteral(node.property)) {
+            return _describeNode(node.object) + "[\"" + node.property.value + "\"]";
+        }
+        if (types.isCallExpression(node) && !types.isFunction(node.callee)) {
+            return _describeNode(node.callee) + "(...)";
+        }
+        if (types.isSequenceExpression(node)) {
+            return _describeNode(node.expressions[node.expressions.length - 1]);
+        }
         return node ? "<" + node.type + ">" : "<empty>";
     }
 
@@ -837,6 +970,17 @@ var es5_visitors = (function() {
 
         if (types.isArrayExpression(node)) {
             node.elements.forEach(function (element) {
+                var nsType = types.isSpreadElement(element) ? null : _nsBase(element, scope, currentConfig);
+                if (nsType) {
+                    if (nsType.status === "type") {
+                        result.names.push(nsType.name);
+                        _addNsRef(currentConfig, nsType, element.loc.start, "implements");
+                    } else {
+                        var entry = _describeNode(element) + " (" + (nsType.status === "foreign" ? "a type of another platform" : nsType.reason) + ")";
+                        result.unresolved.push(nsType.undefinedAtRuntime ? { undefinedAtRuntime: true, toString: function () { return entry; } } : entry);
+                    }
+                    return;
+                }
                 var name = types.isSpreadElement(element) ? null : _resolveJavaTypeName(element, scope);
                 // A Java interface always has a package; a bare name is an unknown global.
                 if (name && name.indexOf(".") > 0) {
@@ -862,17 +1006,96 @@ var es5_visitors = (function() {
 
     // A class built from part of its members would never call the others from Java; the
     // runtime generates the class from all of them instead.
-    function _skipIncompleteClass(config, reason) {
+    // Vendor code calls `.extend({ ...spread })` too: the generator only reports the sites
+    // whose base is an ns:native type, or a global chain naming a Java type or package.
+    function _skipIncompleteClass(config, reason, baseName, loc, viaNsNative, isGlobalChain) {
         if (config.logger) {
             config.logger.info("Not prebuilding a class in " + config.fullPathName + ": it has " + reason);
         }
+        if (!viaNsNative && !isGlobalChain) {
+            return;
+        }
+        _addSiteRecord(["skip", baseName || "", _site(config, loc), "it has " + reason, viaNsNative ? "1" : "0"]);
     }
 
     // No class is better than one missing interfaces: printed whatever the parser's log settings.
-    function _warnUnresolvedInterfaces(unresolved, classDescription, config) {
+    function _warnUnresolvedInterfaces(unresolved, classDescription, config, loc) {
+        var failing = unresolved.filter(function (entry) { return entry.undefinedAtRuntime; });
+        if (failing.length) {
+            _addSiteRecord(["warn", "Warning: " + _site(config, loc) + ": " + classDescription + " fails at runtime, so no class is prebuilt for it: it lists " + failing.join(", ") + "."]);
+            return;
+        }
         console.warn("WARNING: the static binding generator cannot determine the Java interface(s) " +
             unresolved.join(", ") + " of " + classDescription + " in " + config.fullPathName +
             ", so it does not prebuild that class. List the interfaces by their full Java name to prebuild it.");
+        _addSiteRecord(["warn", "Warning: " + _site(config, loc) + ": " + classDescription + " is generated at runtime instead of prebuilt: " +
+            "the static binding generator cannot determine its Java interface(s) " + unresolved.join(", ") +
+            ". List them by their full Java name, or reach them through ns:native with a static specifier."]);
+    }
+
+    var currentConfig = null;
+
+    function _site(config, loc) {
+        return config.fullPathName + (loc ? ":" + loc.line + ":" + (loc.column + 1) : "");
+    }
+
+    function _addSiteRecord(fields) {
+        siteRecordsArr.push(fields.map(function (field) {
+            return String(field).replace(/[\t\r\n]+/g, " ");
+        }).join("\t"));
+    }
+
+    function _isGlobalChain(node, scope) {
+        while (types.isMemberExpression(node) && !node.computed) {
+            node = node.object;
+        }
+        return types.isIdentifier(node) && node.name !== "__webpack_require__" && !(scope && scope.getBinding(node.name));
+    }
+
+    /*
+     *	What an extend base or interface names through ns:native (see ns-native.js), or null
+     *	for an expression that does not involve it, which keeps the global-chain handling.
+     */
+    function _nsBase(node, scope, config) {
+        if (!node || !config || !config.nsNative || _isGlobalChain(node, scope)) {
+            return null;
+        }
+        return config.nsNative.javaType(node, scope);
+    }
+
+    // A tryResolve() result may be absent from the app on purpose.
+    // A tryResolve() type is recorded too: the generator must know it came from ns:native.
+    function _addNsRef(config, nsBase, loc, use) {
+        if (nsBase && nsBase.status === "type") {
+            pendingNsRefs.push(["ref", nsBase.name, _site(config, loc), use, nsBase.pkg, nsBase.member, nsBase.optional ? "1" : "0"]);
+        }
+    }
+
+    function _flushNsRefs() {
+        pendingNsRefs.forEach(function (fields) {
+            _addSiteRecord(fields.concat([pendingRowKey]));
+        });
+        pendingNsRefs = [];
+    }
+
+    function _warnNsUnresolved(config, loc, subject, nsBase) {
+        var where = nsBase.loc ? " (line " + nsBase.loc.line + ", column " + (nsBase.loc.column + 1) + ")" : "";
+        if (nsBase.undefinedAtRuntime) {
+            _addSiteRecord(["warn", "Warning: " + _site(config, loc) + ": " + subject + " fails at runtime, so no class is prebuilt for it: " +
+                nsBase.reason + where + "."]);
+            return;
+        }
+        _addSiteRecord(["warn", "Warning: " + _site(config, loc) + ": " + subject + " is generated at runtime instead of prebuilt: " +
+            "the static binding generator cannot tell which Java type it names through ns:native: " + nsBase.reason + where + "."]);
+    }
+
+    function _checkNsNativeSpecifier(path, config) {
+        var reason = config.nsNative.nonStaticSpecifier(path.node.type === "ImportExpression" ?
+            { callee: types.import(), arguments: [path.node.source] } : path.node, path.scope);
+        if (reason !== null) {
+            _addSiteRecord(["warn", "Warning: " + _site(config, path.node.loc.start) + ": " + reason +
+                ", so the static binding generator cannot see the types it names: classes that extend or implement them are generated at runtime instead of prebuilt."]);
+        }
     }
 
     function _getWholeName(node) {
@@ -1039,6 +1262,7 @@ var es5_visitors = (function() {
         const extendInfoLine = extendInfo.line ? extendInfo.line : "";
         const extendInfoColumn = extendInfo.column ? extendInfo.column : "";
         const extendInfoNewClassName = extendInfo.className ? extendInfo.className : "";
+        pendingRowKey = classNameFromDecorator ? classNameFromDecorator : `${extendInfoFile}${ASTERISK_SEPARATOR}${extendInfoLine}${ASTERISK_SEPARATOR}${extendInfoColumn}`;
 
         var lineToWrite = `${extendClass}${ASTERISK_SEPARATOR}` +
             `${extendInfoFile}${ASTERISK_SEPARATOR}` +

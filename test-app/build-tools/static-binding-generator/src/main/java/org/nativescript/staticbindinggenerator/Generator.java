@@ -95,6 +95,15 @@ public class Generator {
     private final Set<DataRow> locationNamedRows = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<String> contentNameCollisions = new TreeSet<>();
     private final List<String> warnings = new ArrayList<>();
+    // Call sites the build reports because they get no prebuilt class.
+    private final Set<String> unboundSiteWarnings = new LinkedHashSet<>();
+    // Types the JS parser saw reached through ns:native, whose missing class it reports itself.
+    private final Set<String> nsNativeTypeNames = new HashSet<>();
+    // The call sites of extends that name their class, whose rows carry no position.
+    private final Map<String, String> namedExtendSites = new HashMap<>();
+    // The rows whose ns:native type the runtime would not find; see readNsNativeRef.
+    private final Set<String> rejectedRowKeys = new HashSet<>();
+    private Set<String> knownPackages;
 
     // A binding that involves a class of the app module itself may only ever add to what
     // the generator writes without those classes: whatever the generator cannot do for
@@ -162,6 +171,7 @@ public class Generator {
                 for (Binding b : sameFile) {
                     if (!b.getContent().equals(library.getContent())) {
                         System.out.println("The binding for " + b.getSource() + " is generated at runtime: " + library.getSource() + " generates the class " + file + " with different contents.");
+                        warnUnbound(b.getSource(), "the class", library.getSource() + " generates the class " + file + " with different contents");
                     }
                 }
                 continue;
@@ -174,6 +184,7 @@ public class Generator {
                     sources.add(b.getSource());
                 }
                 System.out.println("The bindings for " + String.join(", ", sources) + " are generated at runtime: they generate the class " + file + " with different contents.");
+                unboundSiteWarnings.add("Warning: " + String.join(", ", sources) + ": their classes are generated at runtime instead of prebuilt: they generate the class " + file + " with different contents.");
                 continue;
             }
 
@@ -223,6 +234,115 @@ public class Generator {
         return Collections.unmodifiableList(warnings);
     }
 
+    /** The warnings about call sites of extends and interface implementations that get no prebuilt class. */
+    public List<String> getUnboundSiteWarnings() {
+        return new ArrayList<>(unboundSiteWarnings);
+    }
+
+    private void warnUnbound(String site, String subject, String reason) {
+        unboundSiteWarnings.add("Warning: " + site + ": " + subject + " is generated at runtime instead of prebuilt: " + reason + ".");
+    }
+
+    /**
+     * Reads the records the JS parser writes besides the bindings (see the JS parser's
+     * es5Visitor.getSiteRecords): its own warnings, the ns:native types bindings need, and
+     * the call sites it left to the runtime, which are reported when they involve a Java type.
+     */
+    public void readParserSites(File file) throws IOException {
+        if (!file.isFile()) {
+            return;
+        }
+        for (String line : java.nio.file.Files.readAllLines(file.toPath(), java.nio.charset.StandardCharsets.UTF_8)) {
+            String[] fields = line.split("\t", -1);
+            switch (fields[0]) {
+                case "warn":
+                    if (fields.length >= 2) {
+                        unboundSiteWarnings.add(fields[1]);
+                    }
+                    break;
+                case "ref":
+                    if (fields.length >= 8) {
+                        readNsNativeRef(fields[1], fields[2], fields[3], fields[4], fields[5], fields[6].equals("1"), fields[7]);
+                    }
+                    break;
+                case "skip":
+                    if (fields.length >= 5 && (fields[4].equals("1") || isJavaName(fields[1]))) {
+                        warnUnbound(fields[2], "the class extending " + fields[1], fields[3]);
+                    }
+                    break;
+                case "named":
+                    if (fields.length >= 3) {
+                        namedExtendSites.put(fields[1], fields[2]);
+                    }
+                    break;
+                case "class":
+                    if (fields.length >= 5 && (fields[4].equals("1") || isJavaName(fields[1]))) {
+                        unboundSiteWarnings.add("Warning: " + fields[2] + ": " + (fields[3].isEmpty() ? "an anonymous class" : "class " + fields[3]) + " extends " + fields[1]
+                                + " with class syntax, which the static binding generator does not prebuild a class for; it binds the ES5 code @NativeClass classes compile to.");
+                    }
+                    break;
+                default:
+                    break;
+            }
+        }
+    }
+
+    /**
+     * An ns:native type a binding needs. The runtime finds a type only in the namespace of its
+     * own package, so a class reached through another split of its name (a subpackage read
+     * from a namespace, or a class used as a namespace) is undefined there, and the row that
+     * needs it is dropped.
+     */
+    private void readNsNativeRef(String name, String site, String use, String pkg, String member, boolean optional, String rowKey) {
+        nsNativeTypeNames.add(name);
+        String subject = use.equals("implements") ? "the implementation of " + name : "the class extending " + name;
+        JavaClass clazz = findClass(name);
+        if (clazz == null) {
+            if (!optional && !nonPublicNestedClasses.contains(name)) {
+                warnUnbound(site, subject, name + ", which it reaches through ns:native, is not on the classpath the static binding generator reads");
+            }
+            return;
+        }
+        if (!clazz.getPackageName().equals(pkg)) {
+            if (!rowKey.isEmpty()) {
+                rejectedRowKeys.add(rowKey);
+            }
+            unboundSiteWarnings.add("Warning: " + site + ": " + subject + " fails at runtime, so no class is prebuilt for it: ns:native/android/" + pkg
+                    + " has no type " + member + "; " + BcelNamingUtil.resolveClassName(clazz.getClassName()) + " is a type of ns:native/android/" + clazz.getPackageName() + ".");
+        }
+    }
+
+    private static String rowKey(DataRow dataRow) {
+        return dataRow.getFilename().isEmpty() ? dataRow.getFile() + "*" + dataRow.getLine() + "*" + dataRow.getColumn() : dataRow.getFilename();
+    }
+
+    /**
+     * Whether a dotted name is a class on the classpath, or a member of a package or class
+     * that is: a misspelled Java type rather than a JS object with an extend method. Only the
+     * immediate parent counts: a package next to one the classpath has may come from a library
+     * the generator does not read (core's `com.tns.embedding` beside the runtime's `com.tns`).
+     */
+    private boolean isJavaName(String name) {
+        if (name == null || name.isEmpty()) {
+            return false;
+        }
+        if (findClass(name) != null) {
+            return true;
+        }
+        if (knownPackages == null) {
+            knownPackages = new HashSet<>();
+            for (JavaClass clazz : classes.values()) {
+                knownPackages.add(clazz.getPackageName());
+            }
+        }
+        int dot = name.lastIndexOf('.');
+        if (dot <= 0) {
+            return false;
+        }
+        String parent = name.substring(0, dot);
+        return knownPackages.contains(parent) || findClass(parent) != null;
+    }
+
     /** Absolute paths of the files {@link #writeBindings} wrote for bindings that involve app classes. */
     public List<String> getAppBindingFiles() {
         return Collections.unmodifiableList(appBindingFiles);
@@ -251,6 +371,8 @@ public class Generator {
     private Binding generateBinding(DataRow dataRow, Set<String> interfaceNames, Set<String> otherClaimedNames) throws ClassNotFoundException {
         JavaClass clazz = getClass(dataRow.getBaseClassname());
         if (!canClassBeExtended(clazz)) {
+            unboundSiteWarnings.add("Warning: " + warningSite(dataRow) + ": no class is prebuilt for it: " + clazz.getClassName()
+                    + " is final, not public, or has no public or protected constructor, so it cannot be extended.");
             return null;
         }
 
@@ -357,6 +479,11 @@ public class Generator {
 
     private static boolean hasLocation(DataRow dataRow) {
         return !dataRow.getLine().isEmpty() && !dataRow.getColumn().isEmpty();
+    }
+
+    private String warningSite(DataRow dataRow) {
+        String site = namedExtendSites.get(dataRow.getFilename());
+        return site != null ? site : describeSite(dataRow);
     }
 
     private static String describeSite(DataRow dataRow) {
@@ -491,8 +618,20 @@ public class Generator {
 
         List<DataRow> javaExtends = new ArrayList<>(rows.size());
         for (DataRow dataRow : rows) {
-            if (classes.containsKey(dataRow.getBaseClassname())) {
+            String base = dataRow.getBaseClassname();
+            if (rejectedRowKeys.contains(rowKey(dataRow))) {
+                continue;
+            }
+            if (base != null && classes.containsKey(base)) {
                 javaExtends.add(dataRow);
+            } else if (base != null && !nsNativeTypeNames.contains(base)) {
+                // A JS object with an extend method is not reported; a named extend is a Java class.
+                if (isJavaName(base)) {
+                    warnUnbound(warningSite(dataRow), "the class extending " + base, base + " is not on the classpath the static binding generator reads");
+                } else if (!dataRow.getFilename().isEmpty()) {
+                    warnUnbound(warningSite(dataRow), "the class " + dataRow.getFilename(),
+                            base.isEmpty() ? "the static binding generator cannot tell its base class" : "its base class " + base + " is not on the classpath the static binding generator reads");
+                }
             }
         }
 
@@ -511,6 +650,7 @@ public class Generator {
             String missingInterface = findMissingInterface(dataRow);
             if (missingInterface != null) {
                 System.out.println("The binding for " + describeSite(dataRow) + " is generated at runtime: its interface " + missingInterface + " is not on the classpath.");
+                warnUnbound(warningSite(dataRow), "the class extending " + dataRow.getBaseClassname(), "its interface " + missingInterface + " is not on the classpath");
                 continue;
             }
 
@@ -519,11 +659,13 @@ public class Generator {
                 String defaultMethod = findSharedClassDefaultMethod(dataRow);
                 if (defaultMethod != null) {
                     System.out.println("The binding for " + describeSite(dataRow) + " is generated at runtime: the class shared by every implementation of " + dataRow.getBaseClassname() + " cannot override its default methods for some of them only (" + defaultMethod + ").");
+                    warnUnbound(warningSite(dataRow), "the implementation of " + dataRow.getBaseClassname(), "the class shared by every implementation of it cannot override its default methods for some of them only (" + defaultMethod + ")");
                     continue;
                 }
                 String objectMethod = isSharedInterfaceClassRow(dataRow) ? objectMethodOverrides.get(dataRow.getBaseClassname()) : null;
                 if (objectMethod != null) {
                     System.out.println("The binding for " + describeSite(dataRow) + " is generated at runtime: the class shared by every implementation of " + dataRow.getBaseClassname() + " would override " + objectMethod + " for all of them.");
+                    warnUnbound(warningSite(dataRow), "the implementation of " + dataRow.getBaseClassname(), "the class shared by every implementation of it would override " + objectMethod + " for all of them");
                     continue;
                 }
             }
@@ -535,12 +677,14 @@ public class Generator {
                         : generateBinding(dataRow, interfaceNames, Collections.emptySet());
             } catch (UnresolvedTypeParametersException e) {
                 System.out.println("The binding for " + describeSite(dataRow) + " is generated at runtime: " + oneLine(e.getMessage()) + ".");
+                warnUnbound(warningSite(dataRow), "the class extending " + dataRow.getBaseClassname(), oneLine(e.getMessage()));
                 continue;
             } catch (Exception | LinkageError | StackOverflowError e) {
                 if (!involvesAppClasses) {
                     throw e;
                 }
                 System.out.println("The binding for " + describeSite(dataRow) + " is generated at runtime: the generator cannot generate it (" + oneLine(String.valueOf(e)) + ").");
+                warnUnbound(warningSite(dataRow), "the class extending " + dataRow.getBaseClassname(), "the generator cannot generate it (" + oneLine(String.valueOf(e)) + ")");
                 continue;
             }
 

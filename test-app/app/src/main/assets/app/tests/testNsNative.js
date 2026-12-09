@@ -373,3 +373,75 @@ describe("ns:native", function () {
         };
     });
 });
+
+describe("ns:native namespace wrappers", function () {
+    // TypeScript's CommonJS interop helpers and webpack's import() runtime, as they emit them.
+    var __createBinding = Object.create ? (function (o, m, k, k2) {
+        if (k2 === undefined) k2 = k;
+        var desc = Object.getOwnPropertyDescriptor(m, k);
+        if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+            desc = { enumerable: true, get: function () { return m[k]; } };
+        }
+        Object.defineProperty(o, k2, desc);
+    }) : (function (o, m, k, k2) {
+        if (k2 === undefined) k2 = k;
+        o[k2] = m[k];
+    });
+    var __setModuleDefault = Object.create ? (function (o, v) {
+        Object.defineProperty(o, "default", { enumerable: true, value: v });
+    }) : function (o, v) {
+        o["default"] = v;
+    };
+    function __importStar(mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k in mod) if (k !== "default" && Object.prototype.hasOwnProperty.call(mod, k)) __createBinding(result, mod, k);
+        __setModuleDefault(result, mod);
+        return result;
+    }
+    function __importDefault(mod) {
+        return (mod && mod.__esModule) ? mod : { "default": mod };
+    }
+    var getProto = Object.getPrototypeOf;
+    function webpackFakeNamespace(value, mode) {
+        if (typeof value === "object" && value) {
+            if ((mode & 4) && value.__esModule) return value;
+            if ((mode & 16) && typeof value.then === "function") return value;
+        }
+        var ns = Object.create(null);
+        Object.defineProperty(ns, Symbol.toStringTag, { value: "Module" });
+        Object.defineProperty(ns, "__esModule", { value: true });
+        var def = {};
+        var leafPrototypes = [null, getProto({}), getProto([]), getProto(getProto)];
+        for (var current = mode & 2 && value; typeof current == "object" && !~leafPrototypes.indexOf(current); current = getProto(current)) {
+            Object.getOwnPropertyNames(current).forEach(function (key) { def[key] = function () { return value[key]; }; });
+        }
+        def["default"] = function () { return value; };
+        for (var key in def) {
+            if (!Object.prototype.hasOwnProperty.call(ns, key)) {
+                Object.defineProperty(ns, key, { enumerable: true, get: def[key] });
+            }
+        }
+        return ns;
+    }
+
+    it("gives __importStar and __importDefault nothing but default", function () {
+        var os = require("ns:native/android/android.os");
+        expect(os.Handler).toBe(android.os.Handler);
+        expect(os.__esModule).toBeUndefined();
+        var star = __importStar(os);
+        expect(Object.keys(star)).toEqual(["default"]);
+        expect(star.Handler).toBeUndefined();
+        expect(star.default.Handler).toBe(android.os.Handler);
+        expect(__importDefault(os).Handler).toBeUndefined();
+    });
+
+    it("gives webpack's import() namespace only the members read before it is made", function () {
+        var gesture = require("ns:native/android/android.gesture");
+        var before = webpackFakeNamespace(gesture, 23);
+        expect(Object.keys(before)).toEqual(["default"]);
+        expect(before.GestureLibraries).toBeUndefined();
+        expect(gesture.GestureLibraries).toBe(android.gesture.GestureLibraries);
+        expect(webpackFakeNamespace(gesture, 23).GestureLibraries).toBe(android.gesture.GestureLibraries);
+    });
+});
