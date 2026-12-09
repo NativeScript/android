@@ -52,8 +52,13 @@ static v8::Local<v8::Function> getInspectFunction(v8::Isolate* isolate) {
 }
 
 v8::Local<v8::Object> Console::createConsole(v8::Local<v8::Context> context, ConsoleCallback callback, const int maxLogcatObjectSize, const bool forceLog) {
-    m_callback = callback;
-    m_maxLogcatObjectSize = maxLogcatObjectSize;
+    // Same values for every runtime; other runtimes' threads read them
+    // without a lock.
+    static std::once_flag once;
+    std::call_once(once, [callback, maxLogcatObjectSize] {
+        m_callback = callback;
+        m_maxLogcatObjectSize = maxLogcatObjectSize;
+    });
     v8::Context::Scope contextScope(context);
     v8::Isolate* isolate = v8::Isolate::GetCurrent();
 
