@@ -66,6 +66,13 @@ describe("ns:native", function () {
         expect(nsNative.namespace("ns:native/android/java").lang).toBeUndefined();
     });
 
+    it("never exports a type only reflection knows", function () {
+        var iterator = new java.util.ArrayList().iterator();
+        expect(iterator.hasNext()).toBe(false);
+        expect(nsNative.tryResolve("ns:native/android/java.util/ArrayList.Itr")).toBeUndefined();
+        expect(nsNative.namespace("ns:native/android/java.util").Itr).toBeUndefined();
+    });
+
     it("resolves nothing in a package the metadata lacks", function () {
         ["ns:native/android/com.nosuch.pkg", "ns:native/android/android.view.View",
             "ns:native/android/android..view", "ns:native/android/android$view"].forEach(function (specifier) {

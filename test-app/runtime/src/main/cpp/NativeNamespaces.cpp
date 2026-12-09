@@ -390,7 +390,16 @@ void Resolve(const FunctionCallbackInfo<Value>& info, bool throwIfAbsent) {
     RunGuarded(isolate, [&] {
         const Namespace& ns = *GetNamespace(state, parsed.ns);
         Local<Value> value;
-        Lookup lookup = Materialize(isolate, ns, path, value);
+        Lookup lookup;
+        {
+            // A nested type's property read can throw; that error is the answer.
+            TryCatch tc(isolate);
+            lookup = Materialize(isolate, ns, path, value);
+            if (tc.HasCaught()) {
+                tc.ReThrow();
+                return;
+            }
+        }
         if (lookup == Lookup::kFound) {
             info.GetReturnValue().Set(value);
         } else if (throwIfAbsent) {
