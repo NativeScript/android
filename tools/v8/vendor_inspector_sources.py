@@ -3,11 +3,12 @@
 
 JsV8InspectorClient and ns-v8-tracing-agent-impl reach into src/inspector, which
 is not part of V8's public API, so a copy of those headers (and everything they
-pull in) lives under test-app/runtime/src/main/cpp/v8_inspector. Keeping that
-copy pinned to an older V8 than libv8_monolith.a is an ABI mismatch, so it has
-to be refreshed with every version bump.
+pull in) is installed next to the V8 libraries, in
+test-app/runtime/src/main/v8/<release>/v8_inspector. A copy from a different V8
+than libv8_monolith.a is an ABI mismatch, which is why download_v8.sh produces
+both from the same release.
 
-Usage: vendor_inspector_sources.py --v8-dir <path> --gen-dir <path> [--dest <path>]
+Usage: vendor_inspector_sources.py --v8-dir <path> --gen-dir <path> --dest <path>
 """
 import argparse
 import os
@@ -42,9 +43,8 @@ def main():
     ap.add_argument("--v8-dir", required=True)
     ap.add_argument("--gen-dir", required=True,
                     help="out.gn/<config>/gen, for the generated protocol sources")
-    ap.add_argument("--dest", default=os.path.join(
-        os.path.dirname(os.path.abspath(__file__)),
-        "../../test-app/runtime/src/main/cpp/v8_inspector"))
+    ap.add_argument("--dest", required=True,
+                    help="the v8_inspector directory of a V8 install")
     args = ap.parse_args()
 
     v8_dir = os.path.abspath(args.v8_dir)
@@ -82,8 +82,7 @@ def main():
             if resolve(sibling) is not None:
                 queue.append(sibling)
 
-    # Only the directories we own -- ns-v8-tracing-agent-impl.* and Utils.* live
-    # at the top level of the destination and must survive.
+    # Only the vendored subtrees are replaced; anything else in --dest survives.
     for sub in ("src", "third_party", "absl"):
         shutil.rmtree(os.path.join(dest, sub), ignore_errors=True)
 

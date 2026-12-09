@@ -8,11 +8,11 @@ sync.
 
 ## What ships
 
-`libv8_monolith.a` per ABI under `test-app/runtime/src/main/libs/<abi>/`, plus
-the public headers under `test-app/runtime/src/main/cpp/include/` and the
-vendored V8 internals under `test-app/runtime/src/main/cpp/v8_inspector/`.
-All three come from the same release artifact; they are a matched set and
-must never be updated separately.
+`libv8_monolith.a` per ABI, the public headers and the vendored V8 internals
+the inspector glue compiles against, all under
+`test-app/runtime/src/main/v8/<release>/` (`libs/<abi>/`, `include/`,
+`v8_inspector/`). All three come from the same release artifact; they are a
+matched set and must never be updated separately.
 
 ## Build configuration
 

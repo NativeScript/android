@@ -66,6 +66,9 @@ def getBuildArguments = { ->
     if (project.hasProperty("abis")) {
         arguments.add("-Pabis=${project.property('abis')}")
     }
+    if (project.hasProperty("v8Dir")) {
+        arguments.add("-Pv8Dir=${file(project.property('v8Dir')).absolutePath}")
+    }
     if (useCCache) {
         arguments.add("-PuseCCache")
     }

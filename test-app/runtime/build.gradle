@@ -36,6 +36,9 @@ if (benchVariants) {
     println "Benchmark variant switch (NS_BENCH_VARIANTS) enabled: do not ship this build."
 }
 
+// -Pv8Dir=<dir> builds against a V8 laid out like test-app/runtime/src/main/v8/<release>
+// (see download_v8.sh) instead of the release pinned in V8_RELEASE.
+def v8Dir = project.hasProperty("v8Dir") ? rootProject.file(project.property("v8Dir")).absolutePath : null
 
 def defaultNdkVersion = "29.0.14206865"
 
@@ -133,6 +136,10 @@ android {
 
                 if (benchVariants) {
                     arguments.add("-DNS_BENCH_VARIANTS=ON")
+                }
+
+                if (v8Dir != null) {
+                    arguments.add("-DNS_V8_DIR=${v8Dir}")
                 }
 
                 cppFlags "-std=c++20"
