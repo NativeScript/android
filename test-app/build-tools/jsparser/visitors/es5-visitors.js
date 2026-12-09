@@ -121,10 +121,10 @@ var es5_visitors = (function() {
      *	one tab-separated record per line:
      *	  warn  <message>                       printed as is
      *	  ref   <java name> <site> <use> <namespace> <name in it> <optional> <row>
-     *	                                        an ns:native type a binding needs, and the row
-     *	                                        (<file>*<line>*<column>, or the Java name of a
-     *	                                        named extend) the generator drops if the namespace
-     *	                                        has no such type
+     *	                                        an ns:native type a binding needs, and the row it
+     *	                                        is for (the row's text, empty when it writes none),
+     *	                                        which the generator drops if the namespace has no
+     *	                                        such type; it is the last field and may hold tabs
      *	  skip  <java name> <site> <reason> <ns>  a call site left to the runtime; reported when
      *	                                        <ns> is 1 or the name is a Java type or package
      *	  class <java name> <site> <class name> <ns>  class syntax extending a possibly Java type;
@@ -1262,8 +1262,6 @@ var es5_visitors = (function() {
         const extendInfoLine = extendInfo.line ? extendInfo.line : "";
         const extendInfoColumn = extendInfo.column ? extendInfo.column : "";
         const extendInfoNewClassName = extendInfo.className ? extendInfo.className : "";
-        pendingRowKey = classNameFromDecorator ? classNameFromDecorator : `${extendInfoFile}${ASTERISK_SEPARATOR}${extendInfoLine}${ASTERISK_SEPARATOR}${extendInfoColumn}`;
-
         var lineToWrite = `${extendClass}${ASTERISK_SEPARATOR}` +
             `${extendInfoFile}${ASTERISK_SEPARATOR}` +
             `${extendInfoLine}${ASTERISK_SEPARATOR}` +
@@ -1274,6 +1272,7 @@ var es5_visitors = (function() {
             `${filePath}${ASTERISK_SEPARATOR}` +
             `${implementedInterfaces}`
 
+        pendingRowKey = lineToWrite;
         return lineToWrite;
     }
 

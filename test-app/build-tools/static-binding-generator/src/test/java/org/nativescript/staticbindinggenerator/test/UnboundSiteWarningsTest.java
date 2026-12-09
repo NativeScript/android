@@ -85,9 +85,9 @@ public class UnboundSiteWarningsTest {
     @Test
     public void reportsNsNativeTypesMissingFromTheClasspathButNotThoseItHas() throws Exception {
         Generator generator = generate(Arrays.asList(
-                "ref\tlib.view.Widget\tapp/a.js:1:5\textends\tlib.view\tWidget\t0\tapp_a*1*5",
+                "ref\tlib.view.Widget\tapp/a.js:1:5\textends\tlib.view\tWidget\t0\tlib.view.Widget*app_a*1*5**draw***",
                 "ref\tlib.view.Widget.Listener\tapp/a.js:2:5\timplements\tlib.view\tWidget.Listener\t0\t",
-                "ref\tlib.view.Missing\tapp/a.js:3:5\textends\tlib.view\tMissing\t0\tapp_a*3*5",
+                "ref\tlib.view.Missing\tapp/a.js:3:5\textends\tlib.view\tMissing\t0\tlib.view.Missing*app_a*3*5**draw***",
                 "ref\tcom.unknown.Thing\tapp/a.js:4:5\timplements\tcom.unknown\tThing\t0\t"),
                 "lib.view.Widget*app_a*1*5**draw***",
                 "lib.view.Missing*app_a*3*5**draw***");
@@ -143,10 +143,10 @@ public class UnboundSiteWarningsTest {
     @Test
     public void dropsRowsWhoseNsNativeNamespaceLacksTheType() throws Exception {
         Generator generator = generate(Arrays.asList(
-                "ref\tlib.view.Widget\tapp/b.js:1:5\textends\tlib\tview.Widget\t0\tapp_b*1*5",
-                "ref\tlib.view.Widget.Listener\tapp/b.js:2:5\timplements\tlib.view.Widget\tListener\t0\tapp_b*2*5",
-                "ref\tlib.view.Widget\tapp/b.js:3:5\textends\tlib.view\tWidget\t0\tapp_b*3*5",
-                "ref\tlib.view.Widget\tapp/b.js:4:5\textends\tlib\tview.Widget\t1\torg.example.Named"),
+                "ref\tlib.view.Widget\tapp/b.js:1:5\textends\tlib\tview.Widget\t0\tlib.view.Widget*app_b*1*5**draw***",
+                "ref\tlib.view.Widget.Listener\tapp/b.js:2:5\timplements\tlib.view.Widget\tListener\t0\tlib.view.Widget.Listener*app_b*2*5**on***",
+                "ref\tlib.view.Widget\tapp/b.js:3:5\textends\tlib.view\tWidget\t0\tlib.view.Widget*app_b*3*5**draw***",
+                "ref\tlib.view.Widget\tapp/b.js:4:5\textends\tlib\tview.Widget\t1\tlib.view.Widget*****draw*org.example.Named*app/b.js*"),
                 "lib.view.Widget*app_b*1*5**draw***",
                 "lib.view.Widget.Listener*app_b*2*5**on***",
                 "lib.view.Widget*app_b*3*5**draw***",
@@ -164,7 +164,7 @@ public class UnboundSiteWarningsTest {
     @Test
     public void reportsNoMissingTryResolveTypeAndNoDistantPackageMember() throws Exception {
         Generator generator = generate(Arrays.asList(
-                "ref\tlib.view.Future\tapp/o.js:1:5\textends\tlib.view\tFuture\t1\tapp_o*1*5",
+                "ref\tlib.view.Future\tapp/o.js:1:5\textends\tlib.view\tFuture\t1\tlib.view.Future*app_o*1*5**draw***",
                 "skip\tlib.view.extra.Callbacks\tapp/o.js:2:1\tit has a spread or computed member\t0",
                 "class\tlib.view.extra.Callbacks\tapp/o.js:3:1\t\t0",
                 "class\tlib.view.Wigdet\tapp/o.js:4:1\t\t0"),
@@ -177,6 +177,43 @@ public class UnboundSiteWarningsTest {
         Assert.assertEquals(Collections.emptyList(), at(generator, "app/o.js:3:1"));
         Assert.assertTrue(at(generator, "app/o.js:4:1").get(0).contains("an anonymous class extends lib.view.Wigdet with class syntax"));
         Assert.assertEquals(Collections.emptyList(), at(generator, "app_o:5:1"));
+    }
+
+    @Test
+    public void dropsOnlyTheRejectedSiteOfANamedClass() throws Exception {
+        generate(Collections.singletonList(
+                "ref\tlib.view.Widget\tapp/n.js:1:5\textends\tlib\tview.Widget\t0\tlib.view.Widget*****draw*org.example.Widget*app/n.js*"),
+                "lib.view.Widget*****draw*org.example.Widget*app/n.js*",
+                "lib.view.Widget*****draw*org.example.Widget*app/m.js*");
+
+        List<String> generated = generatedJavaFiles();
+        Assert.assertEquals(generated.toString(), 1, generated.size());
+        Assert.assertTrue(generated.toString(), generated.get(0).endsWith("Widget.java"));
+    }
+
+    @Test
+    public void skipsRowsItCannotParse() throws Exception {
+        Generator generator = generate(Collections.singletonList(
+                "ref\tlib.view.Widget\tapp/s*t.js:1:5\textends\tlib.view\tWidget\t0\tlib.view.Widget*app_s*t*1*5**draw***"),
+                "lib.view.Widget*app_s*t*1*5**draw***",
+                "lib.view.Widget*app_v*1*5**draw***");
+
+        Assert.assertEquals(generator.getUnboundSiteWarnings().toString(), Collections.emptyList(), generator.getUnboundSiteWarnings());
+        List<String> generated = generatedJavaFiles();
+        Assert.assertEquals(generated.toString(), 1, generated.size());
+    }
+
+    @Test
+    public void reportsAGlobalChainTypeAnOptionalNsNativeRefNamesToo() throws Exception {
+        Generator generator = generate(Collections.singletonList(
+                "ref\tlib.view.Future\tapp/f.js:1:5\textends\tlib.view\tFuture\t1\tlib.view.Future*app_f*1*5**draw***"),
+                "lib.view.Future*app_f*1*5**draw***",
+                "lib.view.Future*app_g*2*1**draw***");
+
+        Assert.assertEquals(Collections.emptyList(), at(generator, "app_f:1:5"));
+        List<String> global = at(generator, "app_g:2:1");
+        Assert.assertEquals(generator.getUnboundSiteWarnings().toString(), 1, global.size());
+        Assert.assertTrue(global.get(0), global.get(0).contains("lib.view.Future is not on the classpath the static binding generator reads"));
     }
 
     private List<String> generatedJavaFiles() throws Exception {

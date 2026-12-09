@@ -103,6 +103,9 @@ function create(options) {
     options = options || {};
     var externals = options.externals || {};
     var localExternals = options.localExternals || {};
+    // The module ids the file defines factories for, found when first needed.
+    var ast = options.ast || null;
+    var ownModuleIds = null;
     var isEsModuleFile = !!options.isEsModuleFile;
     var cache = new WeakMap();
     var computing = new WeakSet();
@@ -177,7 +180,8 @@ function create(options) {
         if (Object.prototype.hasOwnProperty.call(localExternals, key)) {
             return localExternals[key];
         }
-        if (Object.prototype.hasOwnProperty.call(externals, key)) {
+        // A chunk's require reaches its own module of an id before another chunk's.
+        if (Object.prototype.hasOwnProperty.call(externals, key) && !definesModule(key)) {
             return externals[key];
         }
         // In development builds and in ES module output the id is the request.
@@ -185,6 +189,13 @@ function create(options) {
             return isEsModuleFile ? esModuleValue(id, node) : moduleValue(id, node);
         }
         return null;
+    }
+
+    function definesModule(key) {
+        if (ownModuleIds === null) {
+            ownModuleIds = ast ? moduleIds(ast) : {};
+        }
+        return Object.prototype.hasOwnProperty.call(ownModuleIds, key);
     }
 
     function member(value, name, node) {
@@ -340,10 +351,58 @@ function create(options) {
         return unresolved("'" + name + "' is bound by a destructuring pattern the static binding generator cannot follow", binding.identifier);
     }
 
-    // `(e => { ...; return t })({ default: () => r.default })`: webpack's namespace object
-    // for the exports of an ES module external that a bundle uses.
+    // webpack's helper for the exports of an ES module external that a bundle uses:
+    // `var x = (y) => { var x = {}; __webpack_require__.d(x, y); return x; }`, which minified
+    // builds inline.
+    function isExportsHelper(fn, scope) {
+        if (!types.isFunction(fn) || fn.async || fn.generator || fn.params.length !== 1 || !types.isIdentifier(fn.params[0]) ||
+            !types.isBlockStatement(fn.body) || fn.body.body.length !== 3) {
+            return false;
+        }
+        var param = fn.params[0].name;
+        var statements = fn.body.body;
+        var declaration = statements[0];
+        if (!types.isVariableDeclaration(declaration) || declaration.declarations.length !== 1 ||
+            !types.isIdentifier(declaration.declarations[0].id) || !types.isObjectExpression(declaration.declarations[0].init) ||
+            declaration.declarations[0].init.properties.length !== 0) {
+            return false;
+        }
+        var object = declaration.declarations[0].id.name;
+        var define = types.isExpressionStatement(statements[1]) ? statements[1].expression : null;
+        if (!types.isCallExpression(define) || !types.isMemberExpression(define.callee) || define.callee.computed ||
+            !types.isIdentifier(define.callee.property, { name: "d" }) || !types.isIdentifier(define.callee.object) ||
+            define.arguments.length !== 2 || !types.isIdentifier(define.arguments[0], { name: object }) ||
+            !types.isIdentifier(define.arguments[1], { name: param })) {
+            return false;
+        }
+        var require = define.callee.object.name;
+        if (require === param || require === object ||
+            !types.isReturnStatement(statements[2]) || !types.isIdentifier(statements[2].argument, { name: object })) {
+            return false;
+        }
+        var wreq = evaluate(define.callee.object, scope);
+        return isNsValue(wreq) && wreq.kind === "wreq";
+    }
+
+    function exportsHelperCallee(callee, scope) {
+        if (types.isFunction(callee)) {
+            return isExportsHelper(callee, scope);
+        }
+        var binding = types.isIdentifier(callee) && scope ? scope.getBinding(callee.name) : null;
+        if (!binding || !binding.constant) {
+            return false;
+        }
+        if (binding.path.isFunctionDeclaration()) {
+            return isExportsHelper(binding.path.node, binding.path.scope);
+        }
+        return binding.path.isVariableDeclarator() && types.isIdentifier(binding.path.node.id) &&
+            isExportsHelper(binding.path.node.init, binding.path.scope);
+    }
+
+    // `x({ default: () => r.default })`: webpack's namespace object for the exports of an
+    // ES module external, with a getter for each export the bundle uses.
     function exportsObject(node, scope) {
-        if (node.arguments.length !== 1 || !types.isObjectExpression(node.arguments[0]) || !types.isFunction(node.callee)) {
+        if (node.arguments.length !== 1 || !types.isObjectExpression(node.arguments[0]) || !exportsHelperCallee(node.callee, scope)) {
             return null;
         }
         var named = {};
@@ -352,11 +411,12 @@ function create(options) {
         var properties = node.arguments[0].properties;
         for (var i = 0; i < properties.length; i++) {
             var property = properties[i];
-            if (!types.isObjectProperty(property) || property.computed || !types.isArrowFunctionExpression(property.value) ||
+            if (!types.isObjectProperty(property) || !types.isArrowFunctionExpression(property.value) ||
                 property.value.params.length !== 0 || types.isBlockStatement(property.value.body)) {
                 return null;
             }
-            var key = types.isIdentifier(property.key) ? property.key.name : (types.isStringLiteral(property.key) ? property.key.value : null);
+            var key = property.computed ? (types.isStringLiteral(property.key) ? property.key.value : null) :
+                (types.isIdentifier(property.key) ? property.key.name : (types.isStringLiteral(property.key) ? property.key.value : null));
             var value = evaluate(property.value.body, scope);
             if (key === null || !isNsValue(value)) {
                 continue;
@@ -400,8 +460,9 @@ function create(options) {
             }
         }
 
-        if (types.isFunction(callee)) {
-            return exportsObject(node, scope);
+        var exports = exportsObject(node, scope);
+        if (exports !== null || types.isFunction(callee)) {
+            return exports;
         }
 
         if (types.isIdentifier(callee) && /(^|_)__import(Default|Star)$/.test(callee.name) && args.length === 1) {
@@ -611,6 +672,38 @@ function create(options) {
     };
 }
 
+function isModuleFactory(node) {
+    return types.isObjectProperty(node) && !node.computed && (types.isNumericLiteral(node.key) || types.isStringLiteral(node.key)) &&
+        types.isFunction(node.value);
+}
+
+// The ids of the module factories a file defines, whatever they export.
+function moduleIds(ast) {
+    var ids = {};
+    var stack = [ast];
+    while (stack.length) {
+        var node = stack.pop();
+        if (!node || typeof node.type !== "string") {
+            continue;
+        }
+        if (isModuleFactory(node)) {
+            ids[String(node.key.value)] = true;
+        }
+        var keys = types.VISITOR_KEYS[node.type] || [];
+        for (var i = 0; i < keys.length; i++) {
+            var child = node[keys[i]];
+            if (Array.isArray(child)) {
+                for (var j = 0; j < child.length; j++) {
+                    stack.push(child[j]);
+                }
+            } else if (child) {
+                stack.push(child);
+            }
+        }
+    }
+    return ids;
+}
+
 /*
  *	The ns:native modules among the module factories of a webpack chunk, by module id:
  *	`<id>: (module) => { module.exports = require("ns:native/...") }` in CommonJS output,
@@ -620,12 +713,12 @@ function collectExternals(ast, traverse, isEsModuleFile) {
     var result = {};
     traverse(ast, {
         ObjectProperty: function (path) {
-            var key = path.node.key;
-            if (path.node.computed || !(types.isNumericLiteral(key) || types.isStringLiteral(key))) {
+            if (!isModuleFactory(path.node)) {
                 return;
             }
+            var key = path.node.key;
             var factory = path.get("value");
-            if (!factory.isFunction() || !types.isBlockStatement(factory.node.body) || !factory.node.params.length ||
+            if (!types.isBlockStatement(factory.node.body) || !factory.node.params.length ||
                 !types.isIdentifier(factory.node.params[0])) {
                 return;
             }

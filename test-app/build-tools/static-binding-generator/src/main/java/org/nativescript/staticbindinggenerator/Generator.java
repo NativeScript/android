@@ -97,8 +97,8 @@ public class Generator {
     private final List<String> warnings = new ArrayList<>();
     // Call sites the build reports because they get no prebuilt class.
     private final Set<String> unboundSiteWarnings = new LinkedHashSet<>();
-    // Types the JS parser saw reached through ns:native, whose missing class it reports itself.
-    private final Set<String> nsNativeTypeNames = new HashSet<>();
+    // A row's text and a type it reaches through ns:native, whose missing class its ref reports.
+    private final Set<String> nsNativeRowTypes = new HashSet<>();
     // The call sites of extends that name their class, whose rows carry no position.
     private final Map<String, String> namedExtendSites = new HashMap<>();
     // The rows whose ns:native type the runtime would not find; see readNsNativeRef.
@@ -262,7 +262,8 @@ public class Generator {
                     break;
                 case "ref":
                     if (fields.length >= 8) {
-                        readNsNativeRef(fields[1], fields[2], fields[3], fields[4], fields[5], fields[6].equals("1"), fields[7]);
+                        String rowKey = String.join("\t", Arrays.copyOfRange(fields, 7, fields.length));
+                        readNsNativeRef(fields[1], fields[2], fields[3], fields[4], fields[5], fields[6].equals("1"), rowKey);
                     }
                     break;
                 case "skip":
@@ -291,10 +292,13 @@ public class Generator {
      * An ns:native type a binding needs. The runtime finds a type only in the namespace of its
      * own package, so a class reached through another split of its name (a subpackage read
      * from a namespace, or a class used as a namespace) is undefined there, and the row that
-     * needs it is dropped.
+     * needs it is dropped. The row is identified by its text: rows with the same text are one
+     * class.
      */
     private void readNsNativeRef(String name, String site, String use, String pkg, String member, boolean optional, String rowKey) {
-        nsNativeTypeNames.add(name);
+        if (!rowKey.isEmpty()) {
+            nsNativeRowTypes.add(rowKey + "\n" + name);
+        }
         String subject = use.equals("implements") ? "the implementation of " + name : "the class extending " + name;
         JavaClass clazz = findClass(name);
         if (clazz == null) {
@@ -310,10 +314,6 @@ public class Generator {
             unboundSiteWarnings.add("Warning: " + site + ": " + subject + " fails at runtime, so no class is prebuilt for it: ns:native/android/" + pkg
                     + " has no type " + member + "; " + BcelNamingUtil.resolveClassName(clazz.getClassName()) + " is a type of ns:native/android/" + clazz.getPackageName() + ".");
         }
-    }
-
-    private static String rowKey(DataRow dataRow) {
-        return dataRow.getFilename().isEmpty() ? dataRow.getFile() + "*" + dataRow.getLine() + "*" + dataRow.getColumn() : dataRow.getFilename();
     }
 
     /**
@@ -619,12 +619,12 @@ public class Generator {
         List<DataRow> javaExtends = new ArrayList<>(rows.size());
         for (DataRow dataRow : rows) {
             String base = dataRow.getBaseClassname();
-            if (rejectedRowKeys.contains(rowKey(dataRow))) {
+            if (base == null || rejectedRowKeys.contains(dataRow.getRow())) {
                 continue;
             }
-            if (base != null && classes.containsKey(base)) {
+            if (classes.containsKey(base)) {
                 javaExtends.add(dataRow);
-            } else if (base != null && !nsNativeTypeNames.contains(base)) {
+            } else if (!nsNativeRowTypes.contains(dataRow.getRow() + "\n" + base)) {
                 // A JS object with an extend method is not reported; a named extend is a Java class.
                 if (isJavaName(base)) {
                     warnUnbound(warningSite(dataRow), "the class extending " + base, base + " is not on the classpath the static binding generator reads");

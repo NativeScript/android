@@ -315,6 +315,15 @@ describe("parser/js_parser tests", function () {
             expect(rows.filter(row => /warnImportDefaultFunctions|warnBadPackage|warnBadName/.test(row[5]))).toEqual([]);
         });
 
+        it("reads a module id a chunk defines itself from that chunk, and only webpack's helper as an exports object", function () {
+            expect(rowWithMethod("cjsProdDefault")[0]).toBe("android.view.ViewGroup");
+            expect(rowWithMethod("shadowedOwnModule")[0]).not.toBe("android.view.View");
+            expect(warningsAt("shadow_cjs_prod.js", "shadowedOwnModule", "shadow_cjs_prod")).toEqual([]);
+            expect(rowWithMethod("helperDevButton")[0]).toBe("android.widget.Button");
+            expect(rowWithMethod("helperProdButton")[0]).toBe("android.widget.Button");
+            expect(rowWithMethod("lookalikeView")[0]).not.toBe("android.view.View");
+        });
+
         it("keeps a file's other bindings whatever the evaluator meets in it", function () {
             expect(rowWithMethod("deepChainStillBound")[0]).toBe("android.view.View");
         });
