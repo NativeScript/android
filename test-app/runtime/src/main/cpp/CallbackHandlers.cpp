@@ -1180,7 +1180,7 @@ void CallbackHandlers::EnableVerboseLoggingMethodCallback(
     try {
         auto isolate = args.GetIsolate();
         auto runtime = Runtime::GetRuntime(isolate);
-        tns::LogEnabled = true;
+        tns::LogEnabled.store(true, std::memory_order_relaxed);
         JEnv env;
         env.CallVoidMethod(runtime->GetJavaRuntime(), ENABLE_VERBOSE_LOGGING_METHOD_ID);
     } catch (NativeScriptException &e) {
@@ -1201,7 +1201,7 @@ void CallbackHandlers::DisableVerboseLoggingMethodCallback(
     try {
         auto isolate = args.GetIsolate();
         auto runtime = Runtime::GetRuntime(isolate);
-        tns::LogEnabled = false;
+        tns::LogEnabled.store(false, std::memory_order_relaxed);
         JEnv env;
         env.CallVoidMethod(runtime->GetJavaRuntime(), DISABLE_VERBOSE_LOGGING_METHOD_ID);
     } catch (NativeScriptException &e) {

@@ -73,7 +73,7 @@ using namespace v8;
 using namespace std;
 using namespace tns;
 
-bool tns::LogEnabled = true;
+std::atomic<bool> tns::LogEnabled{true};
 SimpleAllocator g_allocator;
 
 void LogAndAbortUncaught() {
@@ -222,7 +222,7 @@ void Runtime::Init(JNIEnv* env, jstring filesPath, jstring nativeLibDir,
                    bool verboseLoggingEnabled, bool isDebuggable,
                    jstring packageName, const StartupOptions& options,
                    int maxLogcatObjectSize, bool forceLog) {
-  LogEnabled = verboseLoggingEnabled;
+  LogEnabled.store(verboseLoggingEnabled, std::memory_order_relaxed);
 
   auto filesRoot = ArgConverter::jstringToString(filesPath);
   auto nativeLibDirStr = ArgConverter::jstringToString(nativeLibDir);
@@ -233,9 +233,14 @@ void Runtime::Init(JNIEnv* env, jstring filesPath, jstring nativeLibDir,
   CrashBreadcrumbs::OpenStore(filesRoot);
   CrashBreadcrumbs::RegisterRuntime(m_id);
 
-  Constants::APP_ROOT_FOLDER_PATH = filesRoot + "/app/";
-  Constants::V8_STARTUP_FLAGS = options.v8Flags;
-  Constants::V8_CACHE_COMPILED_CODE = options.codeCache;
+  // Every runtime passes the same values, and other runtimes' threads read
+  // these without a lock.
+  static std::once_flag constantsOnce;
+  std::call_once(constantsOnce, [&filesRoot, &options] {
+    Constants::APP_ROOT_FOLDER_PATH = filesRoot + "/app/";
+    Constants::V8_STARTUP_FLAGS = options.v8Flags;
+    Constants::V8_CACHE_COMPILED_CODE = options.codeCache;
+  });
   InitLoaderConfig(filesRoot + "/app", options.codeCacheDir, options.enforceImportAttributes,
                    options.appSchemeOrigins, options.appRootAliases);
   m_discardUncaughtJsExceptions = options.discardUncaughtJsExceptions;

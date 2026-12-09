@@ -10,10 +10,13 @@
 
 #include <android/log.h>
 
-namespace tns {
-extern bool LogEnabled;
+#include <atomic>
 
-#define DEBUG_WRITE(fmt, args...) if (tns::LogEnabled) __android_log_print(ANDROID_LOG_DEBUG, "TNS.Native", fmt, ##args)
+namespace tns {
+// Toggled from any runtime's thread.
+extern std::atomic<bool> LogEnabled;
+
+#define DEBUG_WRITE(fmt, args...) if (tns::LogEnabled.load(std::memory_order_relaxed)) __android_log_print(ANDROID_LOG_DEBUG, "TNS.Native", fmt, ##args)
 #define DEBUG_WRITE_FORCE(fmt, args...) __android_log_print(ANDROID_LOG_DEBUG, "TNS.Native", fmt, ##args)
 #define DEBUG_WRITE_FATAL(fmt, args...) __android_log_print(ANDROID_LOG_FATAL, "TNS.Native", fmt, ##args)
 

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <sstream>
 
 #include "ArgConverter.h"
@@ -382,37 +383,42 @@ void NativeScriptException::ReThrowToJava() {
 }
 
 void NativeScriptException::Init() {
-  JEnv env;
+  // Same handles for every runtime; other runtimes' threads read them
+  // without a lock.
+  static std::once_flag once;
+  std::call_once(once, [] {
+    JEnv env;
 
-  RUNTIME_CLASS = env.FindClass("com/tns/Runtime");
-  NS_CHECK(RUNTIME_CLASS != nullptr);
+    RUNTIME_CLASS = env.FindClass("com/tns/Runtime");
+    NS_CHECK(RUNTIME_CLASS != nullptr);
 
-  THROWABLE_CLASS = env.FindClass("java/lang/Throwable");
-  NS_CHECK(THROWABLE_CLASS != nullptr);
+    THROWABLE_CLASS = env.FindClass("java/lang/Throwable");
+    NS_CHECK(THROWABLE_CLASS != nullptr);
 
-  NATIVESCRIPTEXCEPTION_CLASS = env.FindClass("com/tns/NativeScriptException");
-  NS_CHECK(NATIVESCRIPTEXCEPTION_CLASS != nullptr);
+    NATIVESCRIPTEXCEPTION_CLASS = env.FindClass("com/tns/NativeScriptException");
+    NS_CHECK(NATIVESCRIPTEXCEPTION_CLASS != nullptr);
 
-  NATIVESCRIPTEXCEPTION_JSVALUE_CTOR_ID =
-      env.GetMethodID(NATIVESCRIPTEXCEPTION_CLASS, "<init>",
-                      "(Ljava/lang/String;Ljava/lang/String;J)V");
-  NS_CHECK(NATIVESCRIPTEXCEPTION_JSVALUE_CTOR_ID != nullptr);
+    NATIVESCRIPTEXCEPTION_JSVALUE_CTOR_ID =
+        env.GetMethodID(NATIVESCRIPTEXCEPTION_CLASS, "<init>",
+                        "(Ljava/lang/String;Ljava/lang/String;J)V");
+    NS_CHECK(NATIVESCRIPTEXCEPTION_JSVALUE_CTOR_ID != nullptr);
 
-  NATIVESCRIPTEXCEPTION_THROWABLE_CTOR_ID = env.GetMethodID(
-      NATIVESCRIPTEXCEPTION_CLASS, "<init>",
-      "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)V");
-  NS_CHECK(NATIVESCRIPTEXCEPTION_THROWABLE_CTOR_ID != nullptr);
+    NATIVESCRIPTEXCEPTION_THROWABLE_CTOR_ID = env.GetMethodID(
+        NATIVESCRIPTEXCEPTION_CLASS, "<init>",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Throwable;)V");
+    NS_CHECK(NATIVESCRIPTEXCEPTION_THROWABLE_CTOR_ID != nullptr);
 
-  NATIVESCRIPTEXCEPTION_GET_STACK_TRACE_AS_STRING_METHOD_ID =
-      env.GetStaticMethodID(NATIVESCRIPTEXCEPTION_CLASS,
-                            "getStackTraceAsString",
-                            "(Ljava/lang/Throwable;)Ljava/lang/String;");
-  NS_CHECK(NATIVESCRIPTEXCEPTION_GET_STACK_TRACE_AS_STRING_METHOD_ID != nullptr);
+    NATIVESCRIPTEXCEPTION_GET_STACK_TRACE_AS_STRING_METHOD_ID =
+        env.GetStaticMethodID(NATIVESCRIPTEXCEPTION_CLASS,
+                              "getStackTraceAsString",
+                              "(Ljava/lang/Throwable;)Ljava/lang/String;");
+    NS_CHECK(NATIVESCRIPTEXCEPTION_GET_STACK_TRACE_AS_STRING_METHOD_ID != nullptr);
 
-  NATIVESCRIPTEXCEPTION_GET_MESSAGE_METHOD_ID =
-      env.GetStaticMethodID(NATIVESCRIPTEXCEPTION_CLASS, "getMessage",
-                            "(Ljava/lang/Throwable;)Ljava/lang/String;");
-  NS_CHECK(NATIVESCRIPTEXCEPTION_GET_MESSAGE_METHOD_ID != nullptr);
+    NATIVESCRIPTEXCEPTION_GET_MESSAGE_METHOD_ID =
+        env.GetStaticMethodID(NATIVESCRIPTEXCEPTION_CLASS, "getMessage",
+                              "(Ljava/lang/Throwable;)Ljava/lang/String;");
+    NS_CHECK(NATIVESCRIPTEXCEPTION_GET_MESSAGE_METHOD_ID != nullptr);
+  });
 }
 
 std::string NativeScriptException::ToString() const {
