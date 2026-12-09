@@ -64,8 +64,27 @@ string(APPEND COMMON_CMAKE_ARGUMENTS " -fno-stack-protector -U_FORTIFY_SOURCE")
 #add_library( v8_shared STATIC IMPORTED )
 #set_target_properties( v8_shared PROPERTIES IMPORTED_LOCATION ${CMAKE_SOURCE_DIR}/src/main/libs/${ANDROID_ABI}/libv8android.so )
 
+# V8 libraries and headers for one release, installed by download_v8.sh. Gradle's
+# -Pv8Dir passes NS_V8_DIR to build against a V8 laid out the same way elsewhere.
+if (NOT NS_V8_DIR)
+    set(NS_V8_RELEASE_FILE ${PROJECT_SOURCE_DIR}/../../V8_RELEASE)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${NS_V8_RELEASE_FILE})
+    file(STRINGS ${NS_V8_RELEASE_FILE} NS_V8_RELEASE LIMIT_COUNT 1)
+    string(STRIP "${NS_V8_RELEASE}" NS_V8_RELEASE)
+    set(NS_V8_DIR ${PROJECT_SOURCE_DIR}/src/main/v8/${NS_V8_RELEASE})
+endif ()
+if (NOT EXISTS ${NS_V8_DIR}/libs/${ANDROID_ABI}/libv8_monolith.a OR NOT EXISTS ${NS_V8_DIR}/include/v8.h)
+    message(FATAL_ERROR "No V8 for ${ANDROID_ABI} in ${NS_V8_DIR}. Run ./download_v8.sh from the repository root.")
+endif ()
+MESSAGE(STATUS "## V8: " ${NS_V8_DIR})
+
 # Command info: https://cmake.org/cmake/help/v3.4/command/include_directories.html
 include_directories(
+        ${NS_V8_DIR}/include
+        # <v8_inspector/src/...> resolves against NS_V8_DIR; the vendored headers'
+        # own "src/...", "absl/..." and "third_party/..." against v8_inspector.
+        ${NS_V8_DIR}
+        ${NS_V8_DIR}/v8_inspector
         src/main/cpp
         src/main/cpp/include
         src/main/cpp/v8_inspector
@@ -193,7 +212,7 @@ endif ()
 # Code shared with the iOS runtime (NativeScript/runtime-common). Added after
 # CMAKE_CXX_FLAGS is final: the library compiles with these flags, which carry
 # the V8 configuration defines it must agree with.
-set(NS_V8_INCLUDE_DIR ${PROJECT_SOURCE_DIR}/src/main/cpp/include)
+set(NS_V8_INCLUDE_DIR ${NS_V8_DIR}/include)
 add_subdirectory(src/main/cpp/runtime-common)
 
 # Command info: https://cmake.org/cmake/help/v3.4/command/add_library.html
@@ -348,7 +367,7 @@ target_link_libraries(NativeScript ${PROJECT_SOURCE_DIR}/src/main/libs/${ANDROID
 # only ABI-compatible with itself, so v8-buildscripts has to build V8 with the
 # same NDK the runtime uses (its android_ndk_root gn arg) -- see
 # docs/knowledge/v8-14-migration.md.
-target_link_libraries(NativeScript ${PROJECT_SOURCE_DIR}/src/main/libs/${ANDROID_ABI}/libv8_monolith.a)
+target_link_libraries(NativeScript ${NS_V8_DIR}/libs/${ANDROID_ABI}/libv8_monolith.a)
 
 
 # Command info: https://cmake.org/cmake/help/v3.4/command/find_library.html

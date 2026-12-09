@@ -12,8 +12,18 @@ set -euo pipefail
 # prerequisite you run once, trivial to skip when you already have the
 # artifacts, and easy to override with a local V8 build.
 #
-# Set V8_SKIP_DOWNLOAD=1 to make it a no-op -- use that when you have built V8
-# yourself and do not want a pinned release overwriting it.
+# Each release installs into its own directory, test-app/runtime/src/main/v8/<release>:
+#
+#   libs/<abi>/libv8_monolith.a
+#   include/                       public headers
+#   v8_inspector/                  V8 internals the inspector glue compiles against
+#
+# The build picks the directory named by V8_RELEASE. Short of --force, this script
+# only adds what a release directory lacks, so checkouts can share one v8/
+# directory through a symlink.
+#
+# To build against a V8 you built yourself, lay it out the same way anywhere and
+# pass -Pv8Dir=<dir> to Gradle. V8_SKIP_DOWNLOAD=1 makes this script a no-op.
 #
 # Usage: download_v8.sh [--release <tag>] [--abi <abi>]... [--force]
 #
@@ -22,10 +32,7 @@ REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 UPSTREAM="NativeScript/v8-buildscripts"
 RELEASE_FILE="$REPO_ROOT/V8_RELEASE"
 CACHE_DIR="${V8_PREBUILT_CACHE:-$REPO_ROOT/.v8-prebuilt}"
-
-CPP_DIR="$REPO_ROOT/test-app/runtime/src/main/cpp"
-LIBS_DIR="$REPO_ROOT/test-app/runtime/src/main/libs"
-STAMP="$LIBS_DIR/.v8-release-stamp"
+V8_ROOT="$REPO_ROOT/test-app/runtime/src/main/v8"
 
 RELEASE=""
 FORCE=0
@@ -38,8 +45,9 @@ Usage: $(basename "$0") [--release <tag>] [--abi <abi>]... [--force]
   --release <tag>  Release to install (default: contents of V8_RELEASE)
   --abi <abi>      Repeatable. armeabi-v7a, arm64-v8a, x86, x86_64
                    (default: all four)
-  --force          Reinstall even if the pinned release is already in place
+  --force          Reinstall even if the release is already in place
 
+Installs into $V8_ROOT/<release>.
 Downloads are cached in $CACHE_DIR (override with \$V8_PREBUILT_CACHE).
 EOF
 }
@@ -67,24 +75,45 @@ if [ -z "$RELEASE" ]; then
 fi
 [ ${#ABIS[@]} -gt 0 ] || ABIS=(arm64-v8a armeabi-v7a x86_64 x86)
 
-# $STAMP records the release the shared headers came from; each ABI's library
-# has its own stamp, since an --abi run installs only some of them.
-ABI_STAMP_NAME=".v8-release-stamp"
+DEST="$V8_ROOT/$RELEASE"
 
-abi_release() {
-    local stamp="$LIBS_DIR/$1/$ABI_STAMP_NAME"
-    [ -f "$LIBS_DIR/$1/libv8_monolith.a" ] && [ -f "$stamp" ] && cat "$stamp"
-}
+# Earlier versions of this script installed V8 among tracked files. Those paths
+# are no longer ignored, so anything left there would show up as untracked.
+remove_legacy_install() {
+    local libs="$REPO_ROOT/test-app/runtime/src/main/libs"
+    local cpp="$REPO_ROOT/test-app/runtime/src/main/cpp"
+    local found=0
+    for f in "$libs"/*/libv8_monolith.a "$libs"/*/.v8-release-stamp "$libs/.v8-release-stamp" \
+             "$cpp/include/v8.h" "$cpp/v8_inspector/src"; do
+        if [ -e "$f" ] || [ -L "$f" ]; then found=1; fi
+    done
+    [ "$found" = "1" ] || return 0
 
-installed() {
-    [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$RELEASE" ] || return 1
-    [ -f "$CPP_DIR/include/v8.h" ] && [ -d "$CPP_DIR/v8_inspector/src" ] || return 1
-    for abi in "${ABIS[@]}"; do
-        [ "$(abi_release "$abi")" = "$RELEASE" ] || return 1
+    echo "Removing V8 files installed by an earlier layout"
+    rm -f "$libs"/*/libv8_monolith.a "$libs"/*/.v8-release-stamp "$libs/.v8-release-stamp"
+    for entry in cppgc libplatform inspector; do
+        rm -rf "${cpp:?}/include/$entry"
+    done
+    find "$cpp/include" -maxdepth 1 \( -type f -o -type l \) \
+        ! -name 'zip.h' ! -name 'zipconf.h' -delete
+    for entry in src third_party absl; do
+        rm -rf "${cpp:?}/v8_inspector/$entry"
     done
 }
+remove_legacy_install
 
-if [ "$FORCE" = "0" ] && installed; then
+headers_installed() {
+    [ -f "$DEST/include/v8.h" ] && [ -d "$DEST/v8_inspector/src" ]
+}
+
+MISSING_ABIS=()
+for abi in "${ABIS[@]}"; do
+    if [ "$FORCE" = "1" ] || [ ! -f "$DEST/libs/$abi/libv8_monolith.a" ]; then
+        MISSING_ABIS+=("$abi")
+    fi
+done
+
+if [ "$FORCE" = "0" ] && headers_installed && [ ${#MISSING_ABIS[@]} -eq 0 ]; then
     echo "V8 $RELEASE already installed for ${ABIS[*]}. Use --force to reinstall."
     exit 0
 fi
@@ -104,8 +133,15 @@ fetch() {
 echo "Installing V8 $RELEASE from $UPSTREAM"
 fetch SHA256SUMS
 
+# The headers are taken from the first requested ABI's archive, so it is fetched
+# even when its library is already installed.
+ARCHIVE_ABIS=("${ABIS[0]}")
+for abi in ${MISSING_ABIS[@]+"${MISSING_ABIS[@]}"}; do
+    [ "$abi" = "${ABIS[0]}" ] || ARCHIVE_ABIS+=("$abi")
+done
+
 ASSETS=()
-for ABI in "${ABIS[@]}"; do
+for ABI in "${ARCHIVE_ABIS[@]}"; do
     ASSETS+=("$(grep -oE "v8-[^ ]*-android-$ABI\.tar\.gz" "$DL/SHA256SUMS" | head -1)")
 done
 ASSETS+=("$(grep -oE 'v8-[^ ]*-src-headers\.tar\.gz' "$DL/SHA256SUMS" | head -1)")
@@ -128,51 +164,44 @@ echo "Verifying checksums"
 ( cd "$DL" && grep -E "$(printf '%s|' "${ASSETS[@]}" | sed 's/|$//')" SHA256SUMS | $SHA256_CHECK ) \
     || { echo "Checksum verification FAILED for $RELEASE" >&2; exit 1; }
 
-STAGE="$(mktemp -d)"
+# Staged next to the destination so every install step below is a rename on the
+# same filesystem: a build or a concurrent install never sees a half-written file.
+mkdir -p "$V8_ROOT"
+STAGE="$(mktemp -d "$V8_ROOT/.staging.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 for a in "${ASSETS[@]}"; do tar -xzf "$DL/$a" -C "$STAGE"; done
 
-echo "Installing libraries"
-for ABI in "${ABIS[@]}"; do
+if [ "$FORCE" = "1" ]; then
+    rm -rf "${DEST:?}/include" "${DEST:?}/v8_inspector"
+fi
+mkdir -p "$DEST"
+
+if ! headers_installed; then
+    echo "Installing public headers"
+    SRC_INC="$STAGE/android-${ABIS[0]}/include"
+    [ -d "$SRC_INC" ] || { echo "Archive has no include/" >&2; exit 1; }
+
+    echo "Vendoring the inspector's V8 internals"
+    # The closure is computed here rather than shipped, because what the glue
+    # includes is this repo's business, not the build repo's.
+    python3 "$REPO_ROOT/tools/v8/vendor_inspector_sources.py" \
+        --v8-dir "$STAGE/src-headers" \
+        --gen-dir "$STAGE/src-headers" \
+        --dest "$STAGE/v8_inspector"
+
+    rm -rf "${DEST:?}/include" "${DEST:?}/v8_inspector"
+    mv "$SRC_INC" "$DEST/include"
+    mv "$STAGE/v8_inspector" "$DEST/v8_inspector"
+fi
+
+if [ ${#MISSING_ABIS[@]} -gt 0 ]; then
+    echo "Installing libraries for ${MISSING_ABIS[*]}"
+fi
+for ABI in ${MISSING_ABIS[@]+"${MISSING_ABIS[@]}"}; do
     src="$STAGE/android-$ABI/lib/libv8_monolith.a"
     [ -f "$src" ] || { echo "Archive for $ABI has no libv8_monolith.a" >&2; exit 1; }
-    mkdir -p "$LIBS_DIR/$ABI"
-    cp "$src" "$LIBS_DIR/$ABI/libv8_monolith.a"
-    echo "$RELEASE" > "$LIBS_DIR/$ABI/$ABI_STAMP_NAME"
+    mkdir -p "$DEST/libs/$ABI"
+    mv -f "$src" "$DEST/libs/$ABI/libv8_monolith.a"
 done
 
-# An ABI this run did not install keeps another release's library, which must
-# not be linked against the headers installed below: remove it, so a build of
-# that ABI fails until it is installed for this release too.
-for dir in "$LIBS_DIR"/*/; do
-    abi="$(basename "$dir")"
-    [ -f "$dir/libv8_monolith.a" ] || continue
-    if [ "$(abi_release "$abi")" != "$RELEASE" ]; then
-        echo "  removing $abi's library from another release; run with --abi $abi to install it"
-        rm -f "$dir/libv8_monolith.a" "$dir/$ABI_STAMP_NAME"
-    fi
-done
-
-echo "Installing public headers"
-# zip.h/zipconf.h belong to libzip and live in the same directory, so the V8
-# headers are replaced selectively rather than by wiping include/.
-FIRST_ABI="${ABIS[0]}"
-SRC_INC="$STAGE/android-$FIRST_ABI/include"
-[ -d "$SRC_INC" ] || { echo "Archive has no include/" >&2; exit 1; }
-for entry in cppgc libplatform inspector; do
-    rm -rf "${CPP_DIR:?}/include/$entry"
-done
-find "$CPP_DIR/include" -maxdepth 1 -type f \
-    ! -name 'zip.h' ! -name 'zipconf.h' -delete
-cp -R "$SRC_INC/." "$CPP_DIR/include/"
-
-echo "Vendoring the inspector's V8 internals"
-# The closure is computed here rather than shipped, because what the glue
-# includes is this repo's business, not the build repo's.
-python3 "$REPO_ROOT/tools/v8/vendor_inspector_sources.py" \
-    --v8-dir "$STAGE/src-headers" \
-    --gen-dir "$STAGE/src-headers" \
-    --dest "$CPP_DIR/v8_inspector"
-
-echo "$RELEASE" > "$STAMP"
-echo "Installed V8 $RELEASE"
+echo "Installed V8 $RELEASE into $DEST"

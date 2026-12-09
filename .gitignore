@@ -37,15 +37,8 @@ package-lock.json
 # vendored copy in git is how it drifts out of step with the binaries it
 # describes. Sourcing both from one verified artifact makes that impossible.
 /.v8-prebuilt/
-test-app/runtime/src/main/libs/*/libv8_monolith.a
-test-app/runtime/src/main/libs/.v8-release-stamp
-test-app/runtime/src/main/libs/*/.v8-release-stamp
-test-app/runtime/src/main/cpp/include/**
-!test-app/runtime/src/main/cpp/include/zip.h
-!test-app/runtime/src/main/cpp/include/zipconf.h
-test-app/runtime/src/main/cpp/v8_inspector/src/
-test-app/runtime/src/main/cpp/v8_inspector/third_party/
-test-app/runtime/src/main/cpp/v8_inspector/absl/
+# No trailing slash: a worktree may make this a symlink to the main checkout's.
+/test-app/runtime/src/main/v8
 
 # ============================================
 # AI agents: local / personal / ephemeral state
