@@ -142,6 +142,51 @@ describe("ns:native", function () {
         expect(ns.Layout).toBe(android.text.Layout);
     });
 
+    it("rejects deleting a member nothing has read yet", function () {
+        var ns = nsNative.namespace("ns:native/android/android.graphics");
+        expect(outcome(function () {
+            "use strict";
+            delete ns.Bitmap;
+        })).toBe("TypeError");
+        expect(delete ns.Canvas).toBe(false);
+        expect(Reflect.deleteProperty(ns, "Paint")).toBe(false);
+        expect(delete ns.NoSuchClass).toBe(true);
+        expect(ns.Bitmap).toBe(android.graphics.Bitmap);
+        expect(ns.Canvas).toBe(android.graphics.Canvas);
+        expect(ns.Paint).toBe(android.graphics.Paint);
+    });
+
+    it("rejects index writes", function () {
+        var ns = nsNative.namespace(VIEW);
+        expect(outcome(function () {
+            "use strict";
+            ns[0] = 1;
+        })).toBe("TypeError");
+        expect(outcome(function () { ns[1] = 1; })).toBe("ok");
+        expect(outcome(function () { Object.defineProperty(ns, "2", { value: 1 }); })).toBe("TypeError");
+        expect(Reflect.defineProperty(ns, 3, { value: 1 })).toBe(false);
+        expect(ns[0]).toBeUndefined();
+        expect(ns[1]).toBeUndefined();
+        expect(0 in ns).toBe(false);
+        expect(Object.getOwnPropertyNames(ns).filter(function (key) { return /^\d+$/.test(key); })).toEqual([]);
+    });
+
+    it("keeps its prototype", function () {
+        var ns = nsNative.namespace("ns:native/android/android.graphics");
+        expect(Object.getPrototypeOf(ns)).toBe(Object.prototype);
+        expect(outcome(function () { Object.setPrototypeOf(ns, { Rect: 1 }); })).toBe("TypeError");
+        expect(Reflect.setPrototypeOf(ns, null)).toBe(false);
+        expect(ns.Rect).toBe(android.graphics.Rect);
+    });
+
+    it("matches a name exactly, embedded NULs included", function () {
+        var ns = nsNative.namespace(VIEW);
+        expect(ns["View\0suffix"]).toBeUndefined();
+        expect("View\0suffix" in ns).toBe(false);
+        expect(nsNative.tryResolve(VIEW + "/View\0suffix")).toBeUndefined();
+        expect(nsNative.tryResolve(VIEW + "/View.OnClickListener\0suffix")).toBeUndefined();
+    });
+
     it("survives the runtime's generic consumers", function (done) {
         var ns = nsNative.namespace(VIEW);
         var util = require("ns:util");

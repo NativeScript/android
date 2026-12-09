@@ -246,25 +246,30 @@ Intercepted NamespaceGetter(Local<v8::Name> property, const PropertyCallbackInfo
     return Intercepted::kYes;
 }
 
+Intercepted Reject(const std::string& name, const char* verb,
+                   const PropertyCallbackInfo<v8::Boolean>& info) {
+    Isolate* isolate = info.GetIsolate();
+    info.GetReturnValue().Set(false);
+    if (info.ShouldThrowOnError()) {
+        const Namespace* ns = NamespaceOf(info.Holder());
+        std::string specifier = ns != nullptr ? ns->specifier : "ns:native";
+        isolate->ThrowException(Exception::TypeError(ArgConverter::ConvertToV8String(
+                isolate, std::string("Cannot ") + verb + " '" + name + "' on '" + specifier +
+                                 "': ns:native namespaces are read-only")));
+    }
+    return Intercepted::kYes;
+}
+
 // Both the setter and the definer: V8 routes a define of a new property
 // through the setter interceptor too, so the memoizing define passes both.
 Intercepted RejectWrite(Local<v8::Name> property, const PropertyCallbackInfo<v8::Boolean>& info) {
     Isolate* isolate = info.GetIsolate();
-    const Namespace* ns = NamespaceOf(info.Holder());
-    if (IsMemoizing(GetState(isolate), ns, property)) {
+    if (IsMemoizing(GetState(isolate), NamespaceOf(info.Holder()), property)) {
         return Intercepted::kNo;
     }
-    info.GetReturnValue().Set(false);
-    if (info.ShouldThrowOnError()) {
-        std::string name = property->IsString()
-                                   ? ArgConverter::ConvertToString(property.As<v8::String>())
-                                   : "a symbol";
-        std::string specifier = ns != nullptr ? ns->specifier : "ns:native";
-        isolate->ThrowException(Exception::TypeError(ArgConverter::ConvertToV8String(
-                isolate, "Cannot define '" + name + "' on '" + specifier +
-                                 "': ns:native namespaces are read-only")));
-    }
-    return Intercepted::kYes;
+    return Reject(property->IsString() ? ArgConverter::ConvertToString(property.As<v8::String>())
+                                       : "a symbol",
+                  "define", info);
 }
 
 Intercepted NamespaceSetter(Local<v8::Name> property, Local<Value> value,
@@ -275,6 +280,40 @@ Intercepted NamespaceSetter(Local<v8::Name> property, Local<Value> value,
 Intercepted NamespaceDefiner(Local<v8::Name> property, const PropertyDescriptor& desc,
                              const PropertyCallbackInfo<v8::Boolean>& info) {
     return RejectWrite(property, info);
+}
+
+// A member nothing has read yet is no own property, so V8 would report its
+// deletion as done.
+Intercepted NamespaceDeleter(Local<v8::Name> property,
+                             const PropertyCallbackInfo<v8::Boolean>& info) {
+    if (!property->IsString()) {
+        return Intercepted::kNo;
+    }
+    Isolate* isolate = info.GetIsolate();
+    const Namespace* ns = NamespaceOf(info.Holder());
+    if (ns == nullptr) {
+        return Intercepted::kNo;
+    }
+    std::string name = ArgConverter::ConvertToString(property.As<v8::String>());
+    Local<Value> value;
+    Lookup lookup = Lookup::kAbsent;
+    if (!RunGuarded(isolate, [&] { lookup = Materialize(isolate, *ns, {name}, value); })) {
+        return Intercepted::kYes;
+    }
+    if (lookup != Lookup::kFound) {
+        return Intercepted::kNo;
+    }
+    return Reject(name, "delete", info);
+}
+
+Intercepted IndexedSetter(uint32_t index, Local<Value> value,
+                          const PropertyCallbackInfo<v8::Boolean>& info) {
+    return Reject(std::to_string(index), "define", info);
+}
+
+Intercepted IndexedDefiner(uint32_t index, const PropertyDescriptor& desc,
+                           const PropertyCallbackInfo<v8::Boolean>& info) {
+    return Reject(std::to_string(index), "define", info);
 }
 
 // `in` and hasOwnProperty: present exactly when a read finds a value.
@@ -312,11 +351,30 @@ MaybeLocal<Object> GetOrCreateNamespace(Local<Context> context, const Namespace&
     }
 
     if (state->namespaceTemplate.IsEmpty()) {
-        Local<ObjectTemplate> tmpl = ObjectTemplate::New(isolate);
+        Local<FunctionTemplate> constructor = FunctionTemplate::New(isolate);
+        Local<ObjectTemplate> tmpl = constructor->InstanceTemplate();
         tmpl->SetInternalFieldCount(1);
         tmpl->SetHandler(NamedPropertyHandlerConfiguration(
-                NamespaceGetter, NamespaceSetter, NamespaceQuery, nullptr, nullptr,
+                NamespaceGetter, NamespaceSetter, NamespaceQuery, NamespaceDeleter, nullptr,
                 NamespaceDefiner, nullptr, Local<Value>(), PropertyHandlerFlags::kNonMasking));
+        tmpl->SetHandler(IndexedPropertyHandlerConfiguration(
+                nullptr, IndexedSetter, static_cast<IndexedPropertyQueryCallback>(nullptr),
+                nullptr, nullptr, IndexedDefiner,
+                static_cast<IndexedPropertyDescriptorCallback>(nullptr)));
+        // kNonMasking: the interceptor only answers for names the prototype
+        // chain lacks, so the chain must stay Object.prototype.
+        tmpl->SetImmutableProto();
+        // Instances inherit the constructor's `prototype`. V8 makes that a
+        // fresh extensible object, and anything written to it would shadow
+        // every member nothing has read yet, so point it at
+        // Object.prototype before the first instance exists.
+        Local<Function> function;
+        Local<Value> objectPrototype = Object::New(isolate)->GetPrototypeV2();
+        if (!constructor->GetFunction(context).ToLocal(&function) ||
+            function->Set(context, ArgConverter::ConvertToV8String(isolate, "prototype"),
+                          objectPrototype).IsNothing()) {
+            return MaybeLocal<Object>();
+        }
         state->namespaceTemplate.Reset(isolate, tmpl);
     }
 

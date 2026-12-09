@@ -472,15 +472,19 @@ A namespace object is a lazy, read-only view over the runtime's binding cache:
   android.view.View.OnClickListener`. Members are bound on first read and kept
   as non-enumerable, read-only, non-configurable own properties.
 - A name the namespace doesn't export, one absent from the running app's
-  metadata, and one whose native type the process lacks all read as
-  `undefined`. So does every name of a namespace the metadata has no entry for,
+  metadata, and one whose native symbol or class the process lacks all read
+  as `undefined`. So does every name of a namespace the metadata has no entry for,
   and of another platform's namespace.
-- `in` and `hasOwnProperty` report `true` exactly for names that read as a
-  value. The object enumerates nothing: `Object.keys()` lists no members,
+- `in` and `hasOwnProperty` report `true` exactly for native names that read
+  as a value. The object enumerates nothing: `Object.keys()` lists no members,
   touched or not.
-- Assigning, defining or deleting a member fails (a `TypeError` in strict
-  code). `Object.freeze()` and `Object.preventExtensions()` throw a
-  `TypeError`: the object stays extensible so members can bind on first read.
+- Its prototype is `Object.prototype`, which can't be replaced. Names it
+  inherits from there (`toString`, `hasOwnProperty`) read as those functions
+  and are `in` the object, but are not own properties.
+- Assigning, defining or deleting a member, touched or not, and assigning or
+  defining an index, fails (a `TypeError` in strict code).
+  `Object.freeze()` and `Object.preventExtensions()` throw a `TypeError`: the
+  object stays extensible so members can bind on first read.
 
 #### As modules
 
@@ -506,7 +510,9 @@ an `ns:native/shared/<library>` namespace is absent.
 *Platform note (iOS):* a namespace exports what its module declares plus
 everything the modules it re-exports declare, as clang and Swift see it, and
 the generator records each module's re-exports in the metadata.
-`ns:native/shared/<library>` resolves against the target's own metadata.
+`ns:native/shared/<library>` resolves against the target's own metadata. A
+class the metadata lists but the process lacks reads as `undefined` here,
+where the global holds a constructor whose `new` throws.
 
 *Platform note:* `namespace()` and `resolve()` share the lazy binding cache
 with the global objects, so whichever path reaches an entry first creates its
