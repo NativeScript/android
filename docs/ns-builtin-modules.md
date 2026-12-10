@@ -392,33 +392,69 @@ A class without a constructor of its own is created as its Java class is:
 `new MyView(context)` runs the Java constructor those arguments resolve to.
 `super(context, attrs)` in a constructor does the same.
 
-A constructor runs for every instance, including the ones Java creates, so one
-that needs to know which it is takes an options object, which is any object
-literal (`long(...)` and the other casts are arguments, not options):
+A constructor runs for every instance, including the ones Java creates, so a
+class that declares one takes a single options object: its own fields when JS
+creates the instance, and `[initializer.native]` when Java does. That object is
+then either passed on to `super(options)` or replaced by the Java constructor's
+arguments:
 
-- `[initializer.args]` picks the Java constructor by its arguments, an array
-  resolved like any Java call's: `super({ [initializer.args]: [context, attrs] })`
-  is `super(context, attrs)`. Without it the constructor with no parameters runs.
-  A Java class takes the same object: `new android.view.View({ [initializer.args]: [context] })`.
 - `[initializer.native]` is present when Java started the construction, and the
-  options then hold nothing else. It is a frozen `{ signature, args }`. Java has
-  already run its constructor, so `super()` and `super(options)` attach to that
-  instance, and any other arguments throw. A constructor that only passes its
-  argument on to `super()` works for both.
+  options then hold nothing else besides `[initializer.args]`, the arguments
+  Java constructed with. It is a frozen `{ signature, args }`. Java has already
+  run its constructor, so `super(...)` attaches to that instance whatever it is
+  given; arguments other than Java's are ignored, with a warning once per class.
+- When JS starts the construction, `super(...)` takes the Java constructor's
+  arguments positionally, or the options themselves, which run the constructor
+  with no parameters. Any object literal is options (`long(...)` and the other
+  casts are arguments); its `[initializer.args]`, an array, lists the Java
+  constructor's arguments instead: `super({ [initializer.args]: [context] })` is
+  `super(context)`. A Java class takes the same object:
+  `new android.view.View({ [initializer.args]: [context] })`.
+
+A class whose Java base has a constructor with no parameters passes the options
+on; one whose base has none passes them on only when Java created the instance:
 
 ```ts
-import { NativeClass } from "ns:interop";
+import { NativeClass, initializer, type Args } from "ns:interop";
 
+@NativeClass({ android: { interfaces: [android.view.View.OnClickListener] } })
+class ClickHandler extends java.lang.Object {
+  owner?: Owner;
+  constructor(options: Args<{ owner: Owner }>) {
+    super(options);
+    if (!options[initializer.native]) this.owner = options.owner;
+  }
+  onClick(view: android.view.View) {}
+}
+new ClickHandler({ owner });
+
+@NativeClass()
+class Badge extends android.widget.TextView {
+  label = "";
+  constructor(options: Args<{ context: android.content.Context; label: string }>) {
+    if (options[initializer.native]) {
+      super(options);
+    } else {
+      super(options.context);
+      this.label = options.label;
+    }
+  }
+}
+new Badge({ context, label: "new" });
+```
+
+The generated Android typings check this: a subclass's constructor must accept
+the options Java passes, and `super(options)` from JS type-checks only over a
+base with a constructor without parameters.
+
+A class Java creates by name, such as an activity, needs no constructor:
+
+```ts
 @NativeClass({ name: "org.example.MainActivity" })
 class MainActivity extends androidx.appcompat.app.AppCompatActivity {
   onCreate(savedInstanceState: android.os.Bundle) {
     super.onCreate(savedInstanceState);
   }
-}
-
-@NativeClass({ android: { interfaces: [android.view.View.OnClickListener] } })
-class Listener extends java.lang.Object {
-  onClick(view: android.view.View) {}
 }
 ```
 

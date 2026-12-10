@@ -494,6 +494,30 @@ vector<Local<Value>> SelectionArguments(Isolate* isolate, Local<Context> context
     return arguments;
 }
 
+// Whether a super(...) selection lists the arguments Java constructed with.
+bool SameArguments(Isolate* isolate, Local<Context> context, Local<Value> selection, Local<Value> javaArgs) {
+    if (selection->StrictEquals(javaArgs)) {
+        return true;
+    }
+    if (!selection->IsArray() || !javaArgs->IsArray()) {
+        return false;
+    }
+    TryCatch tc(isolate);
+    auto left = selection.As<Array>();
+    auto right = javaArgs.As<Array>();
+    if (left->Length() != right->Length()) {
+        return false;
+    }
+    for (uint32_t i = 0; i < left->Length(); i++) {
+        Local<Value> a;
+        Local<Value> b;
+        if (!left->Get(context, i).ToLocal(&a) || !right->Get(context, i).ToLocal(&b) || !a->SameValue(b)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // The construction ESRegisterInstanceCallback performs, which takes the Java
 // constructor's arguments as its own.
 struct ESConstruction {
@@ -582,12 +606,14 @@ bool MetadataNode::TryConstructESInstance(const FunctionCallbackInfo<Value>& inf
     }
 
     if (pending != nullptr) {
-        // Java already ran the constructor it chose, with its own arguments.
-        if (hasSelection && !selection->StrictEquals(pending->prefilledArgs.Get(isolate))) {
-            throw TypeError(isolate, "super(...) in " + displayName + " cannot choose another Java constructor: "
-                                     "Java created this instance and has already run its constructor. "
-                                     "Pass the options the constructor received on to super(), or call "
-                                     "super() with no arguments.");
+        // Java already ran the constructor it chose, with its own arguments: any others are ignored.
+        if (hasSelection && !data->warnedIgnoredArguments &&
+            !SameArguments(isolate, context, selection, pending->prefilledArgs.Get(isolate))) {
+            data->warnedIgnoredArguments = true;
+            WarnClass(isolate, context, "NativeClass: super(...) in " + displayName +
+                                                " received constructor arguments, which are ignored: Java created "
+                                                "this instance and has already run its constructor. When the "
+                                                "options carry [interop.initializer.native], pass them on to super().");
         }
         pending->consumed = true;
 

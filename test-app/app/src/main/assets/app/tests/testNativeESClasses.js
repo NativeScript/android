@@ -403,37 +403,98 @@ describe("NativeClass ES classes", function () {
             expect(instance.size()).toBe(1);
         });
 
-        it("refuses to pick another Java constructor once Java has run one", function () {
-            var caught;
-            var List = NativeClass()(class extends java.util.ArrayList {
+        function warningsDuring(fn) {
+            var warnings = [];
+            var originalWarn = console.warn;
+            console.warn = function (message) {
+                warnings.push(String(message));
+            };
+            try {
+                fn();
+            } finally {
+                console.warn = originalWarn;
+            }
+            return warnings.filter(function (w) {
+                return w.indexOf("received constructor arguments, which are ignored") !== -1;
+            });
+        }
+
+        it("ignores constructor arguments once Java has run a constructor, warning once per class", function () {
+            var Positional = NativeClass()(class Positional extends java.util.ArrayList {
                 constructor(options) {
-                    try {
-                        super({ [NATIVE]: options[NATIVE], [ARGS]: [10] });
-                    } catch (e) {
-                        caught = e;
-                        super(options);
-                    }
+                    super(10);
+                    this.add("ctor");
                 }
             });
-            List.class.newInstance();
-            expect(caught).toBeDefined();
-            expect(String(caught.message)).toContain("cannot choose another Java constructor");
+            var Selected = NativeClass()(class Selected extends java.util.ArrayList {
+                constructor(options) {
+                    super({ [NATIVE]: options[NATIVE], [ARGS]: [10] });
+                }
+            });
+            var instances = [];
+            var warnings = warningsDuring(function () {
+                instances.push(Positional.class.newInstance(), Positional.class.newInstance(), Selected.class.newInstance());
+            });
+            expect(instances[0].size()).toBe(1);
+            expect(instances[1] instanceof Positional).toBe(true);
+            expect(instances[2] instanceof Selected).toBe(true);
+            expect(warnings.length).toBe(2);
+            expect(warnings.join("\n")).toContain('super(...) in Positional');
+            expect(warnings.join("\n")).toContain('super(...) in Selected');
         });
 
-        it("refuses positional arguments once Java has run a constructor", function () {
-            var caught;
+        it("takes the arguments Java constructed with without a warning", function () {
             var List = NativeClass()(class extends java.util.ArrayList {
                 constructor(options) {
-                    try {
-                        super(10);
-                    } catch (e) {
-                        caught = e;
-                        super(options);
+                    super(...options[ARGS]);
+                }
+            });
+            var instance;
+            var warnings = warningsDuring(function () {
+                instance = List.class.newInstance();
+            });
+            expect(instance instanceof List).toBe(true);
+            expect(warnings).toEqual([]);
+        });
+
+        it("passes the options on over a base with a no-argument constructor, wherever the construction starts", function () {
+            var Holder = NativeClass()(class extends java.util.ArrayList {
+                owner = null;
+                constructor(options) {
+                    super(options);
+                    if (!options[NATIVE]) {
+                        this.owner = options.owner;
                     }
                 }
             });
-            List.class.newInstance();
-            expect(String(caught && caught.message)).toContain("cannot choose another Java constructor");
+            var fromJs = new Holder({ owner: "js" });
+            expect(fromJs.owner).toBe("js");
+            expect(fromJs.size()).toBe(0);
+            var fromJava = Holder.class.newInstance();
+            expect(fromJava instanceof Holder).toBe(true);
+            expect(fromJava.owner).toBeNull();
+        });
+
+        it("calls super positionally from JS over a base without a no-argument constructor", function () {
+            var Reader = NativeClass()(class extends java.io.StringReader {
+                label = null;
+                constructor(options) {
+                    if (options[NATIVE]) {
+                        super(options);
+                    } else {
+                        super(options.text);
+                        this.label = options.label;
+                    }
+                }
+            });
+            var fromJs = new Reader({ text: "abc", label: "js" });
+            expect(fromJs.read()).toBe("a".charCodeAt(0));
+            expect(fromJs.label).toBe("js");
+
+            var fromJava = Reader.class.getConstructor([java.lang.String.class]).newInstance(["xyz"]);
+            expect(fromJava instanceof Reader).toBe(true);
+            expect(fromJava.read()).toBe("x".charCodeAt(0));
+            expect(fromJava.label).toBeNull();
         });
 
         it("binds a constructor that only forwards its argument, as a positional one would be", function () {

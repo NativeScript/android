@@ -62,15 +62,25 @@ declare module "ns:interop" {
   global {
     namespace androidNative {
       /**
-       * The options object of a Java class's constructor, which the generated
-       * Android typings declare for every class: `A` unions its constructors'
-       * parameter lists. `new X({ [initializer.args]: [context] })` is
-       * `new X(context)`; a native subclass's constructor receives
-       * `[initializer.native]` when Java created the instance.
+       * The options a native subclass passes on to `super(options)` when its
+       * Java base has a no-argument constructor, which runs when JS starts the
+       * construction unless `[initializer.args]` lists other arguments. The
+       * generated Android typings declare it on every class that can be
+       * subclassed.
        */
-      interface ClassOptions<A> {
-        readonly [initializerArgs]?: A;
+      interface ClassOptions {
+        readonly [initializerArgs]?: unknown;
         readonly [initializerNative]?: NativeInit;
+      }
+      /**
+       * The options a native subclass passes on to `super(options)` when its
+       * Java base has no no-argument constructor: only those Java hands the
+       * constructor when it creates the instance. A construction JS starts
+       * calls `super(...)` with the Java constructor's arguments.
+       */
+      interface NativeOptions {
+        readonly [initializerArgs]?: unknown;
+        readonly [initializerNative]: NativeInit;
       }
     }
   }

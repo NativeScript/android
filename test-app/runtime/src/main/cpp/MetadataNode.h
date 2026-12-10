@@ -472,6 +472,7 @@ class MetadataNode {
             // Its implementationObject is the class's prototype.
             ExtendedClassCallbackData* ext;
             bool isInterface;
+            bool warnedIgnoredArguments = false;
         };
 
         /*
