@@ -32,6 +32,7 @@ const split = require("split");
 const logger = require("./helpers/logger")(loggingSettings);
 const path = require("path");
 const es5_visitors = require("./visitors/es5-visitors");
+const nsNative = require("./visitors/ns-native");
 const eol = require("os").EOL;
 
 let BUILD_TOOLS_DIR = `${__dirname}/../`;
@@ -44,6 +45,8 @@ let interfacesNamesFilePath = getRelativeToBuildTools(SBG_INTERFACE_NAMES); //de
 let SBG_INPUT_FILE = "sbg-input-file.txt";
 let SBG_BINDINGS_NAME = "sbg-bindings.txt";
 let SBG_JS_PARSED_FILES = "sbg-js-parsed-files.txt";
+// Read by the static binding generator's Main; see es5Visitor.getSiteRecords().
+let SBG_JS_PARSER_SITES = "sbg-js-parser-sites.txt";
 let interfaceNames = [];
 let inputFiles = [];
 
@@ -65,6 +68,10 @@ inputDir = fs
 try {
   fs.unlinkSync(getRelativeToBuildTools(SBG_BINDINGS_NAME)); //delete before each run
 } catch (e) {}
+try {
+  fs.unlinkSync(getRelativeToBuildTools(SBG_JS_PARSER_SITES));
+} catch (e) {}
+const sitesFile = getRelativeToBuildTools(SBG_JS_PARSER_SITES);
 
 outFile = getRelativeToBuildTools(SBG_BINDINGS_NAME);
 interfacesNamesFilePath = getRelativeToBuildTools(SBG_INTERFACE_NAMES);
@@ -193,10 +200,44 @@ function traverseAndAnalyseFilesDir(inputDir, err) {
   traverseFiles(inputFiles);
 }
 
+// Module ids of webpack's ns:native externals, from every file: a chunk can require a
+// module another chunk defines. A factory of one requires or imports the ns:native module.
+const nsNativeExternals = {};
+const nsNativeExternalsByFile = {};
+// ASTs the pre-pass parsed, handed to the visit instead of parsing those files again.
+const prePassAsts = new Map();
+let nsNativeInApp = false;
+const NS_NATIVE_EXTERNAL = /(?:require\(\s*|from\s*)["'`]ns:native/;
+
+function collectNsNativeExternals(filesToTraverse) {
+  for (const fp of filesToTraverse) {
+    const text = fs.readFileSync(fp, "utf8");
+    if (text.indexOf(nsNative.NS_NATIVE) === -1) {
+      continue;
+    }
+    nsNativeInApp = true;
+    if (!NS_NATIVE_EXTERNAL.test(text)) {
+      continue;
+    }
+    let ast;
+    try {
+      ast = babelParser.parse(text, parserOptionsFor(fp));
+    } catch (e) {
+      // Reported when the file itself is visited.
+      continue;
+    }
+    prePassAsts.set(fp, ast);
+    const found = nsNative.collectExternals(ast, traverse.default, fp.endsWith(".mjs"));
+    nsNativeExternalsByFile[fp] = found;
+    Object.assign(nsNativeExternals, found);
+  }
+}
+
 function traverseFiles(filesToTraverse) {
   if (filesToTraverse.length === 0) {
     throw "no file was found in " + inputDir + ". Something must be wrong with the webpack build";
   }
+  collectNsNativeExternals(filesToTraverse);
   for (let i = 0; i < filesToTraverse.length; i += 1) {
     const fp = filesToTraverse[i];
     logger.info("Visiting JavaScript/ES Module file: " + fp);
@@ -240,32 +281,30 @@ const astFromFileContent = function (path, data, err) {
       return reject(err);
     }
 
-    // Determine if this is an ES module based on file extension
-    const isESModule = path.endsWith('.mjs');
-    
-    // Configure Babel parser based on file type
-    const parserOptions = {
-      minify: false,
-      plugins: [
-        ["@babel/plugin-proposal-decorators", { decoratorsBeforeExport: true }],
-        "objectRestSpread",
-      ],
-    };
-    
-    // For ES modules, set sourceType to 'module'
-    if (isESModule) {
-      parserOptions.sourceType = 'module';
-      logger.info(`Parsing ES module: ${path}`);
-    } else {
-      // For regular JS files, keep existing behavior (default sourceType is 'script')
-      logger.info(`Parsing CommonJS file: ${path}`);
-    }
-
-    const ast = babelParser.parse(data.data, parserOptions);
+    logger.info(`Parsing ${path.endsWith('.mjs') ? "ES module" : "CommonJS file"}: ${path}`);
+    const ast = prePassAsts.get(path) || babelParser.parse(data.data, parserOptionsFor(path));
+    prePassAsts.delete(path);
     data.ast = ast;
     return resolve(data);
   });
 };
+
+/*
+ *	ES modules (.mjs) parse as modules; other files keep the default 'script' source type.
+ */
+function parserOptionsFor(filePath) {
+  const parserOptions = {
+    minify: false,
+    plugins: [
+      ["@babel/plugin-proposal-decorators", { decoratorsBeforeExport: true }],
+      "objectRestSpread",
+    ],
+  };
+  if (filePath.endsWith('.mjs')) {
+    parserOptions.sourceType = 'module';
+  }
+  return parserOptions;
+}
 
 //only unique filter
 function onlyUnique(value, index, self) {
@@ -282,6 +321,13 @@ const visitAst = function (path, data, err) {
       logger.warn(`+DIDN'T visit ast for file: ${path}!`);
       return reject(err);
     }
+
+    const isESModule = data.filePath.endsWith('.mjs');
+    const fileNsNative = nsNativeInApp ? nsNative.create({
+      externals: nsNativeExternals,
+      localExternals: nsNativeExternalsByFile[data.filePath],
+      isEsModuleFile: isESModule,
+    }) : null;
 
     traverse.default(data.ast, {
       enter: function (path) {
@@ -302,6 +348,7 @@ const visitAst = function (path, data, err) {
             .substring(inputDir.length + 1)
             .replace(/[\\]/g, "/"),
           interfaceNames: interfaceNames,
+          nsNative: fileNsNative,
         };
         es5_visitors.es5Visitor(path, decoratorConfig);
       },
@@ -310,6 +357,10 @@ const visitAst = function (path, data, err) {
     const customExtendsArr = es5_visitors.es5Visitor.getProxyExtendInfo();
     const normalExtendsArr = es5_visitors.es5Visitor.getCommonExtendInfo();
     const interfacesArr = es5_visitors.es5Visitor.getInterfaceInfo();
+    const siteRecords = es5_visitors.es5Visitor.getSiteRecords();
+    if (siteRecords.length) {
+      fs.appendFileSync(sitesFile, siteRecords.join("\n") + "\n");
+    }
 
     const res = customExtendsArr
       .concat(normalExtendsArr)

@@ -417,6 +417,185 @@ writable, enumerable, configurable data properties. On Android the global
 `interop` has exactly one member, `escapeException`; it is a plain object, not
 the `ns:interop` namespace. New code should import from the modules.
 
+### `ns:native`
+
+Native APIs as modules (RFC rfcs#58). **Experimental.**
+
+`ns:native` is the base module, with three exports:
+
+| export | description |
+|---|---|
+| `namespace(specifier)` | The namespace object for `ns:native/<platform>/<namespace>`. |
+| `resolve(specifier)` | The value of `ns:native/<platform>/<namespace>/<Name>`; throws an `Error` naming why when the namespace doesn't export it. |
+| `tryResolve(specifier)` | The same value, or `undefined` when it is absent. |
+
+```js
+const { namespace, resolve, tryResolve } = require("ns:native");
+
+const widgets = namespace("ns:native/android/android.widget");
+const button = new widgets.Button(context);
+
+const onClick = resolve("ns:native/android/android.view/View.OnClickListener");
+const RecyclerView = tryResolve("ns:native/android/androidx.recyclerview.widget/RecyclerView"); // undefined unless the app bundles it
+```
+
+#### Specifiers
+
+```
+ns:native/<platform>/<namespace>          a namespace
+ns:native/<platform>/<namespace>/<Name>   a single symbol (resolve() and tryResolve() only)
+ns:native/shared/<library>                a cross-platform native library
+```
+
+- On Android a namespace is a JVM package (`android.view`, `java.util`, the
+  app's own packages), Java and Kotlin declarations alike. On iOS it is a
+  clang module (`Foundation`, `UIKit`); `ios`, `visionos` and `macos` all name
+  the running target's metadata there.
+- A symbol is the last `/` segment. A nested type is `Outer.Inner`, as many
+  levels deep as it nests: `ns:native/android/android.view/View.OnClickListener`.
+- Any other platform segment (`ios` on Android, `windows`, ...) is well
+  formed: its namespace exists, and every name in it is absent.
+- `ns:native/<platform>` alone, an empty segment, or a symbol specifier passed
+  to `namespace()` or imported is an error: a `TypeError` from the functions,
+  an `Error` from `require()` and `import`.
+
+#### Namespace objects
+
+A namespace object is a lazy, read-only view over the runtime's binding cache:
+
+- One object per namespace and realm. `namespace()`, `require()` of the
+  namespace specifier, and the namespace module's `default` export are all the
+  same object.
+- A member is the very value the global of that name holds:
+  `namespace("ns:native/android/android.view").View === android.view.View`,
+  and `resolve("ns:native/android/android.view/View.OnClickListener") ===
+  android.view.View.OnClickListener`. Members are bound on first read and kept
+  as non-enumerable, read-only, non-configurable own properties.
+- A name the namespace doesn't export, one absent from the running app's
+  metadata, and one whose native symbol or class the process lacks all read
+  as `undefined`. So does every name of a namespace the metadata has no entry for,
+  and of another platform's namespace.
+- `in` and `hasOwnProperty` report `true` exactly for native names that read
+  as a value. The object enumerates nothing: `Object.keys()` lists no members,
+  touched or not.
+- Its prototype is `Object.prototype`, which can't be replaced. Names it
+  inherits from there (`toString`, `hasOwnProperty`) read as those functions
+  and are `in` the object, but are not own properties.
+- Assigning, defining or deleting a member, touched or not, and assigning or
+  defining an index, fails (a `TypeError` in strict code).
+  `Object.freeze()` and `Object.preventExtensions()` throw a `TypeError`: the
+  object stays extensible so members can bind on first read.
+
+#### As modules
+
+`import widgets from "ns:native/android/android.widget"` and `await import(...)`
+load a module whose only export is `default`, the namespace object. Named
+imports from a namespace (`import { Button } from "ns:native/android/android.widget"`)
+are the bundler's to lower to `namespace()` reads; the runtime module has no
+named exports, so unlowered code fails to link.
+
+*Platform note (Android):* a package exports the classes and interfaces it
+declares directly: never a subpackage (`namespace("ns:native/android/android").view`
+is `undefined`), and never a name containing `$`. Nested types are reached
+from their outer type, through `resolve()` or a property read. A Kotlin
+companion is the nested name it has in Kotlin source:
+`resolve(".../KotlinClassWithCompanion.Companion")` is the companion object,
+as `KotlinClassWithCompanion.Companion` is, while the `Outer$Companion` class
+itself is not exported. Only types in the static metadata resolve, as for the
+global package objects; a type the metadata lists but the device lacks (one
+from a later API level) reads as `undefined` here, where the global's package
+property throws. Android metadata describes JVM types only, so every name of
+an `ns:native/shared/<library>` namespace is absent.
+
+*Platform note (Android, prebuilt classes):* the static binding generator
+prebuilds, as far as it can tell from the bundle alone, the class of a
+`.extend()`, of a TypeScript class compiled to ES5 (`__extends`, with
+`@JavaProxy` and `@Interfaces`), of an `interfaces: [...]` list and of a
+`new Interface({...})`, the same way whether the type is a global
+(`android.view.View`) or reached through `ns:native`. Any class it does not
+prebuild, the runtime generates when the app first uses it, so what the
+generator misses mostly costs startup time, with these exceptions:
+
+- A final class, or one without a constructor a subclass can call, cannot be
+  extended at runtime either: such an extend needs a change to the code.
+- A generated class exists only once the script has run, so Android cannot
+  create it before that, as it does an activity or another component the
+  manifest names. If the runtime cannot add the class to the app's class
+  loader, it loads it through a class loader of its own: JavaScript can use
+  it, but `Class.forName` with the app's class loader cannot find it.
+
+What the generator reads:
+
+- It reads specifiers that are static: a string literal, a template literal
+  without substitutions, or a `const` declared in the same file with one, for
+  `namespace()`, `resolve()`, `tryResolve()`, `require()`, `import` and
+  `import()` alike.
+- It follows the module through `require()`, static and dynamic `import`
+  (namespace, default and named imports of `ns:native`), local constants and
+  `var`s that are never reassigned, destructuring (`const { View, View: V } =
+  namespace(...)`), member reads, nested types (`View.OnClickListener` names
+  `android.view.View$OnClickListener`, as the global does), `(0, x.namespace)(...)`,
+  and webpack's externals in development and production builds, CommonJS or ES
+  module output.
+- It does not follow values through function parameters, other files, or
+  computed member names.
+- It binds nothing where the app reads `undefined`: the module namespace object
+  of an `ns:native/<platform>/<namespace>` module has only `default`, as at
+  runtime, so a type read from it (`import * as view from ...; view.View`, or
+  `require(...).View` in webpack's ES module output, which hands `require()` the
+  namespace object) is `undefined` on the device. So are the members of the
+  objects TypeScript's `__importStar` and `__importDefault` make of a
+  namespace, whose members are not enumerable, and those of the object webpack's
+  `import()` makes in CommonJS output, which copies only the members something
+  read before it ran. Read the type from `.default`, or use a default import.
+
+The runtime checks a prebuilt class against the JavaScript class before using
+it: an anonymous class must have the base, the interfaces and the members the
+script gives it, and a named one (`.extend("a.b.C", {...})`, `@JavaProxy`) the
+base class and interfaces. When they differ it logs a warning and generates
+the class instead. A named class generated this way is named `a.b.C_runtime`:
+the APK's `a.b.C` still answers every Java lookup of `a.b.C`, so Android keeps
+creating that class for a component the manifest names. Such an instance gets
+the JavaScript implementation only when the prebuilt class extends the
+script's base class (or a subclass of it) and implements every interface the
+script lists; otherwise creating it fails.
+
+The build warns only where the generator found the base class on its classpath
+and still cannot prebuild the class as the script defines it: an anonymous
+implementation with a spread or computed member, class syntax without
+`@NativeClass`, a final class or one without a constructor it can extend, and
+overrides it cannot generate. A named class (`.extend("a.b.C", {...})`,
+`@JavaProxy`) with a spread or computed member is still prebuilt, since Android
+may create it by its name before any script runs, but only with the members the
+generator can name: Java does not call an override defined through the spread
+or computed member, and the build warns about it. Define such overrides as
+members with plain names. The Gradle build shows these warnings as
+`runSbg: Warning: ...` lines, even with `--quiet`.
+
+To see every class the runtime generates because none was prebuilt, set
+`"android": { "warnRuntimeGeneratedClasses": true }` in the app's
+`package.json`. A debug build then logs a warning for each such class, once,
+naming it, its base class and interfaces, and the call site. An interface
+implemented with `java.lang.reflect.Proxy` (the `interfaceProxies` option)
+gets no warning: no class is generated for it. The option is off by
+default because an app served from a development server (HMR) has no prebuilt
+classes at all; release builds never log it.
+
+*Platform note (iOS):* a namespace exports what its module declares plus
+everything the modules it re-exports declare, as clang and Swift see it, and
+the generator records each module's re-exports in the metadata.
+`ns:native/shared/<library>` resolves against the target's own metadata. A
+class the metadata lists but the process lacks reads as `undefined` here,
+where the global holds a constructor whose `new` throws.
+
+*Platform note:* `namespace()` and `resolve()` share the lazy binding cache
+with the global objects, so whichever path reaches an entry first creates its
+value, and the extras the global path installs (on Android, an interface's
+`Symbol.hasInstance` and `org.json.JSONObject.from`) are there either way. The
+namespace modules are not registry rows: the module resolver serves any
+`ns:native/` specifier from that one family, so they are not listed among the
+rows below.
+
 ### `ns:module`
 
 The module-loader control surface: import-map vocabulary, registry
@@ -1341,9 +1520,10 @@ resolvers read the same table differently:
 - The **`ns:`/`node:` resolver** — the app-facing one, behind `require()`,
   `import` and `import()` — serves only rows *not* marked internal-only. An
   internal-only specifier fails exactly as a name absent from the table does.
-  Eleven rows are public today: `ns:interop`, `ns:interop/android`,
-  `ns:module`, `ns:runtime`, `ns:url`, `ns:util`, `ns:worker_threads`,
-  `node:module`, `node:url`, `node:util`, `node:worker_threads`.
+  Twelve rows are public today: `ns:interop`, `ns:interop/android`,
+  `ns:module`, `ns:native`, `ns:runtime`, `ns:url`, `ns:util`,
+  `ns:worker_threads`, `node:module`, `node:url`, `node:util`,
+  `node:worker_threads`.
 - The **internal require** builtins receive (previous section) is the only
   thing that can name an internal-only row. Seven rows are marked that way:
   `internal/broadcast-channel`, `internal/dom-exception`, `internal/events`,

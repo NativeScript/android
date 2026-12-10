@@ -1963,27 +1963,8 @@ void MetadataNode::PackageGetterCallback(Local<Name> property, const PropertyCal
             if (foundChild) {
                 auto childNode = MetadataNode::GetOrCreateInternal(child.treeNode);
                 cachedItem = childNode->CreateWrapper(isolate);
-
-                uint8_t childNodeType = s_metadataReader.GetNodeType(child.treeNode);
-                bool isInterface = s_metadataReader.IsNodeTypeInterface(childNodeType);
-                if (isInterface) {
-                    // For all java interfaces we register the special Symbol.hasInstance property
-                    // which is invoked by the instanceof operator (https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Symbol/hasInstance).
-                    // For example:
-                    //
-                    // Object.defineProperty(android.view.animation.Interpolator, Symbol.hasInstance, {
-                    //    value: function(obj) {
-                    //        return true;
-                    //    }
-                    // });
-                    RegisterSymbolHasInstanceCallback(isolate, child, cachedItem);
-                }
-
+                InitPackageMember(isolate, node, child, cachedItem);
                 V8SetPrivateValue(isolate, thiz, strProperty, cachedItem);
-
-                if (node->m_name == "org/json" && child.name == "JSONObject") {
-                    JSONObjectHelper::RegisterFromFunction(isolate, cachedItem);
-                }
             }
         }
 
@@ -2440,6 +2421,20 @@ void MetadataNode::ExtendMethodCallback(const v8::FunctionCallbackInfo<v8::Value
         if (usesContentClassName && !extendNameString.empty()) {
             cache->ContentNameOwners.emplace(contentClassName, siteClassName);
         }
+        // A named extend whose prebuilt class does not match gets a generated class of another
+        // name, but Android still creates instances of the prebuilt class by the script's name.
+        // Those take the JavaScript implementation only when they are receivers of every method
+        // it calls on the base class; others stay without one.
+        if (hasDot) {
+            string requestedName = Util::ConvertFromCanonicalToJniName(fullClassName);
+            if (requestedName != fullExtendedName &&
+                cache->ExtendedCtorFuncCache.find(requestedName) == cache->ExtendedCtorFuncCache.end() &&
+                CallbackHandlers::HasCompatiblePrebuiltClass(clazz)) {
+                ExtendedClassCacheData requestedData(extendFunc, extendFuncTemplate->InstanceTemplate(), fullExtendedName, node);
+                requestedData.dispatchOverrides = extendedClassCallbackData->dispatchOverrides;
+                cache->ExtendedCtorFuncCache.emplace(requestedName, requestedData);
+            }
+        }
 
         if (frame.check()) {
             frame.log("Extending: " + node->m_name);
@@ -2834,8 +2829,132 @@ bool MetadataNode::CheckClassHierarchy(JEnv& env, jclass currentClass, MetadataT
     return shouldSkipBaseClass;
 }
 
+void MetadataNode::InitPackageMember(Isolate* isolate, MetadataNode* package, MetadataEntry& child, Local<Value> member) {
+    uint8_t childNodeType = s_metadataReader.GetNodeType(child.treeNode);
+    if (s_metadataReader.IsNodeTypeInterface(childNodeType)) {
+        // For all java interfaces we register the special Symbol.hasInstance property
+        // which is invoked by the instanceof operator (https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Symbol/hasInstance).
+        // For example:
+        //
+        // Object.defineProperty(android.view.animation.Interpolator, Symbol.hasInstance, {
+        //    value: function(obj) {
+        //        return true;
+        //    }
+        // });
+        RegisterSymbolHasInstanceCallback(isolate, child, member);
+    }
+
+    if (package->m_name == "org/json" && child.name == "JSONObject") {
+        JSONObjectHelper::RegisterFromFunction(isolate, member);
+    }
+}
+
+MetadataNode* MetadataNode::FindStaticPackage(const std::string& dottedName) {
+    MetadataTreeNode* current = s_metadataReader.GetRoot();
+    size_t start = 0;
+    while (current != nullptr) {
+        size_t dot = dottedName.find('.', start);
+        std::string segment = dottedName.substr(start, dot == std::string::npos ? std::string::npos : dot - start);
+        // The tree's own lookups split names on '/' and '$' too.
+        if (segment.empty() || segment.find_first_of("/$") != std::string::npos ||
+            current->children == nullptr) {
+            return nullptr;
+        }
+        MetadataTreeNode* next = nullptr;
+        for (auto child : *current->children) {
+            if (child->name == segment) {
+                next = child;
+                break;
+            }
+        }
+        if (next == nullptr || !s_metadataReader.IsNodeTypePackage(s_metadataReader.GetNodeType(next))) {
+            return nullptr;
+        }
+        if (dot == std::string::npos) {
+            return GetOrCreateInternal(next);
+        }
+        current = next;
+        start = dot + 1;
+    }
+    return nullptr;
+}
+
+MetadataNode::PackageMemberLookup MetadataNode::ResolvePackageMember(Isolate* isolate, MetadataNode* package,
+                                                                     const std::vector<std::string>& path,
+                                                                     Local<Value>& out) {
+    if (path.empty() || package->m_treeNode->children == nullptr) {
+        return PackageMemberLookup::kAbsent;
+    }
+    for (const std::string& segment : path) {
+        if (segment.empty() || segment.find_first_of("/$") != std::string::npos) {
+            return PackageMemberLookup::kAbsent;
+        }
+    }
+
+    MetadataEntry child = GetChildMetadataForPackage(package, path[0]);
+    if (child.treeNode == nullptr) {
+        return PackageMemberLookup::kAbsent;
+    }
+    uint8_t childType = s_metadataReader.GetNodeType(child.treeNode);
+    if (!s_metadataReader.IsNodeTypeClass(childType) && !s_metadataReader.IsNodeTypeInterface(childType)) {
+        return PackageMemberLookup::kAbsent;
+    }
+    MetadataNode* childNode = GetOrCreateInternal(child.treeNode);
+    // Empty for a class the device lacks; CreateWrapper would throw for it.
+    if (childNode->GetConstructorFunctionTemplate(isolate, child.treeNode).IsEmpty()) {
+        return PackageMemberLookup::kMissingAtRuntime;
+    }
+    Local<Value> value = childNode->GetConstructorFunction(isolate);
+    InitPackageMember(isolate, package, child, value);
+
+    /*
+     * Nested types: the property the constructor carries for each. A Kotlin
+     * companion is no tree child but a package sibling named `Outer$Companion`,
+     * and the property is its static instance field rather than the class.
+     */
+    auto context = isolate->GetCurrentContext();
+    MetadataTreeNode* treeNode = child.treeNode;
+    std::string binaryName = path[0];
+    for (size_t i = 1; i < path.size(); i++) {
+        MetadataTreeNode* nested = nullptr;
+        if (treeNode->children != nullptr) {
+            for (auto candidate : *treeNode->children) {
+                if (candidate->name == path[i]) {
+                    nested = candidate;
+                    break;
+                }
+            }
+        }
+        binaryName += "$" + path[i];
+        if (nested == nullptr) {
+            nested = GetChildMetadataForPackage(package, binaryName).treeNode;
+        }
+        if (nested == nullptr || !value->IsObject()) {
+            return PackageMemberLookup::kAbsent;
+        }
+        if (!value.As<Object>()->Get(context, ArgConverter::ConvertToV8String(isolate, path[i])).ToLocal(&value)) {
+            // The read threw; the caller's TryCatch carries the exception.
+            return PackageMemberLookup::kAbsent;
+        }
+        if (value->IsUndefined()) {
+            return PackageMemberLookup::kMissingAtRuntime;
+        }
+        treeNode = nested;
+    }
+
+    out = value;
+    return PackageMemberLookup::kFound;
+}
+
 void MetadataNode::RegisterSymbolHasInstanceCallback(Isolate* isolate, MetadataEntry& entry, Local<Value> interface) {
     if (interface->IsNullOrUndefined()) {
+        return;
+    }
+
+    auto hasInstanceSymbol = Symbol::GetHasInstance(isolate);
+    auto context = isolate->GetCurrentContext();
+    // The property is non-configurable, so it can only be defined once.
+    if (interface.As<Object>()->HasOwnProperty(context, hasInstanceSymbol).FromMaybe(true)) {
         return;
     }
 
@@ -2848,10 +2967,8 @@ void MetadataNode::RegisterSymbolHasInstanceCallback(Isolate* isolate, MetadataE
 
     auto extData = External::New(isolate, clazz, v8::kExternalPointerTypeTagDefault);
     auto hasInstanceTemplate = NewNonConstructor(isolate, MetadataNode::SymbolHasInstanceCallback, extData);
-    auto context = isolate->GetCurrentContext();
     auto hasInstanceFunc = hasInstanceTemplate->GetFunction(context).ToLocalChecked();
     PropertyDescriptor descriptor(hasInstanceFunc, false);
-    auto hasInstanceSymbol = Symbol::GetHasInstance(isolate);
     interface->ToObject(context).ToLocalChecked()->DefineProperty(context, hasInstanceSymbol, descriptor);
 }
 

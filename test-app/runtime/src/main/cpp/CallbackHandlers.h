@@ -82,6 +82,10 @@ namespace tns {
 
         static std::string ResolveClassName(v8::Isolate *isolate, jclass &clazz);
 
+        // Whether clazz was generated in place of a named prebuilt class whose instances
+        // can take its JavaScript implementation.
+        static bool HasCompatiblePrebuiltClass(jclass clazz);
+
         static v8::Local<v8::Value>
         GetArrayElement(v8::Isolate *isolate, v8::Local<v8::Context> context, const v8::Local<v8::Object> &array, uint32_t index,
                         const std::string &arraySignature);
@@ -240,6 +244,8 @@ namespace tns {
         static jclass JAVA_LANG_STRING;
 
         static jmethodID RESOLVE_CLASS_METHOD_ID;
+
+        static jmethodID HAS_COMPATIBLE_PREBUILT_CLASS_METHOD_ID;
 
         static jfieldID CURRENT_OBJECTID_FIELD_ID;
 

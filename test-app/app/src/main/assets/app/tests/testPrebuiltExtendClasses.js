@@ -101,6 +101,63 @@ describe("Prebuilt classes of anonymous extends", function () {
         expect(generatedDexFiles(instance)).toEqual([]);
     });
 
+    describe("reached through ns:native", function () {
+        var nsNative = require("ns:native");
+        var lang = nsNative.namespace("ns:native/android/java.lang");
+        var NsObject = nsNative.resolve("ns:native/android/java.lang/Object");
+
+        it("loads an anonymous extend of a namespace member from the APK", function () {
+            var Extended = lang.Object.extend({
+                toString: function () {
+                    return "ns:native extend";
+                }
+            });
+            var instance = new Extended();
+
+            expect(instance.toString()).toBe("ns:native extend");
+            expect(generatedDexFiles(instance)).toEqual([]);
+        });
+
+        it("loads a TypeScript-compiled class of a resolve() result from the APK", function () {
+            var Resolved = (function (_super) {
+                __extends(Resolved, _super);
+                function Resolved() {
+                    return _super !== null && _super.apply(this, arguments) || this;
+                }
+                Resolved.prototype.toString = function () {
+                    return "ns:native resolved";
+                };
+                return Resolved;
+            }(NsObject));
+            var instance = new Resolved();
+
+            expect(instance.toString()).toBe("ns:native resolved");
+            expect(generatedDexFiles(instance)).toEqual([]);
+        });
+
+        it("loads the implementation of a nested interface from the APK", function () {
+            // No other code of the app implements it, so only this call site can prebuild its class.
+            var OnLongClickListener = nsNative.resolve("ns:native/android/android.view/View.OnLongClickListener");
+            var listener = new OnLongClickListener({
+                onLongClick: function () {
+                    return true;
+                }
+            });
+
+            expect(listener instanceof android.view.View.OnLongClickListener).toBe(true);
+            expect(listener.onLongClick(null)).toBe(true);
+            expect(generatedDexFiles(listener)).toEqual([]);
+        });
+
+        it("loads an extend of an ES module's default import from the APK", function () {
+            var DefaultImportObject = require("./prebuiltExtendNsNative.mjs").DefaultImportObject;
+            var instance = new DefaultImportObject();
+
+            expect(instance.toString()).toBe("ns:native default import");
+            expect(generatedDexFiles(instance)).toEqual([]);
+        });
+    });
+
     it("caches a class generated at runtime under the name DexFactory looks up", function () {
         // A computed member hides the extend from the static binding generator, and
         // a member no other extend has keeps a content-keyed name from matching a

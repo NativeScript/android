@@ -1,0 +1,1 @@
+"use strict";exports.id="vendor",exports.ids=["vendor"],exports.modules={4273:e=>{e.exports=require("ns:native/android/android.text")},6751:e=>{e.exports=require("ns:native/android/android.view")},7576:e=>{e.exports=require("ns:native")},9999:(e,t)=>{t.Foo={extend:function(){}}}};

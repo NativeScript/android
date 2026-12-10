@@ -68,7 +68,8 @@ task prepareInputFiles {
     doFirst {
         inputFile.write(appRoot)
         outputFile.write(generatedJavaClassesRoot.toString())
-        javaDependenciesFile.write('')
+        // -PjavaDependencies: the jars and class directories the generator reads, one per line.
+        javaDependenciesFile.write(project.findProperty('javaDependencies') ?: '')
         interfaceNamesFile.write('')
     }
 }

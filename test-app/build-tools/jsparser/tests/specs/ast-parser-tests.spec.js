@@ -1,4 +1,5 @@
-const exec = require("child_process").exec,
+const { execFileSync } = require("child_process"),
+    exec = require("child_process").exec,
     path = require("path"),
     fs = require("fs"),
     prefix = path.resolve(__dirname, "../cases/"),
@@ -6,8 +7,9 @@ const exec = require("child_process").exec,
     sbgProjectDir = path.resolve(__dirname, "../../../static-binding-generator"),
     gradleExecutable = path.resolve(__dirname, "../../../../../gradlew");
 
-function execGradle(inputPath, generatedJavaClassesRoot, callback) {
-    const command = `${gradleExecutable} -p ${sbgProjectDir} -PappRoot=${inputPath} -PgeneratedJavaClassesRoot=${generatedJavaClassesRoot}`;
+function execGradle(inputPath, generatedJavaClassesRoot, callback, javaDependencies) {
+    const dependencies = javaDependencies ? ` "-PjavaDependencies=${javaDependencies}"` : "";
+    const command = `${gradleExecutable} -p ${sbgProjectDir} -PappRoot=${inputPath} -PgeneratedJavaClassesRoot=${generatedJavaClassesRoot}${dependencies}`;
     const options = {
         cwd: path.dirname(gradleExecutable)
     };
@@ -77,6 +79,194 @@ describe("parser/js_parser tests", function () {
 
                 done();
             });
+        });
+    });
+
+    describe("ns:native", function () {
+        const caseDir = path.join(prefix, "ns_native");
+        const appDir = path.join(caseDir, "app");
+        const sbgWarningsFile = path.resolve(__dirname, "../../../sbg-warnings.txt");
+        // <base>*<file>*<line>*<column>*<class name>*<methods>*<java name>*<path>*<interfaces>
+        let rows;
+        let warnings;
+        let generatedFiles;
+
+        function walk(dir) {
+            return fs.readdirSync(dir, { withFileTypes: true }).flatMap(entry =>
+                entry.isDirectory() ? walk(path.join(dir, entry.name)) : [path.join(dir, entry.name)]);
+        }
+
+        function rowWithMethod(method) {
+            const found = rows.filter(row => row[5].split(",").indexOf(method) > -1);
+            expect(found.length).withContext(method).toBe(1);
+            return found[0] || [];
+        }
+
+        function lineOf(file, text) {
+            const lines = fs.readFileSync(path.join(appDir, file), "utf-8").split("\n");
+            const index = lines.findIndex(line => line.indexOf(text) > -1);
+            expect(index).withContext(text).toBeGreaterThan(-1);
+            return index + 1;
+        }
+
+        // The generator names a call site it found in a row by the row's file id.
+        function warningsAt(file, text, rowFile) {
+            const site = (rowFile || file) + ":" + lineOf(file, text) + ":";
+            return warnings.filter(warning => warning.indexOf("Warning: " + site) === 0);
+        }
+
+        beforeAll(function (done) {
+            const classesDir = path.join(caseDir, "classes");
+            const generatedJavaClassesRoot = path.join(caseDir, "src", "main", "java");
+            fs.rmSync(classesDir, { recursive: true, force: true });
+            fs.rmSync(path.join(caseDir, "src"), { recursive: true, force: true });
+            const sources = walk(path.join(caseDir, "java")).filter(file => file.endsWith(".java"));
+            execFileSync("javac", ["-d", classesDir].concat(sources));
+
+            // Deeper than any recursion the evaluator could do without its depth limit.
+            const chain = ["// ns:native", "var a0 = require(\"./x\");"];
+            for (let i = 1; i <= 10000; i++) {
+                chain.push("var a" + i + " = a" + (i - 1) + ".next;");
+            }
+            chain.push("a10000.go();", "exports.ok = android.view.View.extend({ deepChainStillBound: function () { } });");
+            fs.writeFileSync(path.join(appDir, "generated_deep_chain.js"), chain.join("\n") + "\n");
+
+            // Reads each binding twice: without a bound on its work the evaluator would take 2^40 steps.
+            const branching = ["// ns:native", "var b0 = require(\"./x\");"];
+            for (let i = 1; i <= 40; i++) {
+                branching.push("var b" + i + " = b" + (i - 1) + " || b" + (i - 1) + ";");
+            }
+            branching.push("b40.View.extend({ branchingChainNotBound: function () { } });",
+                "exports.ok = android.view.View.extend({ branchingChainStillBound: function () { } });");
+            fs.writeFileSync(path.join(appDir, "generated_branching_chain.js"), branching.join("\n") + "\n");
+
+            clearOutput();
+            try {
+                fs.unlinkSync(sbgWarningsFile);
+            } catch (e) {
+            }
+            execGradle(appDir, generatedJavaClassesRoot, function (error, stdout, stderr) {
+                if (error) {
+                    return done.fail(error);
+                }
+                rows = fs.readFileSync(sbgBindingOutoutFile, "utf-8").trim().split("\n").map(line => line.trim().split("*"));
+                warnings = fs.existsSync(sbgWarningsFile) ? fs.readFileSync(sbgWarningsFile, "utf-8").trim().split("\n") : [];
+                generatedFiles = fs.existsSync(generatedJavaClassesRoot) ? walk(generatedJavaClassesRoot) : [];
+                done();
+            }, classesDir);
+        });
+
+        it("names the base class and interfaces of every form webpack and the runtime accept", function () {
+            const expected = {
+                // ES module output, development: string module ids, `import * as` externals.
+                esmDevTs: ["android.view.View", ""],
+                esmDevExtend: ["android.view.View", ""],
+                esmDevDestructured: ["android.widget.Button", ""],
+                esmDevResolved: ["android.os.Handler", ""],
+                esmDevDefault: ["android.view.ViewGroup", ""],
+                esmDevInterfaces: ["android.view.View", "android.view.View.OnClickListener"],
+                esmDevListener: ["android.view.View.OnClickListener", ""],
+                esmDevNested: ["android.view.View.OnLongClickListener", ""],
+                esmDevDynamic: ["android.text.TextWatcher", ""],
+                esmDevCjsAlias: ["android.view.View", ""],
+                esmDevCjsRequire: ["android.os.Handler.Callback", ""],
+                esmDevCjsMember: ["android.view.ViewGroup", ""],
+                // ES module output, production: minified, the namespace object webpack builds for a default import.
+                esmProdTs: ["android.view.View", ""],
+                esmProdExtend: ["android.view.View", ""],
+                esmProdDestructured: ["android.widget.Button", ""],
+                esmProdDefault: ["android.view.ViewGroup", ""],
+                esmProdResolved: ["android.os.Handler", "android.view.View.OnClickListener,java.lang.Runnable"],
+                esmProdListener: ["android.view.View.OnClickListener", ""],
+                esmProdDynamic: ["android.text.TextWatcher", ""],
+                // CommonJS output, development: `__webpack_require__.n` and `.t` interop.
+                cjsDevExtend: ["android.view.View", ""],
+                cjsDevDefault: ["android.view.ViewGroup", ""],
+                cjsDevNested: ["android.view.View.OnLongClickListener", ""],
+                cjsDevDynamic: ["android.text.TextWatcher", ""],
+                // CommonJS output, production: numeric module ids defined in another chunk.
+                cjsProdTs: ["android.view.View", ""],
+                cjsProdDestructured: ["android.view.View", ""],
+                cjsProdDefault: ["android.view.ViewGroup", ""],
+                cjsProdResolved: ["android.widget.Button", "android.view.View.OnClickListener"],
+                cjsProdNested: ["android.view.View.OnLongClickListener", ""],
+                cjsProdDynamic: ["android.text.TextWatcher", ""],
+                // Unbundled ES modules and CommonJS.
+                rawDefault: ["android.view.View", ""],
+                rawStar: ["android.view.ViewGroup", ""],
+                rawAlias: ["android.view.View", ""],
+                rawNested: ["android.view.View.OnClickListener", ""],
+                rawStarFunction: ["android.view.View", ""],
+                rawDefaultFunction: ["android.view.View", ""],
+                rawDynamic: ["android.text.TextWatcher", ""],
+                rawCjsRequire: ["android.view.View", ""],
+                rawCjsSequence: ["android.view.View", ""],
+                rawCjsImportDefault: ["android.view.ViewGroup", ""],
+                rawCjsListed: ["android.view.View", "java.lang.Runnable"],
+                rawCjsNamed: ["android.view.View", ""],
+            };
+            for (const method of Object.keys(expected)) {
+                const row = rowWithMethod(method);
+                expect([row[0], row[8]]).withContext(method).toEqual(expected[method]);
+            }
+
+            const named = rows.find(row => row[6] === "org.example.EsmDevNamed");
+            expect(named[0]).toBe("android.widget.Button");
+            expect(named[8]).toBe("android.view.View.OnClickListener,java.lang.Runnable");
+            expect(rowWithMethod("rawCjsNamed")[6]).toBe("org.example.RawCjsNamed");
+            expect(rowWithMethod("cjsProdNotNsNative")[0]).toBe(".Foo");
+
+            expect(generatedFiles.some(file => file.endsWith(path.join("org", "example", "EsmDevNamed.java")))).toBe(true);
+        });
+
+        it("writes the rows the global chains of the same types write", function () {
+            const strip = file => rows.filter(row => row[1] === file).map(row => [row[0], row[4], row[5], row[6], row[8]].join("*")).sort();
+            expect(strip("equivalence_global").length).toBe(5);
+            expect(strip("equivalence_ns")).toEqual(strip("equivalence_global"));
+        });
+
+        it("binds nothing for other platforms", function () {
+            expect(rows.filter(row => /foreignPlatform|foreignShared/.test(row[5]))).toEqual([]);
+        });
+
+        it("warns only about classes on its classpath that it cannot prebuild", function () {
+            const expectations = [
+                ["sites.js", "reportedSpread", "the class extending android.view.View is generated at runtime instead of prebuilt: it has a spread or computed member"],
+                ["sites.js", "ReportedClassSyntax", "class ReportedClassSyntax extends android.view.View with class syntax"],
+                ["sites.js", "reportedGlobalSpread", "the class extending android.view.View is generated at runtime instead of prebuilt: it has a spread or computed member"],
+                ["sites.js", "reportedGlobalFinal", "android.widget.FinalWidget is final", "sites"],
+                ["sites.js", "ReportedGlobalClassSyntax", "class ReportedGlobalClassSyntax extends android.view.View with class syntax"],
+                ["sites.js", "reportedNamedSpread", "the prebuilt class org.example.ReportedNamedSpread extending android.view.View bridges only the members the static binding generator can name, and it has a spread or computed member"],
+                ["sites.js", "reportedGlobalNamedSpread", "the prebuilt class org.example.ReportedGlobalNamedSpread extending android.view.View bridges only the members the static binding generator can name, and it has a spread or computed member"],
+                ["sites.js", "__extends(ReportedNamedTs", "the prebuilt class org.example.ReportedNamedTs extending android.view.View bridges only the members the static binding generator can name, and it has a computed prototype member"],
+            ];
+            for (const [file, text, reason, rowFile] of expectations) {
+                expect(warningsAt(file, text, rowFile).filter(warning => warning.indexOf(reason) > -1).length).withContext(text).toBe(1);
+            }
+            expect(warnings.length).withContext(warnings.join("\n")).toBe(expectations.length);
+            // Android may create a named class by its name before any script runs.
+            expect(rowWithMethod("reportedNamedSpread")[0]).toBe("android.view.View");
+            expect(rowWithMethod("reportedGlobalNamedSpread")[0]).toBe("android.view.View");
+            expect(rowWithMethod("reportedNamedTs")[0]).toBe("android.view.View");
+            expect(rowWithMethod("boundNamed")[0]).toBe("android.view.View");
+        });
+
+        it("binds the other sites of a file with malformed ns:native sites", function () {
+            expect(rowWithMethod("boundBesideMalformedSites")[0]).toBe("android.view.View");
+            expect(rows.filter(row => /silentBadName/.test(row[5]))).toEqual([]);
+        });
+
+        it("binds nothing the module namespace object or its wrappers lack", function () {
+            expect(rows.filter(row => /^undefined/.test(row[5]))).toEqual([]);
+            for (const text of ["esmBundleViaDefault", "wrapperImportStarDefault", "wrapperImportStarNamespace", "wrapperFakeNamespaceDefault"]) {
+                expect(rowWithMethod(text)[0]).withContext(text).toBe("android.os.Handler");
+            }
+        });
+
+        it("keeps a file's other bindings whatever the evaluator meets in it", function () {
+            expect(rowWithMethod("deepChainStillBound")[0]).toBe("android.view.View");
+            expect(rowWithMethod("branchingChainStillBound")[0]).toBe("android.view.View");
+            expect(rows.filter(row => row[5].indexOf("branchingChainNotBound") > -1)).toEqual([]);
         });
     });
 

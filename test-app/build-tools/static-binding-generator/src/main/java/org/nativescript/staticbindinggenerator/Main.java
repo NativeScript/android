@@ -17,7 +17,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 public class Main {
     public static final String SBG_INPUT_FILE = "sbg-input-file.txt";
@@ -26,6 +28,8 @@ public class Main {
     public static final String SBG_JS_PARSED_FILES = "sbg-js-parsed-files.txt";
     public static final String SBG_INTERFACE_NAMES = "sbg-interface-names.txt";
     public static final String SBG_WARNINGS = "sbg-warnings.txt";
+    // Written by the JS parser next to the bindings; see Generator.readParserSites.
+    public static final String SBG_JS_PARSER_SITES = "sbg-js-parser-sites.txt";
     // The sbg-java-dependencies.txt entries that hold the app module's own classes, one per line.
     public static final String SBG_APP_CLASSES = "sbg-app-classes.txt";
     // The generated files whose bindings involve app classes, one absolute path per line;
@@ -64,8 +68,11 @@ public class Main {
             List<String> appClassDirs = readAppClassDirs(new File(System.getProperty("user.dir"), SBG_APP_CLASSES));
             Generator generator = new Generator(outputDir, rows, isSuppressCallJSMethodExceptionsEnabled(), appClassDirs);
 
+            generator.readParserSites(new File(System.getProperty("user.dir"), SBG_JS_PARSER_SITES));
             generator.writeBindings(inputBindingFilename);
-            writeWarnings(generator.getWarnings());
+            Set<String> warnings = new LinkedHashSet<>(generator.getWarnings());
+            warnings.addAll(generator.getUnboundSiteWarnings());
+            writeWarnings(new ArrayList<>(warnings));
             if (!generator.getAppBindingFiles().isEmpty()) {
                 Files.write(appBindingsFile.toPath(), generator.getAppBindingFiles(), StandardCharsets.UTF_8);
             }

@@ -132,6 +132,13 @@ public class Runtime {
         }
     }
 
+    /**
+     * Where the JavaScript running on the calling thread is, as
+     * {@code [function (]script:line:column[)]}, skipping the frames of the runtime's
+     * TypeScript helpers; null on a thread that runs no JavaScript.
+     */
+    static native String getJsCallSiteNative();
+
     private static native void initContentKeyedBindings(String[] collisions);
 
     /**
@@ -865,7 +872,7 @@ public class Runtime {
             this.logger = logger;
 
             boolean isMainThread = this.workerId == 0;
-            this.dexFactory = new DexFactory(logger, classLoader, dexDir, dexThumb, classStorageService, isMainThread, appConfig.getInterfaceProxies());
+            this.dexFactory = new DexFactory(logger, classLoader, dexDir, dexThumb, classStorageService, isMainThread, appConfig.getInterfaceProxies(), appConfig.getWarnRuntimeGeneratedClasses());
 
             if (logger.isEnabled()) {
                 logger.write("Initializing NativeScript JAVA");
@@ -1005,6 +1012,11 @@ public class Runtime {
         Class<?> javaClass = classResolver.resolveClass(baseClassName, fullClassName, dexFactory, methodOverrides, implementedInterfaces, isInterface, hasExplicitName);
 
         return javaClass;
+    }
+
+    @RuntimeCallable
+    private static boolean hasCompatiblePrebuiltClass(Class<?> resolvedClass) {
+        return DexFactory.hasCompatiblePrebuilt(resolvedClass.getName());
     }
 
     private long getUsedMemory() {

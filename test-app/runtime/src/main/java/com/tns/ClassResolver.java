@@ -1,7 +1,5 @@
 package com.tns;
 
-import android.util.Log;
-
 import com.tns.system.classes.loading.ClassStorageService;
 import com.tns.system.classes.loading.LookedUpClassNotFound;
 
@@ -31,6 +29,9 @@ class ClassResolver {
         if (clazz == null) {
             try {
                 clazz = classStorageService.retrieveClass(className);
+                if (hasExplicitName) {
+                    clazz = dexFactory.resolveNamedClass(clazz, canonicalBaseClassName, name, className, methodOverrides, implementedInterfaces, isInterface);
+                }
             } catch (LookedUpClassNotFound notFound) {
                 // A named proxy (`Base.extend('a.b.C', {...})` / @JavaProxy)
                 // whose class the static binding generator never compiled — it
@@ -38,7 +39,6 @@ class ClassResolver {
                 // disk. The proxy generator accepts dotted names for classes
                 // and interfaces alike, so supply the class the same way
                 // anonymous extends are supplied.
-                Log.w("JS", "Class " + className + " not precompiled; generating at runtime. Framework references resolve only if dex injection into the app class loader succeeds.");
                 try {
                     clazz = dexFactory.resolveClass(canonicalBaseClassName, name, className, methodOverrides, implementedInterfaces, isInterface, hasExplicitName);
                 } catch (Throwable generationFailure) {

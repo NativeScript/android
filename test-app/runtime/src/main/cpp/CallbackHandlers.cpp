@@ -62,6 +62,9 @@ void CallbackHandlers::Init(Isolate *isolate) {
                                                   "(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;ZZ)Ljava/lang/Class;");
         NS_CHECK(RESOLVE_CLASS_METHOD_ID != nullptr);
 
+        HAS_COMPATIBLE_PREBUILT_CLASS_METHOD_ID = env.GetStaticMethodID(RUNTIME_CLASS, "hasCompatiblePrebuiltClass", "(Ljava/lang/Class;)Z");
+        NS_CHECK(HAS_COMPATIBLE_PREBUILT_CLASS_METHOD_ID != nullptr);
+
         CURRENT_OBJECTID_FIELD_ID = env.GetFieldID(RUNTIME_CLASS, "currentObjectId", "I");
         NS_CHECK(CURRENT_OBJECTID_FIELD_ID != nullptr);
 
@@ -352,6 +355,11 @@ jclass CallbackHandlers::ResolveClass(Isolate *isolate, const string &baseClassN
     }
 
     return globalRefToGeneratedClass;
+}
+
+bool CallbackHandlers::HasCompatiblePrebuiltClass(jclass clazz) {
+    JEnv env;
+    return env.CallStaticBooleanMethod(RUNTIME_CLASS, HAS_COMPATIBLE_PREBUILT_CLASS_METHOD_ID, clazz) == JNI_TRUE;
 }
 
 // Called by ExtendMethodCallback when extending a class
@@ -2240,6 +2248,7 @@ jclass CallbackHandlers::JAVA_LANG_STRING = nullptr;
 jfieldID CallbackHandlers::CURRENT_OBJECTID_FIELD_ID = nullptr;
 jfieldID CallbackHandlers::CURRENT_OBJECTCLASS_FIELD_ID = nullptr;
 jmethodID CallbackHandlers::RESOLVE_CLASS_METHOD_ID = nullptr;
+jmethodID CallbackHandlers::HAS_COMPATIBLE_PREBUILT_CLASS_METHOD_ID = nullptr;
 jmethodID CallbackHandlers::REGISTER_CONSTRUCTED_INSTANCE_ID = nullptr;
 jmethodID CallbackHandlers::NEW_INTERFACE_PROXY_ID = nullptr;
 jmethodID CallbackHandlers::GET_TYPE_METADATA = nullptr;
