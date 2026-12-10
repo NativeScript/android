@@ -229,7 +229,10 @@ public class Generator {
         return Collections.unmodifiableList(warnings);
     }
 
-    /** The warnings about call sites of extends and interface implementations that get no prebuilt class. */
+    /**
+     * The warnings about call sites of extends and interface implementations that get no
+     * prebuilt class, or one without some of their members.
+     */
     public List<String> getUnboundSiteWarnings() {
         return new ArrayList<>(unboundSiteWarnings);
     }
@@ -253,6 +256,13 @@ public class Generator {
                 case "skip":
                     if (fields.length >= 4 && findClass(fields[1]) != null) {
                         warnUnbound(fields[2], "the class extending " + fields[1], fields[3]);
+                    }
+                    break;
+                case "partial":
+                    if (fields.length >= 5 && findClass(fields[1]) != null) {
+                        unboundSiteWarnings.add("Warning: " + fields[2] + ": the prebuilt class " + fields[3] + " extending " + fields[1]
+                                + " bridges only the members the static binding generator can name, and " + fields[4]
+                                + ": Java does not call an override defined there. Define each override as a member with a plain name.");
                     }
                     break;
                 case "named":

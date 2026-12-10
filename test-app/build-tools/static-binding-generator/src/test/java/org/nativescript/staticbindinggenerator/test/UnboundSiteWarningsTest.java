@@ -90,12 +90,15 @@ public class UnboundSiteWarningsTest {
                 "skip\tjQuery.fn\tapp/s.js:3:1\tit has a spread or computed member",
                 "class\tlib.view.Widget\tapp/c.js:1:1\tMine",
                 "class\tlib.view.Widget\tapp/c.js:2:1\t",
-                "class\tReact.Component\tapp/c.js:3:1\tComponent"));
+                "class\tReact.Component\tapp/c.js:3:1\tComponent",
+                "partial\tlib.view.Widget\tapp/p.js:1:1\ta.b.Mine\tit has a spread or computed member",
+                "partial\tReact.Component\tapp/p.js:2:1\ta.b.NotJava\tit has a spread or computed member"));
 
         Assert.assertTrue(at(generator, "app/s.js:1:1").get(0).contains("the class extending lib.view.Widget is generated at runtime instead of prebuilt: it has a spread or computed member"));
         Assert.assertTrue(at(generator, "app/c.js:1:1").get(0).contains("class Mine extends lib.view.Widget with class syntax"));
         Assert.assertTrue(at(generator, "app/c.js:2:1").get(0).contains("an anonymous class extends lib.view.Widget with class syntax"));
-        Assert.assertEquals(generator.getUnboundSiteWarnings().toString(), 3, generator.getUnboundSiteWarnings().size());
+        Assert.assertTrue(at(generator, "app/p.js:1:1").get(0).contains("the prebuilt class a.b.Mine extending lib.view.Widget bridges only the members the static binding generator can name, and it has a spread or computed member"));
+        Assert.assertEquals(generator.getUnboundSiteWarnings().toString(), 4, generator.getUnboundSiteWarnings().size());
     }
 
     @Test

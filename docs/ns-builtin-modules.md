@@ -561,11 +561,16 @@ script's base class (or a subclass of it) and implements every interface the
 script lists; otherwise creating it fails.
 
 The build warns only where the generator found the base class on its classpath
-and still cannot prebuild the class: an implementation with a spread or
-computed member (named or not), class syntax without `@NativeClass`, a final
-class or one without a constructor it can extend, and overrides it cannot
-generate. The Gradle build shows these as `runSbg: Warning: ...` lines, even
-with `--quiet`.
+and still cannot prebuild the class as the script defines it: an anonymous
+implementation with a spread or computed member, class syntax without
+`@NativeClass`, a final class or one without a constructor it can extend, and
+overrides it cannot generate. A named class (`.extend("a.b.C", {...})`,
+`@JavaProxy`) with a spread or computed member is still prebuilt, since Android
+may create it by its name before any script runs, but only with the members the
+generator can name: Java does not call an override defined through the spread
+or computed member, and the build warns about it. Define such overrides as
+members with plain names. The Gradle build shows these warnings as
+`runSbg: Warning: ...` lines, even with `--quiet`.
 
 To see every class the runtime generates because none was prebuilt, set
 `"android": { "warnRuntimeGeneratedClasses": true }` in the app's

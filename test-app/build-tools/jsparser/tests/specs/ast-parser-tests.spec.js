@@ -236,14 +236,18 @@ describe("parser/js_parser tests", function () {
                 ["sites.js", "reportedGlobalSpread", "the class extending android.view.View is generated at runtime instead of prebuilt: it has a spread or computed member"],
                 ["sites.js", "reportedGlobalFinal", "android.widget.FinalWidget is final", "sites"],
                 ["sites.js", "ReportedGlobalClassSyntax", "class ReportedGlobalClassSyntax extends android.view.View with class syntax"],
-                ["sites.js", "reportedNamedSpread", "the class extending android.view.View is generated at runtime instead of prebuilt: it has a spread or computed member"],
-                ["sites.js", "reportedGlobalNamedSpread", "the class extending android.view.View is generated at runtime instead of prebuilt: it has a spread or computed member"],
+                ["sites.js", "reportedNamedSpread", "the prebuilt class org.example.ReportedNamedSpread extending android.view.View bridges only the members the static binding generator can name, and it has a spread or computed member"],
+                ["sites.js", "reportedGlobalNamedSpread", "the prebuilt class org.example.ReportedGlobalNamedSpread extending android.view.View bridges only the members the static binding generator can name, and it has a spread or computed member"],
+                ["sites.js", "__extends(ReportedNamedTs", "the prebuilt class org.example.ReportedNamedTs extending android.view.View bridges only the members the static binding generator can name, and it has a computed prototype member"],
             ];
             for (const [file, text, reason, rowFile] of expectations) {
                 expect(warningsAt(file, text, rowFile).filter(warning => warning.indexOf(reason) > -1).length).withContext(text).toBe(1);
             }
             expect(warnings.length).withContext(warnings.join("\n")).toBe(expectations.length);
-            expect(rows.filter(row => /reported(Global)?NamedSpread/.test(row[5]))).toEqual([]);
+            // Android may create a named class by its name before any script runs.
+            expect(rowWithMethod("reportedNamedSpread")[0]).toBe("android.view.View");
+            expect(rowWithMethod("reportedGlobalNamedSpread")[0]).toBe("android.view.View");
+            expect(rowWithMethod("reportedNamedTs")[0]).toBe("android.view.View");
             expect(rowWithMethod("boundNamed")[0]).toBe("android.view.View");
         });
 

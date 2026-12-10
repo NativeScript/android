@@ -105,6 +105,9 @@ var es5_visitors = (function() {
      *	  class <java name> <site> <class name>  class syntax extending a possibly Java type;
      *	                                         <class name> is empty for an anonymous class
      *	  named <java name> <site>               where an extend that names its class is, which its row lacks
+     *	  partial <java name> <site> <class name> <reason>
+     *	                                         a named class prebuilt without the members it
+     *	                                         defines dynamically
      */
     es5Visitor.getSiteRecords = function() {
         var res = siteRecordsArr.slice();
@@ -196,7 +199,8 @@ var es5_visitors = (function() {
         }
 
         // The runtime looks an anonymous class up by its call site alone, so its prebuilt class
-        // has to list every member. A named class keeps the members the parser can name.
+        // has to list every member. A named class keeps the members the parser can name (see
+        // _recordPartialClass).
         if (overriddenMethodNames.hasUnnamedMembers && !isDecoratedWithExtend) {
             _skipIncompleteClass(config, "a computed prototype member", extendClass, path.node.loc.start, !!nsBase || _isGlobalChain(superCall.node.arguments[0], superCall.scope));
             return;
@@ -204,6 +208,9 @@ var es5_visitors = (function() {
 
         if (isDecoratedWithExtend) {
             _addSiteRecord(["named", customExtendDecoratorValue, _site(config, path.node.loc.start)]);
+            if (overriddenMethodNames.hasUnnamedMembers) {
+                _recordPartialClass(config, "a computed prototype member", customExtendDecoratorValue, extendClass, path.node.loc.start, !!nsBase || _isGlobalChain(superCall.node.arguments[0], superCall.scope));
+            }
             traverseJavaProxyExtend(customExtendDecoratorValue, config, customExtendDecoratorName, extendClass, overriddenMethodNames, implementedInterfaces);
         } else {
             var lineToWrite;
@@ -613,9 +620,10 @@ var es5_visitors = (function() {
                 }
             }
 
-            // A prebuilt class has to list every member: the runtime checks only an anonymous
-            // class's against the script, and Java calls the inherited method for a missing one.
-            if (methodsAndInterfaces[3]) {
+            // The runtime looks an anonymous class up by its call site alone, so its prebuilt
+            // class has to list every member. A named class keeps the members the parser can
+            // name (see _recordPartialClass).
+            if (methodsAndInterfaces[3] && !isCorrectExtendClassName) {
                 _skipIncompleteClass(config, "a spread or computed member", extendClass.slice().reverse().join("."), path.node.property.loc.start, !!nsBase || _isGlobalChain(o, path.scope));
                 return;
             }
@@ -636,6 +644,9 @@ var es5_visitors = (function() {
                 var classNameFromDecorator = isCorrectExtendClassName ? className : "";
                 lineToWrite = _generateLineToWrite(classNameFromDecorator, extendClass.reverse().join("."), overriddenMethodNames, "", config.fullPathName, implementedInterfaces);
                 _addSiteRecord(["named", classNameFromDecorator, _site(config, path.node.property.loc.start)]);
+                if (methodsAndInterfaces[3]) {
+                    _recordPartialClass(config, "a spread or computed member", classNameFromDecorator, extendClass.join("."), path.node.property.loc.start, !!nsBase || _isGlobalChain(o, path.scope));
+                }
                 addCustomExtend(classNameFromDecorator, config.fullPathName, lineToWrite);
 
                 return;
@@ -949,6 +960,15 @@ var es5_visitors = (function() {
         }
         if (mayBeJava) {
             _addSiteRecord(["skip", baseName || "", _site(config, loc), "it has " + reason]);
+        }
+    }
+
+    // A named class is prebuilt with the members the parser can name even when others are
+    // defined dynamically: Android creates it by its name (an activity the manifest names, say)
+    // before any script runs, so it has to be in the APK.
+    function _recordPartialClass(config, reason, className, baseName, loc, mayBeJava) {
+        if (mayBeJava) {
+            _addSiteRecord(["partial", baseName || "", _site(config, loc), className, "it has " + reason]);
         }
     }
 
