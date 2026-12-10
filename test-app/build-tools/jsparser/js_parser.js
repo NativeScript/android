@@ -153,7 +153,7 @@ function getFileAst(tsHelpersFilePath) {
         minify: false,
         plugins: [
           [
-            "@babel/plugin-proposal-decorators",
+            "decorators",
             { decoratorsBeforeExport: true },
           ],
         ],
@@ -207,12 +207,12 @@ const nsNativeExternalsByFile = {};
 // ASTs the pre-pass parsed, handed to the visit instead of parsing those files again.
 const prePassAsts = new Map();
 let nsNativeInApp = false;
-const NS_NATIVE_EXTERNAL = /(?:require\(\s*|from\s*)["'`]ns:native/;
+const NS_NATIVE_EXTERNAL = /(?:require\(\s*|from\s*)["'`]ns:(?:native|interop)/;
 
 function collectNsNativeExternals(filesToTraverse) {
   for (const fp of filesToTraverse) {
     const text = fs.readFileSync(fp, "utf8");
-    if (text.indexOf(nsNative.NS_NATIVE) === -1) {
+    if (text.indexOf(nsNative.NS_NATIVE) === -1 && text.indexOf("NativeClass") === -1) {
       continue;
     }
     nsNativeInApp = true;
@@ -296,7 +296,7 @@ function parserOptionsFor(filePath) {
   const parserOptions = {
     minify: false,
     plugins: [
-      ["@babel/plugin-proposal-decorators", { decoratorsBeforeExport: true }],
+      ["decorators", { decoratorsBeforeExport: true }],
       "objectRestSpread",
     ],
   };
@@ -349,6 +349,7 @@ const visitAst = function (path, data, err) {
             .replace(/[\\]/g, "/"),
           interfaceNames: interfaceNames,
           nsNative: fileNsNative,
+          source: data.data,
         };
         es5_visitors.es5Visitor(path, decoratorConfig);
       },

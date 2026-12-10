@@ -90,8 +90,8 @@ public class Generator {
     private Set<String> nonPublicNestedClasses;
 
     private final boolean contentKeyedBindings;
-    // Named extends whose content name more than one call site produces; they keep
-    // their call-site name, and the runtime does the same for every name listed here.
+    // Named extends and ES classes whose content name more than one call site produces;
+    // they keep their call-site name, and the runtime does the same for every name listed here.
     private final Set<DataRow> locationNamedRows = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Set<String> contentNameCollisions = new TreeSet<>();
     private final List<String> warnings = new ArrayList<>();
@@ -220,7 +220,7 @@ public class Generator {
         return sb.toString();
     }
 
-    /** Content names that more than one named call site produced, as dotted class names. */
+    /** Content names that more than one call site produced where one of them is named or an ES class, as dotted class names. */
     public Set<String> getContentNameCollisions() {
         return Collections.unmodifiableSet(contentNameCollisions);
     }
@@ -273,7 +273,14 @@ public class Generator {
                 case "class":
                     if (fields.length >= 4 && findClass(fields[1]) != null) {
                         unboundSiteWarnings.add("Warning: " + fields[2] + ": " + (fields[3].isEmpty() ? "an anonymous class" : "class " + fields[3]) + " extends " + fields[1]
-                                + " with class syntax, which the static binding generator does not prebuild a class for; it binds the ES5 code @NativeClass classes compile to.");
+                                + " but is not decorated with NativeClass, so the static binding generator does not prebuild a class for it."
+                                + " Every native subclass must be: add @NativeClass, imported from \"ns:interop\", to its declaration.");
+                    }
+                    break;
+                case "note":
+                    // A note without a Java name is about a base the JS parser cannot name, so the classpath cannot filter it.
+                    if (fields.length >= 4 && (fields[1].isEmpty() || findClass(fields[1]) != null)) {
+                        unboundSiteWarnings.add("Warning: " + fields[2] + ": " + fields[3] + ".");
                     }
                     break;
                 default:
@@ -451,10 +458,13 @@ public class Generator {
     }
 
     /**
-     * Decides which named extends keep their call-site name and warns about the
-     * call sites content-keyed names cannot protect. A named extend's class is
-     * the only thing Java has to find its JS implementation with when it creates
-     * an instance itself, so two named call sites must never share a class.
+     * Decides which named extends and ES classes keep their call-site name and warns
+     * about the call sites content-keyed names cannot protect. A named extend's class
+     * is the only thing Java has to find its JS implementation with when it creates
+     * an instance itself, so two named call sites must never share a class. Neither
+     * may an ES class share one with any other call site, even one with the same
+     * members: its constructor differs. An anonymous extend's content name is never
+     * taken from it, so those count as sites of the name but keep it.
      */
     private void planContentKeyedNames(List<DataRow> rows) {
         Map<String, Set<String>> sitesByContentName = new HashMap<>();
@@ -468,16 +478,18 @@ public class Generator {
 
             String contentName = getContentClassName(dataRow, clazz);
             if (isFragment(clazz)) {
-                warnings.add("Warning: " + describeSite(dataRow) + " extends Fragment subclass " + clazz.getClassName() + " as " + contentName + ". Android re-creates fragments by class name; give it a unique class name with @JavaProxy.");
+                warnings.add("Warning: " + describeSite(dataRow) + " extends Fragment subclass " + clazz.getClassName() + " as " + contentName + ". Android re-creates fragments by class name; give it a unique class name with " +
+                        (dataRow.isESClass() ? "NativeClass({ name })." : "@JavaProxy."));
             }
 
-            if (dataRow.getNewClassName().isEmpty()) {
+            if (hasLocation(dataRow)) {
+                sitesByContentName.computeIfAbsent(contentName, k -> new HashSet<>()).add(describeSite(dataRow));
+            }
+            if (!ownsContentName(dataRow)) {
                 continue;
             }
             rowsByContentName.computeIfAbsent(contentName, k -> new ArrayList<>()).add(dataRow);
-            if (hasLocation(dataRow)) {
-                sitesByContentName.computeIfAbsent(contentName, k -> new HashSet<>()).add(describeSite(dataRow));
-            } else {
+            if (!hasLocation(dataRow)) {
                 warnings.add("Warning: " + dataRow.getFile() + " has an extend named " + dataRow.getNewClassName() + " without a source location; it keeps the class name " + contentName + " even if another extend of that name has the same content.");
             }
         }
@@ -494,6 +506,11 @@ public class Generator {
                 }
             }
         }
+    }
+
+    /** Whether the runtime gives the row's content name up when another call site produces it too. */
+    private static boolean ownsContentName(DataRow dataRow) {
+        return dataRow.isESClass() || !dataRow.getNewClassName().isEmpty();
     }
 
     private boolean canClassBeExtended(JavaClass javaClass) {
@@ -894,7 +911,7 @@ public class Generator {
         writeImportsToWriter(w, clazz, packageName);
         writeClassBeginningToWriter(w, clazz, userImplementedInterfaces, name, dataRow, genView, interfaceGenericHierarchyViews);
         writeFieldsToWriter(w, clazz, jsMembers);
-        writeConstructorsToWriter(w, clazz, methods, name, genView);
+        writeConstructorsToWriter(w, clazz, methods, name, genView, dataRow.isESClass());
         writeMethodsToWriter(w, genView, interfaceGenericHierarchyViews, clazz, methods, userImplementedInterfaces, packageName);
         writeClassEndToWriter(w);
     }
@@ -1006,7 +1023,10 @@ public class Generator {
         }
     }
 
-    private void writeConstructorsToWriter(Writer writer, JavaClass clazz, List<String> implObjectMethods, String generatedClassName, GenericHierarchyView genericHierarchyView) {
+    /**
+     * @param isESClass an ES class has no init hook: the runtime rejects a class that defines init()
+     */
+    private void writeConstructorsToWriter(Writer writer, JavaClass clazz, List<String> implObjectMethods, String generatedClassName, GenericHierarchyView genericHierarchyView, boolean isESClass) {
         boolean isApplicationClass = androidClassChecker.isApplicationClass(clazz);
         boolean isServiceClass = androidClassChecker.isServiceClass(clazz);
         boolean isAndroidWorkerClass = androidClassChecker.isAndroidWorkerClass(clazz);
@@ -1016,7 +1036,7 @@ public class Generator {
         ImplementationObjectChecker implementationObjectChecker = new ImplementationObjectCheckerImpl();
 
         boolean hasInitMethod = implementationObjectChecker.hasInitMethod(implObjectMethods);
-        boolean hasInitMethod2 = !isApplicationClass && hasInitMethod;
+        boolean hasInitMethod2 = !isApplicationClass && !isESClass && hasInitMethod;
 
         for (Method method : clazz.getMethods()) {
             if (isExtendableConstructor(method)) {
