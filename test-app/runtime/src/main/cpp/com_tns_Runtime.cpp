@@ -16,7 +16,9 @@
 #include "ns/loader/CodeCacheQueue.h"
 #include "ns/loader/PackageJson.h"
 #include "ns/loader/RequireResolver.h"
+#include <algorithm>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <vector>
@@ -151,7 +153,11 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_setManualInstrumentationModeLegac
     setManualInstrumentationModeFast_impl(_env, clazz, mode);
 }
 
-extern "C" JNIEXPORT void Java_com_tns_Runtime_initNativeScript(JNIEnv* _env, jobject obj, jint runtimeId, jstring filesPath, jstring nativeLibDir, jboolean verboseLoggingEnabled, jboolean isDebuggable, jstring packageName, jstring v8Flags, jboolean codeCache, jstring codeCacheDir, jstring profilerOutputDir, jboolean discardUncaughtJsExceptions, jstring uncaughtErrorPolicy, jstring wrapperLifetimeMode, jstring wrapperLifetimeScope, jboolean multithreadedJavascript, jboolean enforceImportAttributes, jboolean appSchemeOrigins, jobjectArray appRootAliases, jint maxLogcatObjectSize, jboolean forceLog) {
+extern "C" JNIEXPORT void Java_com_tns_LowMemoryThreshold_setNative(JNIEnv*, jclass, jlong bytes) {
+    tns::heap_growth::SetLowMemoryThreshold(bytes > 0 ? static_cast<size_t>(bytes) : 0);
+}
+
+extern "C" JNIEXPORT void Java_com_tns_Runtime_initNativeScript(JNIEnv* _env, jobject obj, jint runtimeId, jstring filesPath, jstring nativeLibDir, jboolean verboseLoggingEnabled, jboolean isDebuggable, jstring packageName, jstring v8Flags, jboolean codeCache, jstring codeCacheDir, jstring profilerOutputDir, jboolean discardUncaughtJsExceptions, jstring uncaughtErrorPolicy, jstring wrapperLifetimeMode, jstring wrapperLifetimeScope, jboolean multithreadedJavascript, jboolean enforceImportAttributes, jboolean appSchemeOrigins, jobjectArray appRootAliases, jint maxLogcatObjectSize, jboolean forceLog, jboolean heapGrowth, jdouble heapGrowthReserveFraction, jdouble heapGrowthMaxOldGenerationSizeMb) {
     JEnv::EntryScope envScope(_env);
     try {
         Runtime::StartupOptions options{
@@ -172,6 +178,14 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_initNativeScript(JNIEnv* _env, jo
             JniLocalRef spelling(_env->GetObjectArrayElement(appRootAliases, i + 1));
             options.appRootAliases.emplace_back(ArgConverter::jstringToString((jstring) alias),
                                                 ArgConverter::jstringToString((jstring) spelling));
+        }
+        // AppConfig has already dropped values out of range.
+        options.heapGrowth.enabled = heapGrowth == JNI_TRUE;
+        options.heapGrowth.reserveFraction = heapGrowthReserveFraction;
+        if (heapGrowthMaxOldGenerationSizeMb > 0) {
+            options.heapGrowth.maxOldGenerationSizeBytes = static_cast<size_t>(
+                std::min(heapGrowthMaxOldGenerationSizeMb * 1024 * 1024,
+                         static_cast<double>(std::numeric_limits<size_t>::max() / 2)));
         }
         Runtime::Init(_env, obj, runtimeId, filesPath, nativeLibDir, verboseLoggingEnabled, isDebuggable, packageName, options, maxLogcatObjectSize, forceLog);
     } catch (NativeScriptException& e) {
