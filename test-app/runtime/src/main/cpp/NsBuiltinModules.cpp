@@ -296,10 +296,10 @@ MaybeLocal<Object> NsInteropBinding(Local<Context> context) {
 MaybeLocal<Object> NsInteropAndroidBinding(Local<Context> context) {
     Isolate* isolate = v8::Isolate::GetCurrent();
     Local<Object> binding = Object::New(isolate);
-    Local<v8::Function> newArray;
+    Local<v8::Function> newJavaArray;
     if (!CallbackHandlers::AddCastFunctions(context, binding) ||
-        !ArrayHelper::CreateNewArray(context).ToLocal(&newArray) ||
-        !binding->Set(context, ArgConverter::ConvertToV8String(isolate, "newArray"), newArray)
+        !ArrayHelper::CreateNewArray(context).ToLocal(&newJavaArray) ||
+        !binding->Set(context, ArgConverter::ConvertToV8String(isolate, "newJavaArray"), newJavaArray)
                  .FromMaybe(false)) {
         return MaybeLocal<Object>();
     }

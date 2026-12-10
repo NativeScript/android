@@ -487,15 +487,19 @@ is not registered and fails like any unknown builtin.
 | export | description |
 |---|---|
 | `long(x)`, `byte(x)`, `short(x)`, `char(x)`, `float(x)`, `double(x)` | Mark a JS value as the named Java primitive, for overload resolution and argument conversion: `method(long("123456789012"))` picks the `long` overload and passes the full 64-bit value. Each takes exactly one argument. |
-| `newArray(type, length)` | Creates a Java array of `length` elements. `type` is a primitive type name (`"int"`, `"char"`, `"boolean"`, …), a fully qualified Java class name (`"java.lang.String"`), or a Java class constructor (`java.lang.String`). Throws on any other arity, a non-integer or negative length, or a class name that does not resolve. |
+| `newJavaArray(type, length)` | Creates a Java array of `length` elements. `type` is a primitive type name (`"int"`, `"char"`, `"boolean"`, …), a fully qualified Java class name (`"java.lang.String"`), or a Java class constructor (`java.lang.String`). Throws on any other arity, a non-integer or negative length, or a class name that does not resolve. |
 
 ```js
-import { long, newArray } from "ns:interop/android";
+import { long, newJavaArray } from "ns:interop/android";
 
-const bytes = newArray("byte", 1024); // byte[1024]
-const names = newArray(java.lang.String, 3); // String[3]
+const bytes = newJavaArray("byte", 1024); // byte[1024]
+const names = newJavaArray(java.lang.String, 3); // String[3]
 someJavaObject.setTimestamp(long(Date.now()));
 ```
+
+Its typings also export `JavaArray<T>`, the type of a Java array
+(`{ length: number; [index: number]: T }`), which the generated Android
+typings use for every array parameter and return value.
 
 ### Legacy globals
 
@@ -508,7 +512,7 @@ exports** — the very same function objects, per realm:
 |---|---|
 | `interop.escapeException` | `ns:runtime`'s `escapeException` |
 | `long`, `byte`, `short`, `char`, `float`, `double` (Android) | `ns:interop/android`'s members of those names |
-| `Array.create` (Android) | `ns:interop/android`'s `newArray` |
+| `Array.create` (Android) | `ns:interop/android`'s `newJavaArray` |
 
 The global `interop` object, the cast globals and `Array.create` are ordinary
 writable, enumerable, configurable data properties. On Android the global

@@ -7,10 +7,10 @@ onmessage = function () {
         casts: ["long", "byte", "short", "char", "float", "double"].every(function (name) {
             return globalThis[name] === android[name];
         }),
-        newArray: Array.create === android.newArray,
+        newJavaArray: Array.create === android.newJavaArray,
         escapeException: interop.escapeException === runtime.escapeException,
         nativeClass: NativeClass === require("ns:interop").NativeClass &&
             interop.initializer === require("ns:interop").initializer,
-        arrayLength: android.newArray("int", 4).length,
+        arrayLength: android.newJavaArray("int", 4).length,
     });
 };

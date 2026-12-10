@@ -72,7 +72,7 @@ module.exports = somethingTheCallSiteNeeds;
   `URL` / `URLSearchParams` plus `fileURLToPath` / `pathToFileURL`) as the
   `node:url` shim.
 - `ns-interop.js` is `ns:interop` (empty on Android) and `ns-interop-android.js`
-  is `ns:interop/android` (the numeric casts and `newArray`). The legacy
+  is `ns:interop/android` (the numeric casts and `newJavaArray`). The legacy
   globals they back — `interop`, `long`…`double`, `Array.create` — are
   installed by `interop-globals.js`, an eager internal-tier builtin that
   requires both modules (and `ns:runtime` for `escapeException`): the same

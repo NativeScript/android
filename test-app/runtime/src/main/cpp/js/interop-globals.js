@@ -32,4 +32,4 @@ define(globalThis, "char", android.char);
 define(globalThis, "float", android.float);
 define(globalThis, "double", android.double);
 
-define(Array, "create", android.newArray);
+define(Array, "create", android.newJavaArray);
