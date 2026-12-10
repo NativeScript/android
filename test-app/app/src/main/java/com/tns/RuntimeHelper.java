@@ -163,6 +163,9 @@ public final class RuntimeHelper {
                         appDir, classLoader, dexDir, dexThumb, appConfig, isDebuggable, context.getCodeCacheDir());
 
                 runtime = Runtime.initializeRuntimeWithConfiguration(config);
+                if (appConfig.getHeapGrowth()) {
+                    LowMemoryThreshold.readInBackground(context);
+                }
                 if (isDebuggable) {
                     try {
                         v8Inspector = new AndroidJsV8Inspector(context.getFilesDir().getAbsolutePath(), context.getPackageName());

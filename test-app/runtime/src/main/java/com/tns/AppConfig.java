@@ -70,6 +70,12 @@ class AppConfig {
     // { loopback, remote }; 0 leaves the runtime's default for that host class.
     private final int[] moduleFetchConcurrency = {0, 0};
 
+    private final static String HeapGrowthKey = "heapGrowth";
+    private boolean heapGrowth = true;
+    private double heapGrowthReserveFraction = 0.25;
+    // 0 lets the device decide.
+    private double heapGrowthMaxOldGenerationSizeMb = 0;
+
     public AppConfig(File appDir) {
         values = makeDefaultOptions();
         File packageInfo = new File(appDir, "/app/package.json");
@@ -164,6 +170,9 @@ class AppConfig {
                     if (androidObject.has(ModuleFetchConcurrencyKey)) {
                         readModuleFetchConcurrency(androidObject.opt(ModuleFetchConcurrencyKey));
                     }
+                    if (androidObject.has(HeapGrowthKey)) {
+                        readHeapGrowth(androidObject.opt(HeapGrowthKey));
+                    }
                     if (androidObject.has(KnownKeys.V8FlagsKey.getName())) {
                         values[KnownKeys.V8FlagsKey.ordinal()] = androidObject.getString(KnownKeys.V8FlagsKey.getName());
                     }
@@ -243,6 +252,37 @@ class AppConfig {
         }
     }
 
+    private void readHeapGrowth(Object config) {
+        if (config instanceof Boolean) {
+            heapGrowth = (Boolean) config;
+            return;
+        }
+        if (!(config instanceof JSONObject)) {
+            Log.w("JS", String.format("android.heapGrowth must be true, false or an object, not %s; heap growth stays enabled with the defaults.", JSONObject.quote(String.valueOf(config))));
+            return;
+        }
+        JSONObject object = (JSONObject) config;
+        heapGrowth = true;
+        if (object.has("reserveFraction")) {
+            Object value = object.opt("reserveFraction");
+            double fraction = value instanceof Number ? ((Number) value).doubleValue() : Double.NaN;
+            if (fraction >= 0 && fraction < 1) {
+                heapGrowthReserveFraction = fraction;
+            } else {
+                Log.w("JS", String.format("android.heapGrowth.reserveFraction must be a number from 0 up to but not including 1, not %s; using %s.", JSONObject.quote(String.valueOf(value)), heapGrowthReserveFraction));
+            }
+        }
+        if (object.has("maxOldGenerationSizeMb")) {
+            Object value = object.opt("maxOldGenerationSizeMb");
+            double megabytes = value instanceof Number ? ((Number) value).doubleValue() : Double.NaN;
+            if (megabytes >= 0 && !Double.isInfinite(megabytes)) {
+                heapGrowthMaxOldGenerationSizeMb = megabytes;
+            } else {
+                Log.w("JS", String.format("android.heapGrowth.maxOldGenerationSizeMb must be a non-negative number, not %s; the device decides the ceiling.", JSONObject.quote(String.valueOf(value))));
+            }
+        }
+    }
+
     private void readModuleFetchConcurrency(Object config) {
         if (!(config instanceof JSONObject)) {
             Log.w("JS", "android.moduleFetchConcurrency must be an object like { \"loopback\": 6, \"remote\": 32 }; using the defaults.");
@@ -305,6 +345,24 @@ class AppConfig {
     /** { loopback, remote }, each 0 when not configured. */
     public int[] getModuleFetchConcurrency() {
         return moduleFetchConcurrency.clone();
+    }
+
+    /**
+     * android.heapGrowth: whether the main JS heap's limit may grow past V8's
+     * default when the device has memory to spare. On unless set to false.
+     */
+    public boolean getHeapGrowth() {
+        return heapGrowth;
+    }
+
+    /** android.heapGrowth.reserveFraction: the share of the memory budget never handed to the JS heap. */
+    public double getHeapGrowthReserveFraction() {
+        return heapGrowthReserveFraction;
+    }
+
+    /** android.heapGrowth.maxOldGenerationSizeMb: the highest the limit may grow to; 0 for no ceiling. */
+    public double getHeapGrowthMaxOldGenerationSizeMb() {
+        return heapGrowthMaxOldGenerationSizeMb;
     }
 
     public String getWrapperLifetimeMode() {
