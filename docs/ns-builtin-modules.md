@@ -508,15 +508,17 @@ property throws. Android metadata describes JVM types only, so every name of
 an `ns:native/shared/<library>` namespace is absent.
 
 *Platform note (Android, prebuilt classes):* the static binding generator
-prebuilds the class of a `.extend()`, of a TypeScript class compiled to ES5
-(`__extends`, with `@JavaProxy` and `@Interfaces`), of an `interfaces: [...]`
-list and of a `new Interface({...})` the same way whether the type is a global
-(`android.view.View`) or reached through `ns:native`, as long as it can tell
-the type from the bundle alone:
+prebuilds, as far as it can tell from the bundle alone, the class of a
+`.extend()`, of a TypeScript class compiled to ES5 (`__extends`, with
+`@JavaProxy` and `@Interfaces`), of an `interfaces: [...]` list and of a
+`new Interface({...})`, the same way whether the type is a global
+(`android.view.View`) or reached through `ns:native`. Any class it does not
+prebuild, the runtime generates when the app first uses it, so what the
+generator misses costs startup time, not behavior:
 
-- Specifiers must be static: a string literal, a template literal without
-  substitutions, or a `const` declared in the same file with one. That holds
-  for `namespace()`, `resolve()`, `tryResolve()`, `require()`, `import` and
+- It reads specifiers that are static: a string literal, a template literal
+  without substitutions, or a `const` declared in the same file with one, for
+  `namespace()`, `resolve()`, `tryResolve()`, `require()`, `import` and
   `import()` alike.
 - It follows the module through `require()`, static and dynamic `import`
   (namespace, default and named imports of `ns:native`), local constants and
@@ -527,35 +529,34 @@ the type from the bundle alone:
   module output.
 - It does not follow values through function parameters, other files, or
   computed member names.
-- It binds a type only where the runtime finds it: in the namespace of its
-  own package. A subpackage read from a namespace
-  (`namespace("ns:native/android/android").view.View`), a class used as a
-  namespace (`ns:native/android/android.view.View`), a `resolve()` that splits
-  the name elsewhere, and a specifier whose namespace is not a Java package
-  name all fail at runtime, so they get no prebuilt class and a warning.
-- The module namespace object of an `ns:native/<platform>/<namespace>` module
-  has only `default`, as at runtime: a type read from it
-  (`import * as view from ...; view.View`, or `require(...).View` in
-  webpack's ES module output, which hands `require()` the namespace object) is
-  `undefined` on the device, so the generator binds nothing there and warns.
-  So are the objects TypeScript's `__importStar` and `__importDefault` make of
-  a namespace: its members are not enumerable, so they copy none of them.
-  webpack's `import()` in CommonJS output copies only the members something
-  read before it ran, and the generator treats it the same way. Read the type
-  from `.default`, or use a default import.
+- It binds nothing where the app reads `undefined`: the module namespace object
+  of an `ns:native/<platform>/<namespace>` module has only `default`, as at
+  runtime, so a type read from it (`import * as view from ...; view.View`, or
+  `require(...).View` in webpack's ES module output, which hands `require()` the
+  namespace object) is `undefined` on the device. So are the members of the
+  objects TypeScript's `__importStar` and `__importDefault` make of a
+  namespace, whose members are not enumerable, and those of the object webpack's
+  `import()` makes in CommonJS output, which copies only the members something
+  read before it ran. Read the type from `.default`, or use a default import.
 
-The generator does not fail the build over a class it cannot prebuild: the
-runtime generates that class when the app first uses it, as for any class
-without a prebuilt one. It prints a warning naming the file and position
-instead, which the Gradle build shows as `runSbg: Warning: ...` lines, even
-with `--quiet`. It warns about a specifier that is not static, a base class or
-interface reached through `ns:native` that it cannot name or that is not on
-the classpath it reads, and any extend or class it cannot bind whose base is a
-Java type or names a Java package (a misspelled global, an app class the
-generator cannot compile ahead of the build, a spread member, an interface
-it cannot name, class syntax without `@NativeClass`). A `tryResolve()` result
-absent from the classpath, a namespace of another platform, and an `.extend()`
-of a JavaScript object are not reported.
+The runtime checks a prebuilt class against the JavaScript class before using
+it: an anonymous class must have the base, the interfaces and the members the
+script gives it, and a named one (`.extend("a.b.C", {...})`, `@JavaProxy`) the
+base class and interfaces. When they differ it logs a warning and generates
+the class instead.
+
+The build warns only where the generator found the base class on its classpath
+and still cannot prebuild the class: an implementation with a spread or
+computed member, class syntax without `@NativeClass`, a final class or one
+without a constructor it can extend, and overrides it cannot generate. The
+Gradle build shows these as `runSbg: Warning: ...` lines, even with `--quiet`.
+
+To see every class the runtime generates because none was prebuilt, set
+`"android": { "warnRuntimeGeneratedClasses": true }` in the app's
+`package.json`. A debug build then logs a warning for each such class, once,
+naming it, its base class and interfaces, and the call site. It is off by
+default because an app served from a development server (HMR) has no prebuilt
+classes at all; release builds never log it.
 
 *Platform note (iOS):* a namespace exports what its module declares plus
 everything the modules it re-exports declare, as clang and Swift see it, and

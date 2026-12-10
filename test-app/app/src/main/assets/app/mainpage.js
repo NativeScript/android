@@ -89,6 +89,7 @@ require("./tests/testClassForNameDiscovery");
 require("./tests/testPrebuiltExtendClasses");
 require("./tests/testPrebuiltInterfaceAliases");
 require("./tests/testRuntimeGenerationReport");
+require("./tests/testRuntimeGeneratedClassWarnings");
 require("./tests/testInterfaceExtendClasses");
 require("./tests/testAppModuleBindings");
 require("./tests/testContentKeyedBindings");

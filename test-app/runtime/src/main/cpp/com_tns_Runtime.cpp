@@ -113,6 +113,39 @@ extern "C" JNIEXPORT jboolean Java_com_tns_Runtime_isRemoteUrlAllowedNative(JNIE
     return tns::IsRemoteUrlAllowed(normalized.empty() ? *raw : normalized) ? JNI_TRUE : JNI_FALSE;
 }
 
+extern "C" JNIEXPORT jstring Java_com_tns_Runtime_getJsCallSiteNative(JNIEnv* env, jclass) {
+    Isolate* isolate = Isolate::TryGetCurrent();
+    if (isolate == nullptr || !v8::Locker::IsLocked(isolate) || !isolate->InContext()) {
+        return nullptr;
+    }
+    HandleScope handleScope(isolate);
+    // __extends and @JavaProxy call extend() from two frames of the runtime's TypeScript helpers.
+    auto stackTrace = StackTrace::CurrentStackTrace(isolate, 6, StackTrace::kOverview);
+    if (stackTrace.IsEmpty()) {
+        return nullptr;
+    }
+    for (int i = 0; i < stackTrace->GetFrameCount(); i++) {
+        auto frame = stackTrace->GetFrame(isolate, i);
+        auto scriptName = frame->GetScriptName();
+        string script = scriptName.IsEmpty() ? string() : ArgConverter::ConvertToString(scriptName);
+        if (script.find("internal/ts_helpers.js") != string::npos) {
+            continue;
+        }
+        auto functionName = frame->GetFunctionName();
+        string function = functionName.IsEmpty() ? string() : ArgConverter::ConvertToString(functionName);
+        stringstream callSite;
+        if (!function.empty()) {
+            callSite << function << " (";
+        }
+        callSite << (script.empty() ? "<unknown>" : script) << ":" << frame->GetLineNumber() << ":" << frame->GetColumn();
+        if (!function.empty()) {
+            callSite << ")";
+        }
+        return ArgConverter::ConvertToJavaString(isolate, ArgConverter::ConvertToV8String(isolate, callSite.str()));
+    }
+    return nullptr;
+}
+
 // Auto-bound legacy variant for Android < 8.0 (annotation absent / unsupported).
 extern "C" JNIEXPORT void Java_com_tns_Runtime_setManualInstrumentationModeLegacy(JNIEnv* _env, jclass clazz, jstring mode) {
     setManualInstrumentationModeFast_impl(_env, clazz, mode);

@@ -2421,6 +2421,17 @@ void MetadataNode::ExtendMethodCallback(const v8::FunctionCallbackInfo<v8::Value
         if (usesContentClassName && !extendNameString.empty()) {
             cache->ContentNameOwners.emplace(contentClassName, siteClassName);
         }
+        // A named extend whose prebuilt class does not match gets a generated class of another
+        // name, but Android still creates instances of the prebuilt class by the script's name.
+        if (hasDot) {
+            string requestedName = Util::ConvertFromCanonicalToJniName(fullClassName);
+            if (requestedName != fullExtendedName &&
+                cache->ExtendedCtorFuncCache.find(requestedName) == cache->ExtendedCtorFuncCache.end()) {
+                ExtendedClassCacheData requestedData(extendFunc, extendFuncTemplate->InstanceTemplate(), fullExtendedName, node);
+                requestedData.dispatchOverrides = extendedClassCallbackData->dispatchOverrides;
+                cache->ExtendedCtorFuncCache.emplace(requestedName, requestedData);
+            }
+        }
 
         if (frame.check()) {
             frame.log("Extending: " + node->m_name);

@@ -23,6 +23,7 @@ class AppConfig {
         EnableMultithreadedJavascript("enableMultithreadedJavascript", false),
         UncaughtErrorPolicy("uncaughtErrorPolicy", "report"),
         InterfaceProxies("interfaceProxies", false),
+        WarnRuntimeGeneratedClasses("warnRuntimeGeneratedClasses", false),
         WrapperLifetimeMode("mode", "resurrecting"),
         WrapperLifetimeScope("scope", "extended");
 
@@ -203,6 +204,9 @@ class AppConfig {
                     if (androidObject.has(KnownKeys.InterfaceProxies.getName())) {
                         values[KnownKeys.InterfaceProxies.ordinal()] = androidObject.getBoolean(KnownKeys.InterfaceProxies.getName());
                     }
+                    if (androidObject.has(KnownKeys.WarnRuntimeGeneratedClasses.getName())) {
+                        values[KnownKeys.WarnRuntimeGeneratedClasses.ordinal()] = androidObject.getBoolean(KnownKeys.WarnRuntimeGeneratedClasses.getName());
+                    }
                 }
             }
         } catch (Exception e) {
@@ -382,6 +386,15 @@ class AppConfig {
      */
     public boolean getInterfaceProxies() {
         return (boolean)values[KnownKeys.InterfaceProxies.ordinal()];
+    }
+
+    /**
+     * In a debuggable app, log a warning for each class the runtime has to generate because
+     * the APK has no usable prebuilt one. Off by default: a dev server that serves the app's
+     * JavaScript leaves every class to be generated.
+     */
+    public boolean getWarnRuntimeGeneratedClasses() {
+        return (boolean)values[KnownKeys.WarnRuntimeGeneratedClasses.ordinal()];
     }
 
     // Security conf

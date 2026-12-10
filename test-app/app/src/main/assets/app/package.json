@@ -13,6 +13,7 @@
 		"enableLineBreakpoints": false,
 		"enableMultithreadedJavascript": true,
 		"interfaceProxies": false,
+		"warnRuntimeGeneratedClasses": true,
 		"moduleFetchConcurrency": { "remote": 24 }
 	},
 	"discardUncaughtJsExceptions": false,

@@ -54,6 +54,7 @@ public class DexFactory {
     private static final Set<String> TS_HELPER_MEMBERS = new HashSet<String>(Arrays.asList("constructor", "__parent", "__child"));
 
     private static final HashSet<String> warnedPrebuiltMismatches = new HashSet<String>();
+    private static final Set<String> warnedRuntimeGeneratedClasses = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
 
     private final Logger logger;
     private final File dexDir;
@@ -64,6 +65,7 @@ public class DexFactory {
     private final boolean injectIntoParentClassLoader;
 
     private final boolean useInterfaceProxies;
+    private final boolean warnRuntimeGeneratedClasses;
 
     private ProxyGenerator proxyGenerator;
     private HashMap<String, Class<?>> injectedDexClasses = new HashMap<String, Class<?>>();
@@ -75,16 +77,18 @@ public class DexFactory {
     private static final ConcurrentHashMap<Class<?>, Constructor<?>> interfaceProxyConstructors = new ConcurrentHashMap<Class<?>, Constructor<?>>();
 
     DexFactory(Logger logger, ClassLoader classLoader, File dexBaseDir, String dexThumb, ClassStorageService classStorageService) {
-        this(logger, classLoader, dexBaseDir, dexThumb, classStorageService, false, false);
+        this(logger, classLoader, dexBaseDir, dexThumb, classStorageService, false, false, false);
     }
 
-    DexFactory(Logger logger, ClassLoader classLoader, File dexBaseDir, String dexThumb, ClassStorageService classStorageService, boolean injectIntoParentClassLoader, boolean useInterfaceProxies) {
+    DexFactory(Logger logger, ClassLoader classLoader, File dexBaseDir, String dexThumb, ClassStorageService classStorageService, boolean injectIntoParentClassLoader, boolean useInterfaceProxies,
+               boolean warnRuntimeGeneratedClasses) {
         this.logger = logger;
         this.classLoader = classLoader;
         this.dexDir = dexBaseDir;
         this.dexThumb = dexThumb;
         this.injectIntoParentClassLoader = injectIntoParentClassLoader;
         this.useInterfaceProxies = useInterfaceProxies;
+        this.warnRuntimeGeneratedClasses = warnRuntimeGeneratedClasses;
 
         this.odexDir = new File(this.dexDir, "odex");
         this.proxyGenerator = new ProxyGenerator(this.dexDir.getAbsolutePath());
@@ -183,6 +187,20 @@ public class DexFactory {
      *                        may itself start with com.tns.gen.
      */
     public Class<?> resolveClass(String baseClassName, String name, String className, String[] methodOverrides, String[] implementedInterfaces, boolean isInterface, boolean hasExplicitName) throws ClassNotFoundException, IOException {
+        return resolveClass(baseClassName, name, className, methodOverrides, implementedInterfaces, isInterface, hasExplicitName, null);
+    }
+
+    /**
+     * The class to use for an extend() the script named, given namedClass, the class found
+     * by that name: namedClass itself, or a class generated in its place when namedClass
+     * has another base or lacks a listed interface.
+     */
+    Class<?> resolveNamedClass(Class<?> namedClass, String baseClassName, String name, String className, String[] methodOverrides, String[] implementedInterfaces, boolean isInterface) throws ClassNotFoundException, IOException {
+        return resolveClass(baseClassName, name, className, methodOverrides, implementedInterfaces, isInterface, true, namedClass);
+    }
+
+    private Class<?> resolveClass(String baseClassName, String name, String className, String[] methodOverrides, String[] implementedInterfaces, boolean isInterface, boolean hasExplicitName,
+                                  Class<?> namedClass) throws ClassNotFoundException, IOException {
         // The interface's class name plus this suffix asks for the class that also stubs its
         // default methods. A prebuilt class of the interface is used instead when there is one.
         // Only native asks for it, without a base class name; an extend() name the script
@@ -220,14 +238,27 @@ public class DexFactory {
 
         // The static binding generator keeps a `$` from the script's file name in an
         // anonymous extend's class name; the runtime already replaced the base class's `$`.
-        Class<?> pregeneratedClass = null;
-        if (!usesSharedInterfaceClass || hasExplicitName) {
+        Class<?> pregeneratedClass = namedClass;
+        if (pregeneratedClass == null && (!usesSharedInterfaceClass || hasExplicitName)) {
             String requestedFullClassName = className.replace("$", "_");
             if (!requestedFullClassName.equals(className)) {
                 pregeneratedClass = loadPregeneratedClass(className.replace("-", "_"));
             }
             if (pregeneratedClass == null) {
                 pregeneratedClass = loadPregeneratedClass(requestedFullClassName.replace("-", "_"));
+            }
+        }
+        // A class the runtime generated was built from the script's own definition.
+        boolean replacesMismatchedPrebuilt = false;
+        if (pregeneratedClass != null && hasExplicitName && !generatedClassNames.contains(pregeneratedClass.getName())) {
+            String mismatch = describeNamedPrebuiltMismatch(pregeneratedClass, baseClassName, implementedInterfaces);
+            if (mismatch != null) {
+                warnPrebuiltClassMismatch(pregeneratedClass.getName(), mismatch);
+                pregeneratedClass = null;
+                // The interface's shared class stands in for a mismatched one under its own name.
+                if (!usesSharedInterfaceClass) {
+                    replacesMismatchedPrebuilt = true;
+                }
             }
         }
         if (pregeneratedClass == null && usesSharedInterfaceClass) {
@@ -251,8 +282,11 @@ public class DexFactory {
             if (mismatch != null) {
                 warnPrebuiltClassMismatch(pregeneratedClass.getName(), mismatch);
                 pregeneratedClass = null;
-                fullClassName += MISMATCHED_PREBUILT_SUFFIX;
+                replacesMismatchedPrebuilt = true;
             }
+        }
+        if (replacesMismatchedPrebuilt) {
+            fullClassName += MISMATCHED_PREBUILT_SUFFIX;
         }
         if (pregeneratedClass != null) {
             return pregeneratedClass;
@@ -383,13 +417,21 @@ public class DexFactory {
         }
 
         if (bodies == DefaultMethodBodies.INVOKE_SUPER && !DefaultSuperCalls.verify(result)) {
-            return resolveClass(baseClassName, name, requestedClassName, methodOverrides, implementedInterfaces, isInterface, hasExplicitName);
+            return resolveClass(baseClassName, name, requestedClassName, methodOverrides, implementedInterfaces, isInterface, hasExplicitName, namedClass);
         }
 
         generatedClassNames.add(result.getName());
         classStorageService.storeClass(result.getName(), result);
         this.injectedDexClasses.put(originalFullClassName, result);
+        // Its instances resolve it by its own name, which no prebuilt class answers.
+        if (replacesMismatchedPrebuilt) {
+            this.injectedDexClasses.put(result.getName(), result);
+        }
         recordRuntimeGeneratedClass(requestedClassName, result, isInterface, generated ? "generated" : "cached");
+        if (warnRuntimeGeneratedClasses && com.tns.Runtime.isDebuggable()) {
+            boolean namedByScript = isNamedProxy && !replacesMismatchedPrebuilt;
+            warnRuntimeGeneratedClass(result, classToProxy, implementedInterfaces, isInterface, requestedClassName, !generated, namedByScript);
+        }
 
         return result;
     }
@@ -569,6 +611,72 @@ public class DexFactory {
         Log.w("JS", "The prebuilt class " + prebuiltClassName + " " + mismatch
                 + ", so the class is generated at runtime instead. Rebuild the app if its JavaScript"
                 + " changed since; otherwise, please report this with the class's source.");
+    }
+
+    // Why namedClass, found by the name the script gave extend(), cannot stand for its JS
+    // class, or null when it can. Unlike an anonymous class's, its members are not checked:
+    // a named class is found by its name alone wherever it was built from.
+    private String describeNamedPrebuiltMismatch(Class<?> namedClass, String baseClassName, String[] implementedInterfaces) throws InvalidClassException {
+        if (!baseClassName.isEmpty()) {
+            Class<?> base;
+            try {
+                base = Class.forName(getClassToProxyName(baseClassName), false, classLoader);
+            } catch (ClassNotFoundException e) {
+                // Generating the class reports it.
+                base = null;
+            }
+            if (base != null && base.isInterface() && !base.isAssignableFrom(namedClass)) {
+                return "does not implement " + base.getName() + ", which its JavaScript class implements";
+            }
+            if (base != null && !base.isInterface() && namedClass.getSuperclass() != base) {
+                Class<?> superclass = namedClass.getSuperclass();
+                return "extends " + (superclass == null ? "no class" : superclass.getName()) + ", not " + base.getName() + " as its JavaScript class does";
+            }
+        }
+        String missing = missingInterfaces(namedClass, implementedInterfaces);
+        if (missing != null) {
+            return "does not implement " + missing + ", which its JavaScript class lists";
+        }
+        return null;
+    }
+
+    private static void warnRuntimeGeneratedClass(Class<?> generatedClass, String classToProxy, String[] implementedInterfaces, boolean isInterface, String requestedName, boolean fromDexCache,
+                                                  boolean namedByScript) {
+        if (!warnedRuntimeGeneratedClasses.add(generatedClass.getName())) {
+            return;
+        }
+        StringBuilder message = new StringBuilder("The class ").append(generatedClass.getName())
+                .append(isInterface ? " (implements " : " (extends ").append(classToProxy);
+        if (hasImplementedInterfaces(implementedInterfaces)) {
+            message.append(isInterface ? ", " : "; implements ");
+            boolean first = true;
+            for (String implementedInterface : implementedInterfaces) {
+                if (implementedInterface == null || implementedInterface.isEmpty()) {
+                    continue;
+                }
+                if (!first) {
+                    message.append(", ");
+                }
+                message.append(implementedInterface);
+                first = false;
+            }
+        }
+        message.append(") was not prebuilt by the static binding generator, so it was generated at runtime");
+        if (fromDexCache) {
+            message.append(" (by an earlier run; its dex was reused)");
+        }
+        String callSite = com.tns.Runtime.getJsCallSiteNative();
+        if (callSite != null) {
+            message.append(". JavaScript call site: ").append(callSite);
+        } else {
+            // An anonymous class's requested name carries its call site's file, line and column.
+            message.append(". Requested as ").append(requestedName);
+        }
+        message.append('.');
+        if (namedByScript) {
+            message.append(" Android finds it by its name (manifest, Class.forName) only if the runtime could add its dex to the app's class loader.");
+        }
+        Log.w("JS", message.toString());
     }
 
     private static boolean hasImplementedInterfaces(String[] implementedInterfaces) {
