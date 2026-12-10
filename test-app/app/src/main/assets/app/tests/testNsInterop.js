@@ -3,10 +3,10 @@ var CAST_NAMES = ["long", "byte", "short", "char", "float", "double"];
 describe("ns:interop", function () {
     var nsInterop = require("ns:interop");
 
-    // Android has none of the cross-platform interop members iOS exports.
-    it("is an empty frozen namespace", function () {
+    // Android has only the native-subclass members of the cross-platform surface.
+    it("is a frozen namespace of the native-subclass members", function () {
         expect(Object.isFrozen(nsInterop)).toBe(true);
-        expect(Object.keys(nsInterop)).toEqual([]);
+        expect(Object.keys(nsInterop).sort()).toEqual(["NativeClass", "initializer"]);
     });
 
     it("is a singleton across require calls", function () {
@@ -121,6 +121,7 @@ describe("ns:interop/android", function () {
                 casts: true,
                 newArray: true,
                 escapeException: true,
+                nativeClass: true,
                 arrayLength: 4,
             });
             worker.terminate();
@@ -136,9 +137,10 @@ describe("ns:interop/android", function () {
 });
 
 describe("interop global", function () {
-    it("holds exactly ns:runtime's escapeException", function () {
-        expect(Object.keys(interop)).toEqual(["escapeException"]);
+    it("holds ns:runtime's escapeException and ns:interop's initializer", function () {
+        expect(Object.keys(interop)).toEqual(["escapeException", "initializer"]);
         expect(interop.escapeException).toBe(require("ns:runtime").escapeException);
+        expect(interop.initializer).toBe(require("ns:interop").initializer);
     });
 
     it("is an ordinary writable, enumerable, configurable global", function () {

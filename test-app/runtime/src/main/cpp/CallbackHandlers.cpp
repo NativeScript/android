@@ -318,7 +318,8 @@ jclass CallbackHandlers::ResolveClass(Isolate *isolate, const string &baseClassN
                                       const string &fullClassName,
                                       const Local<Object> &implementationObject, bool isInterface,
                                       const vector<string> *contentMemberNames,
-                                      bool hasExplicitName) {
+                                      bool hasExplicitName,
+                                      const vector<string> *interfaceNames) {
     JEnv env;
     jclass globalRefToGeneratedClass = env.CheckForClassInCache(fullClassName);
 
@@ -334,7 +335,9 @@ jclass CallbackHandlers::ResolveClass(Isolate *isolate, const string &baseClassN
                                        ? ToJavaStringArray(env, *contentMemberNames)
                                        : GetMethodOverrides(env, implementationObject);
 
-        jobjectArray implementedInterfaces = GetImplementedInterfaces(env, implementationObject);
+        jobjectArray implementedInterfaces = interfaceNames != nullptr
+                                             ? ToJavaStringArray(env, *interfaceNames)
+                                             : GetImplementedInterfaces(env, implementationObject);
 
         auto runtime = Runtime::GetRuntime(isolate);
 
@@ -875,6 +878,47 @@ CallbackHandlers::CollectContentMemberNames(Isolate *isolate, const Local<Object
     sort(memberNames.begin(), memberNames.end());
     memberNames.erase(unique(memberNames.begin(), memberNames.end()), memberNames.end());
     return memberNames;
+}
+
+vector<string>
+CallbackHandlers::CollectESClassMethodNames(Isolate *isolate, const Local<Object> &prototype) {
+    vector<string> methodNames;
+    auto context = GetCreationContextOrCurrent(isolate, prototype);
+    Local<Array> keys;
+    if (!prototype->GetOwnPropertyNames(context, SKIP_SYMBOLS, KeyConversionMode::kConvertToString)
+                 .ToLocal(&keys)) {
+        return methodNames;
+    }
+
+    auto valueName = String::NewFromUtf8Literal(isolate, "value");
+    for (uint32_t i = 0; i < keys->Length(); i++) {
+        Local<Value> key;
+        if (!keys->Get(context, i).ToLocal(&key) || !key->IsString()) {
+            continue;
+        }
+        string name = ArgConverter::ConvertToString(key.As<String>());
+        if (!IsContentMemberName(name)) {
+            continue;
+        }
+
+        // Reads the descriptor, not the property: a getter must not run here.
+        Local<Value> descriptor;
+        if (!prototype->GetOwnPropertyDescriptor(context, key.As<String>()).ToLocal(&descriptor) ||
+            !descriptor->IsObject()) {
+            continue;
+        }
+        Local<Value> value;
+        auto descriptorObject = descriptor.As<Object>();
+        if (!descriptorObject->HasOwnProperty(context, valueName).FromMaybe(false) ||
+            !descriptorObject->Get(context, valueName).ToLocal(&value) || !value->IsFunction()) {
+            continue;
+        }
+
+        methodNames.push_back(name);
+    }
+
+    sort(methodNames.begin(), methodNames.end());
+    return methodNames;
 }
 
 jobjectArray

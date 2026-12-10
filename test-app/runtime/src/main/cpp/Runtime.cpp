@@ -649,6 +649,11 @@ void Runtime::CreateJSInstanceNative(JNIEnv* _env, jobject obj,
   Local<Object> implementationObject;
 
   DEBUG_WRITE("createJSInstanceNative class %s", jniName.c_str());
+  if (MetadataNode::TryConstructESInstanceFromJava(isolate, jniName, javaObjectID,
+                                                   env.FindClass(jniName))) {
+    return;
+  }
+
   const Persistent<ObjectTemplate>* instanceTemplate = nullptr;
   DispatchOverrides* dispatchOverrides = nullptr;
   jsInstance = MetadataNode::CreateExtendedJSWrapper(

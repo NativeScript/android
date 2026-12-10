@@ -9,6 +9,8 @@ onmessage = function () {
         }),
         newArray: Array.create === android.newArray,
         escapeException: interop.escapeException === runtime.escapeException,
+        nativeClass: NativeClass === require("ns:interop").NativeClass &&
+            interop.initializer === require("ns:interop").initializer,
         arrayLength: android.newArray("int", 4).length,
     });
 };

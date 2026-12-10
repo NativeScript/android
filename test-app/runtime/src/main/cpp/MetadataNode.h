@@ -152,6 +152,25 @@ class MetadataNode {
          * with the static binding generator's ContentKey.
          */
         static std::string CreateContentKey(const std::string& baseClassName, std::vector<std::string> interfaceNames, std::vector<std::string> memberNames);
+
+        /*
+         * Native ES classes (MetadataNodeESClasses.cpp, NativeScript/rfcs#56): plain
+         * `class X extends <Java class>` declarations, registered with Java on first use.
+         */
+
+        // ns:interop's natives: `initializer`, `markNativeClass` and `registerNativeClass`.
+        static bool AddESClassBindings(v8::Local<v8::Context> context, v8::Local<v8::Object> binding);
+
+        /*
+         * Java created the instance javaObjectID of the class jniName: when that is an ES
+         * class, runs its JS constructor with [initializer.native] and links the instance
+         * super() returns to the Java object. False, with nothing done, for other classes.
+         */
+        static bool TryConstructESInstanceFromJava(v8::Isolate* isolate, const std::string& jniName,
+                                                   jint javaObjectID, jclass clazz);
+
+        // The file part of a class name derived from where a class is defined.
+        static std::string ExtendLocationFile(const std::string& scriptName);
     private:
         // Index i is bit i of an instance's mask.
         struct DefaultMethodNames {
@@ -289,6 +308,25 @@ class MetadataNode {
 
         static bool CheckClassHierarchy(JEnv& env, jclass currentClass, MetadataTreeNode* curentTreeNode, MetadataTreeNode* baseTreeNode);
 
+        struct ESClassData;
+        struct ESClassState;
+        struct PendingNativeInit;
+
+        static ESClassState* GetESClassState(v8::Isolate* isolate);
+        // The registration of ctor, made now if it has none; null when ctor does not
+        // extend a Java class or interface. Throws NativeScriptException.
+        static ESClassData* GetOrRegisterESClass(v8::Isolate* isolate, v8::Local<v8::Function> ctor);
+        static ESClassData* RegisterESClass(v8::Isolate* isolate, v8::Local<v8::Function> ctor);
+        /*
+         * Constructs the instance of an ES subclass whose super() reached a Java class's
+         * (or interface's, or extend()ed class's) constructor callback. False when
+         * info.NewTarget() is that constructor itself, or no ES class of a Java type.
+         */
+        static bool TryConstructESInstance(const v8::FunctionCallbackInfo<v8::Value>& info);
+        static void ESRegisterInstanceCallback(const v8::FunctionCallbackInfo<v8::Value>& info);
+        static void MarkNativeClassCallback(const v8::FunctionCallbackInfo<v8::Value>& info);
+        static void RegisterNativeClassCallback(const v8::FunctionCallbackInfo<v8::Value>& info);
+
         MetadataTreeNode* m_treeNode;
         std::string m_name;
         std::string m_implType;
@@ -423,6 +461,50 @@ class MetadataNode {
             std::string extendedName;
             MetadataNode* node;
             DispatchOverrides* dispatchOverrides = nullptr;
+            // extendedCtorFunction is an ES class, whose constructor runs for instances
+            // Java creates too.
+            bool isESClass = false;
+        };
+
+        struct ESClassData {
+            // Its implementationObject is the class's prototype.
+            ExtendedClassCallbackData* ext;
+            bool isInterface;
+        };
+
+        /*
+         * A construction Java started, alive while TryConstructESInstanceFromJava runs.
+         * The NativeInit it hands the constructor names it by serial, so one that
+         * escapes the constructor finds nothing to link once the construction is over.
+         */
+        struct PendingNativeInit {
+            uint32_t serial;
+            jint javaObjectID;
+            jclass clazz;
+            ESClassData* data;
+            v8::Global<v8::Function> newTarget;
+            v8::Global<v8::Value> prefilledArgs;
+            bool consumed = false;
+        };
+
+        struct ESClassState {
+            // On an ES class: External<ESClassData>.
+            v8::Global<v8::Private> classData;
+            // Own-only marks NativeClass sets on the class it decorates.
+            v8::Global<v8::Private> decorated;
+            v8::Global<v8::Private> javaName;
+            v8::Global<v8::Private> interfaces;
+            // On a NativeInit: the serial of its PendingNativeInit.
+            v8::Global<v8::Private> nativeInitSerial;
+            v8::Global<v8::Symbol> argsSymbol;
+            v8::Global<v8::Symbol> nativeSymbol;
+            v8::Global<v8::Object> initializer;
+            v8::Global<v8::Function> registerInstance;
+            // What registerInstance constructs, set only for the call into it.
+            void* currentConstruction = nullptr;
+            ESClassData* currentData = nullptr;
+            std::vector<PendingNativeInit*> pending;
+            uint32_t nextSerial = 1;
         };
 
         /*
@@ -453,6 +535,9 @@ class MetadataNode {
 
             // The array wrapper template for this runtime.
             v8::Persistent<v8::ObjectTemplate>* ArrayObjectTemplate = nullptr;
+
+            // Created on first use.
+            std::unique_ptr<ESClassState> ESClasses;
 
             /*
              * This runtime's constructor function per node. The nodes

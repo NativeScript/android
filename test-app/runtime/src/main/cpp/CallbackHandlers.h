@@ -63,7 +63,8 @@ namespace tns {
                                    const v8::Local<v8::Object> &implementationObject,
                                    bool isInterface,
                                    const std::vector<std::string> *contentMemberNames = nullptr,
-                                   bool hasExplicitName = false);
+                                   bool hasExplicitName = false,
+                                   const std::vector<std::string> *interfaceNames = nullptr);
 
         /*
          * The interface names the implementation object's `interfaces` array lists,
@@ -79,6 +80,14 @@ namespace tns {
          */
         static std::vector<std::string>
         CollectContentMemberNames(v8::Isolate *isolate, const v8::Local<v8::Object> &implementationObject);
+
+        /*
+         * The methods an ES class's prototype declares, sorted: its own function-valued
+         * data properties, which class syntax makes non-enumerable, under the names
+         * CollectContentMemberNames accepts.
+         */
+        static std::vector<std::string>
+        CollectESClassMethodNames(v8::Isolate *isolate, const v8::Local<v8::Object> &prototype);
 
         static std::string ResolveClassName(v8::Isolate *isolate, jclass &clazz);
 

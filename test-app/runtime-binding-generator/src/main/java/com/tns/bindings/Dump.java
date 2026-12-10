@@ -640,7 +640,9 @@ public class Dump {
             mv.visitMethodInsn(org.ow2.asmdex.Opcodes.INSN_INVOKE_DIRECT_RANGE, objectClass, "<init>", ctorSignature, args);
         }
 
-        if (!isApplicationClass(classTo)) {
+        // A generated base's constructor already initialized the instance, as the class Java
+        // created: a second initInstance would give the Java object a second JS instance.
+        if (!isApplicationClass(classTo) && !isBindingClass(classTo)) {
             generateInitializedBlock(mv, thisRegister, classSignature, tnsClassSignature);
         }
 
@@ -762,6 +764,18 @@ public class Dump {
         generateReturnFromObject(mv, method.getReturnType(), thisRegister, 1);
 
         mv.visitEnd();
+    }
+
+    // Whether clazz is a NativeScript binding: a class generated for a JS class.
+    private boolean isBindingClass(ClassDescriptor clazz) {
+        for (ClassDescriptor current = clazz; current != null; current = current.getSuperclass()) {
+            for (ClassDescriptor iface : current.getInterfaces()) {
+                if (iface.getName().equals("com.tns.NativeScriptRuntimeBound")) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private boolean isApplicationClass(ClassDescriptor clazz) {
