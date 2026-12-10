@@ -25,6 +25,7 @@
 #include "CallbackHandlers.h"
 #include "DispatchOverrides.h"
 #include "NativeScriptException.h"
+#include "NumericCasts.h"
 #include "Runtime.h"
 #include "V8GlobalHelpers.h"
 #include "V8StringConstants.h"
@@ -107,10 +108,6 @@ void ValidateJavaClassName(Isolate* isolate, const string& name, const string& c
     ValidateDottedExtendName(name);
 }
 
-const char* const kOptionsMessage =
-        " takes no arguments or a single options object; pass the Java constructor's arguments as "
-        "super({ [interop.initializer.args]: [...] }).";
-
 }  // namespace
 
 MetadataNode::ESClassState* MetadataNode::GetESClassState(Isolate* isolate) {
@@ -137,6 +134,7 @@ MetadataNode::ESClassState* MetadataNode::GetESClassState(Isolate* isolate) {
     initializer->CreateDataProperty(context, V8String(isolate, "native"), native).Check();
     initializer->SetIntegrityLevel(context, IntegrityLevel::kFrozen).Check();
     state->initializer.Reset(isolate, initializer);
+    state->objectPrototype.Reset(isolate, Object::New(isolate)->GetPrototype().As<Object>());
 
     auto registerInstance = FunctionTemplate::New(isolate, ESRegisterInstanceCallback, Local<Value>(),
                                                   Local<Signature>(), 0, ConstructorBehavior::kThrow)
@@ -461,10 +459,39 @@ Local<Object> NewESInstance(Isolate* isolate, Local<Context> context, const Loca
     return instance;
 }
 
-// A plain object: what super() takes. Arrays, functions and Java objects are not.
-bool IsOptionsObject(Local<Value> value) {
-    return value->IsObject() && !value->IsArray() && !value->IsFunction() &&
-           !ObjectManager::IsJsRuntimeObject(value.As<Object>());
+// An object literal (or one with a null prototype): the options object. Any other value
+// passed to a native class's constructor is a Java constructor argument, including the
+// plain objects long(), short() etc. and typed nulls mark.
+bool IsOptionsObject(Isolate* isolate, Local<Object> objectPrototype, Local<Value> value) {
+    if (!value->IsObject() || value->IsArray() || value->IsFunction() || value->IsProxy()) {
+        return false;
+    }
+    auto object = value.As<Object>();
+    auto prototype = object->GetPrototype();
+    if (!prototype->IsNull() && !prototype->StrictEquals(objectPrototype)) {
+        return false;
+    }
+    Local<Value> nullNode;
+    return !V8GetPrivateValue(isolate, object, V8StringConstants::GetNullNodePrivate(isolate), nullNode) &&
+           NumericCasts::GetCastType(isolate, object) == CastType::None;
+}
+
+// The Java constructor arguments an options object's [initializer.args] lists.
+vector<Local<Value>> SelectionArguments(Isolate* isolate, Local<Context> context, Local<Value> selection) {
+    if (!selection->IsArray()) {
+        throw TypeError(isolate, "[interop.initializer.args] must be an array of the Java constructor's "
+                                 "arguments, e.g. { [interop.initializer.args]: [context] }");
+    }
+    auto array = selection.As<Array>();
+    vector<Local<Value>> arguments;
+    for (uint32_t i = 0; i < array->Length(); i++) {
+        Local<Value> element;
+        if (!array->Get(context, i).ToLocal(&element)) {
+            throw NativeScriptException("Cannot read [interop.initializer.args]");
+        }
+        arguments.push_back(element);
+    }
+    return arguments;
 }
 
 // The construction ESRegisterInstanceCallback performs, which takes the Java
@@ -502,16 +529,21 @@ bool MetadataNode::TryConstructESInstance(const FunctionCallbackInfo<Value>& inf
 
     string displayName = ClassDisplayName(isolate, newTarget);
 
+    // One options object, or the Java constructor's arguments themselves: `super(context)`
+    // means `super({ [initializer.args]: [context] })`.
     Local<Object> options;
-    if (info.Length() > 0 && !(info.Length() == 1 && info[0]->IsUndefined())) {
-        if (info.Length() > 1 || !IsOptionsObject(info[0])) {
-            throw TypeError(isolate, "super(...) in " + displayName + kOptionsMessage);
-        }
-        options = info[0].As<Object>();
-    }
-
     Local<Value> selection = Undefined(isolate);
     Local<Value> nativeInit = Undefined(isolate);
+    if (info.Length() == 1 && IsOptionsObject(isolate, state->objectPrototype.Get(isolate), info[0])) {
+        options = info[0].As<Object>();
+    } else if (info.Length() > 0 && !(info.Length() == 1 && info[0]->IsUndefined())) {
+        auto positional = Array::New(isolate, info.Length());
+        for (int i = 0; i < info.Length(); i++) {
+            positional->Set(context, i, info[i]).Check();
+        }
+        selection = positional;
+    }
+
     if (!options.IsEmpty()) {
         TryCatch tc(isolate);
         if (!options->Get(context, state->argsSymbol.Get(isolate)).ToLocal(&selection) ||
@@ -554,7 +586,8 @@ bool MetadataNode::TryConstructESInstance(const FunctionCallbackInfo<Value>& inf
         if (hasSelection && !selection->StrictEquals(pending->prefilledArgs.Get(isolate))) {
             throw TypeError(isolate, "super(...) in " + displayName + " cannot choose another Java constructor: "
                                      "Java created this instance and has already run its constructor. "
-                                     "Pass the options the constructor received on to super().");
+                                     "Pass the options the constructor received on to super(), or call "
+                                     "super() with no arguments.");
         }
         pending->consumed = true;
 
@@ -571,21 +604,11 @@ bool MetadataNode::TryConstructESInstance(const FunctionCallbackInfo<Value>& inf
 
     vector<Local<Value>> arguments;
     if (hasSelection) {
-        if (!selection->IsArray() || data->isInterface) {
-            throw TypeError(isolate, data->isInterface
-                                     ? "super(...) in " + displayName + " takes no [interop.initializer.args]: an "
-                                                                        "interface has no constructor"
-                                     : "[interop.initializer.args] must be an array of the Java constructor's "
-                                       "arguments, e.g. super({ [interop.initializer.args]: [context] })");
+        if (data->isInterface) {
+            throw TypeError(isolate, "super(...) in " + displayName + " takes no constructor arguments: an "
+                                     "interface has no constructor");
         }
-        auto array = selection.As<Array>();
-        for (uint32_t i = 0; i < array->Length(); i++) {
-            Local<Value> element;
-            if (!array->Get(context, i).ToLocal(&element)) {
-                return true;
-            }
-            arguments.push_back(element);
-        }
+        arguments = SelectionArguments(isolate, context, selection);
     }
 
     auto instance = NewESInstance(isolate, context, instanceTemplate, prototype);
@@ -610,6 +633,45 @@ bool MetadataNode::TryConstructESInstance(const FunctionCallbackInfo<Value>& inf
     }
 
     info.GetReturnValue().Set(instance);
+    return true;
+}
+
+bool MetadataNode::TryConstructFromOptions(const FunctionCallbackInfo<Value>& info) {
+    if (info.Length() != 1 || !info[0]->IsObject() || !info.IsConstructCall() || !info.NewTarget()->IsFunction()) {
+        return false;
+    }
+    auto isolate = info.GetIsolate();
+    auto context = isolate->GetCurrentContext();
+    auto state = GetESClassState(isolate);
+    if (!IsOptionsObject(isolate, state->objectPrototype.Get(isolate), info[0])) {
+        return false;
+    }
+    auto options = info[0].As<Object>();
+    Local<Value> selection;
+    Local<Value> nativeInit;
+    {
+        TryCatch tc(isolate);
+        if (!options->Get(context, state->argsSymbol.Get(isolate)).ToLocal(&selection) ||
+            !options->Get(context, state->nativeSymbol.Get(isolate)).ToLocal(&nativeInit)) {
+            throw NativeScriptException(tc, "Cannot read the constructor options");
+        }
+    }
+    if (!nativeInit->IsUndefined()) {
+        throw TypeError(isolate, "[interop.initializer.native] belongs to the construction Java started; it "
+                                 "cannot be passed on to another one.");
+    }
+    // Without [initializer.args] the object is left to the Java call, which rejects a
+    // JS object as an argument.
+    if (selection->IsUndefined()) {
+        return false;
+    }
+    auto arguments = SelectionArguments(isolate, context, selection);
+    Local<Object> instance;
+    if (info.NewTarget().As<Function>()
+                ->NewInstance(context, static_cast<int>(arguments.size()), arguments.empty() ? nullptr : arguments.data())
+                .ToLocal(&instance)) {
+        info.GetReturnValue().Set(instance);
+    }
     return true;
 }
 

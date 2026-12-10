@@ -323,6 +323,8 @@ class MetadataNode {
          * info.NewTarget() is that constructor itself, or no ES class of a Java type.
          */
         static bool TryConstructESInstance(const v8::FunctionCallbackInfo<v8::Value>& info);
+        // `new JavaClass({ [initializer.args]: [...] })`: constructs it from the listed arguments.
+        static bool TryConstructFromOptions(const v8::FunctionCallbackInfo<v8::Value>& info);
         static void ESRegisterInstanceCallback(const v8::FunctionCallbackInfo<v8::Value>& info);
         static void MarkNativeClassCallback(const v8::FunctionCallbackInfo<v8::Value>& info);
         static void RegisterNativeClassCallback(const v8::FunctionCallbackInfo<v8::Value>& info);
@@ -499,6 +501,7 @@ class MetadataNode {
             v8::Global<v8::Symbol> argsSymbol;
             v8::Global<v8::Symbol> nativeSymbol;
             v8::Global<v8::Object> initializer;
+            v8::Global<v8::Object> objectPrototype;
             v8::Global<v8::Function> registerInstance;
             // What registerInstance constructs, set only for the call into it.
             void* currentConstruction = nullptr;

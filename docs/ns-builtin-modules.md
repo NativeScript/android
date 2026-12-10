@@ -386,16 +386,25 @@ iOS exports here (`Pointer`, `Reference`, `sizeof`, …).
 An ES class extending a Java class or interface (`class MyView extends
 android.view.View {}`) is a native subclass (NativeScript/rfcs#56). Every one
 must be decorated with `NativeClass`; the runtime still registers an
-undecorated one, with a warning naming it. Its constructor runs for every
-instance, including the ones Java creates, and takes one options object:
+undecorated one, with a warning naming it.
+
+A class without a constructor of its own is created as its Java class is:
+`new MyView(context)` runs the Java constructor those arguments resolve to.
+`super(context, attrs)` in a constructor does the same.
+
+A constructor runs for every instance, including the ones Java creates, so one
+that needs to know which it is takes an options object, which is any object
+literal (`long(...)` and the other casts are arguments, not options):
 
 - `[initializer.args]` picks the Java constructor by its arguments, an array
-  resolved like any Java call's: `super({ [initializer.args]: [context, attrs] })`.
-  Without it the constructor with no parameters runs.
-- `[initializer.native]` is present when Java started the construction. It
-  holds a frozen `{ signature, args }`. Java has already run its constructor
-  then, so passing a new `[initializer.args]` to `super()` throws; pass the
-  options the constructor received on.
+  resolved like any Java call's: `super({ [initializer.args]: [context, attrs] })`
+  is `super(context, attrs)`. Without it the constructor with no parameters runs.
+  A Java class takes the same object: `new android.view.View({ [initializer.args]: [context] })`.
+- `[initializer.native]` is present when Java started the construction, and the
+  options then hold nothing else. It is a frozen `{ signature, args }`. Java has
+  already run its constructor, so `super()` and `super(options)` attach to that
+  instance, and any other arguments throw. A constructor that only passes its
+  argument on to `super()` works for both.
 
 ```ts
 import { NativeClass } from "ns:interop";

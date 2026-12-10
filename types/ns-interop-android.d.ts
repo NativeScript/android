@@ -47,6 +47,34 @@ declare module "ns:interop" {
     readonly signature?: string | null;
   }
 
+  // `initializer` comes from the iOS package's declarations of this module. Without
+  // them, these stand in, so a program with only the Android typings still compiles.
+  const fallbackArgs: unique symbol;
+  const fallbackNative: unique symbol;
+  type InitializerKeys = typeof import("ns:interop") extends {
+    readonly initializer: { readonly args: infer Args; readonly native: infer Native };
+  }
+    ? { args: Args; native: Native }
+    : { args: typeof fallbackArgs; native: typeof fallbackNative };
+  const initializerArgs: InitializerKeys["args"];
+  const initializerNative: InitializerKeys["native"];
+
+  global {
+    namespace androidNative {
+      /**
+       * The options object of a Java class's constructor, which the generated
+       * Android typings declare for every class: `A` unions its constructors'
+       * parameter lists. `new X({ [initializer.args]: [context] })` is
+       * `new X(context)`; a native subclass's constructor receives
+       * `[initializer.native]` when Java created the instance.
+       */
+      interface ClassOptions<A> {
+        readonly [initializerArgs]?: A;
+        readonly [initializerNative]?: NativeInit;
+      }
+    }
+  }
+
   // Only what is marked `export` above is exported.
   export {};
 }

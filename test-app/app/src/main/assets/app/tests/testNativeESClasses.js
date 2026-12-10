@@ -118,13 +118,57 @@ describe("NativeClass ES classes", function () {
             expect(String(list.get(1))).toBe("<java>");
         });
 
-        it("rejects anything other than a single options object", function () {
+        it("takes the Java constructor's arguments positionally, as the Java class does", function () {
             var List = NativeClass()(class extends java.util.ArrayList {});
-            var expected = "takes no arguments or a single options object";
-            expect(messageOf(function () { new List(7); })).toContain(expected);
-            expect(messageOf(function () { new List({}, {}); })).toContain(expected);
-            expect(messageOf(function () { new List(new java.lang.Object()); })).toContain(expected);
-            expect(messageOf(function () { new List({ [ARGS]: 5 }); })).not.toBeNull();
+            expect(new List(7).size()).toBe(0);
+
+            var source = new java.util.ArrayList();
+            source.add("a");
+            var copied = new List(source);
+            expect(copied.size()).toBe(1);
+            expect(copied instanceof List).toBe(true);
+
+            var Random = NativeClass()(class extends java.util.Random {});
+            expect(new Random(long(42)).nextInt()).toBe(new java.util.Random(long(42)).nextInt());
+
+            expect(messageOf(function () { new List({}, {}); })).not.toBeNull();
+            expect(messageOf(function () { new List({ [ARGS]: 5 }); })).toContain("must be an array");
+        });
+
+        it("forwards positional arguments through an explicit constructor's super()", function () {
+            var List = NativeClass()(class extends java.util.ArrayList {
+                constructor(source) {
+                    super(source);
+                    this.add("ctor");
+                }
+            });
+            var source = new java.util.ArrayList();
+            source.add("a");
+            expect(new List(source).size()).toBe(2);
+        });
+
+        it("rejects constructor arguments for an interface, positional or in the options", function () {
+            var Task = NativeClass()(class extends java.lang.Runnable {
+                run() {}
+            });
+            expect(messageOf(function () { new Task(1); })).toContain("an interface has no constructor");
+            expect(messageOf(function () { new Task({ [ARGS]: [1] }); })).toContain("an interface has no constructor");
+        });
+    });
+
+    describe("options on a Java class", function () {
+        it("constructs a Java class from [initializer.args]", function () {
+            var source = new java.util.ArrayList();
+            source.add("a");
+            var copied = new java.util.ArrayList({ [ARGS]: [source] });
+            expect(copied.size()).toBe(1);
+            expect(copied instanceof java.util.ArrayList).toBe(true);
+            expect(messageOf(function () { new java.util.ArrayList({}); })).not.toBeNull();
+        });
+
+        it("rejects a [native] passed to a Java class", function () {
+            expect(messageOf(function () { new java.util.ArrayList({ [NATIVE]: {} }); }))
+                .toContain("belongs to the construction Java started");
         });
     });
 
@@ -260,13 +304,6 @@ describe("NativeClass ES classes", function () {
             expect(calls).toBe(1);
         });
 
-        it("rejects constructor arguments for an interface", function () {
-            var Task = NativeClass()(class extends java.lang.Runnable {
-                run() {}
-            });
-            expect(messageOf(function () { new Task({ [ARGS]: [1] }); })).not.toBeNull();
-        });
-
         it("adds android.interfaces to a class", function () {
             var ran = false;
             var RunnableList = NativeClass({ android: { interfaces: [java.lang.Runnable] } })(
@@ -381,6 +418,33 @@ describe("NativeClass ES classes", function () {
             List.class.newInstance();
             expect(caught).toBeDefined();
             expect(String(caught.message)).toContain("cannot choose another Java constructor");
+        });
+
+        it("refuses positional arguments once Java has run a constructor", function () {
+            var caught;
+            var List = NativeClass()(class extends java.util.ArrayList {
+                constructor(options) {
+                    try {
+                        super(10);
+                    } catch (e) {
+                        caught = e;
+                        super(options);
+                    }
+                }
+            });
+            List.class.newInstance();
+            expect(String(caught && caught.message)).toContain("cannot choose another Java constructor");
+        });
+
+        it("binds a constructor that only forwards its argument, as a positional one would be", function () {
+            var List = NativeClass()(class extends java.util.ArrayList {
+                constructor(source) {
+                    super(source);
+                    this.add("ctor");
+                }
+            });
+            var instance = List.class.newInstance();
+            expect(instance.size()).toBe(1);
         });
 
         it("refuses a [native] passed on to a different construction", function () {

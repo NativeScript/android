@@ -1716,7 +1716,7 @@ void MetadataNode::ClassConstructorCallback(const v8::FunctionCallbackInfo<v8::V
     try {
         SET_PROFILER_FRAME();
 
-        if (TryConstructESInstance(info)) {
+        if (TryConstructESInstance(info) || TryConstructFromOptions(info)) {
             return;
         }
 
