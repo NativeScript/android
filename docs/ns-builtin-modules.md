@@ -400,7 +400,9 @@ arguments:
 
 - `[initializer.native]` is present when Java started the construction, and the
   options then hold nothing else besides `[initializer.args]`, the arguments
-  Java constructed with. It is a frozen `{ signature, args }`. Java has already
+  Java constructed with; a constructor typed `Args<T>` sees that key as
+  `undefined`, so one that reads them declares their types as `Args<T, I>`.
+  `[initializer.native]` is a frozen `{ signature, args }`. Java has already
   run its constructor, so `super(...)` attaches to that instance whatever it is
   given; arguments other than Java's are ignored, with a warning once per class.
 - When JS starts the construction, `super(...)` takes the Java constructor's
