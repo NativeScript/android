@@ -151,5 +151,10 @@ describe("Named prebuilt classes", function () {
         expect(String(callFromJava(instance, "call"))).toBe("named interface mismatch");
         expect(requestedAs(loaded)).toBe(className);
         expect(LogcatUtil.countJsWarnings("The prebuilt class " + className + " ", "does not implement java.util.concurrent.Callable")).toBe(1);
+
+        // Not a Callable, the prebuilt class cannot take the JavaScript implementation.
+        expect(function () {
+            prebuiltClass(className).newInstance();
+        }).toThrowError(/Failed to create JavaScript extend wrapper for class/);
     });
 });

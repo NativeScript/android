@@ -1014,6 +1014,11 @@ public class Runtime {
         return javaClass;
     }
 
+    @RuntimeCallable
+    private static boolean hasCompatiblePrebuiltClass(Class<?> resolvedClass) {
+        return DexFactory.hasCompatiblePrebuilt(resolvedClass.getName());
+    }
+
     private long getUsedMemory() {
         long usedMemory = dalvikRuntime.totalMemory() - dalvikRuntime.freeMemory();
         return usedMemory;

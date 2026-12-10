@@ -613,9 +613,9 @@ var es5_visitors = (function() {
                 }
             }
 
-            // The runtime looks an anonymous class up by its call site alone, so its prebuilt
-            // class has to list every member.
-            if (methodsAndInterfaces[3] && !isCorrectExtendClassName) {
+            // A prebuilt class has to list every member: the runtime checks only an anonymous
+            // class's against the script, and Java calls the inherited method for a missing one.
+            if (methodsAndInterfaces[3]) {
                 _skipIncompleteClass(config, "a spread or computed member", extendClass.slice().reverse().join("."), path.node.property.loc.start, !!nsBase || _isGlobalChain(o, path.scope));
                 return;
             }

@@ -11,6 +11,9 @@
 var types = require("@babel/types");
 
 var MAX_DEPTH = 64;
+// The depth limit alone does not bound the work: a value cut off by it is not cached, so
+// expressions that read a binding twice (`a || a`) re-evaluate it exponentially often.
+var MAX_WORK = 10000;
 var NS_NATIVE = "ns:native";
 var FUNCTION_NAMES = ["namespace", "resolve", "tryResolve"];
 var JAVA_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -97,6 +100,8 @@ function create(options) {
     var cache = new WeakMap();
     var computing = new WeakSet();
     var truncations = 0;
+    var work = 0;
+    var WORK_EXHAUSTED = {};
 
     function staticString(node, scope) {
         if (types.isStringLiteral(node)) {
@@ -468,6 +473,9 @@ function create(options) {
             truncations++;
             return null;
         }
+        if (++work > MAX_WORK) {
+            throw WORK_EXHAUSTED;
+        }
         if (types.isIdentifier(node)) {
             var binding = scope && scope.getBinding(node.name);
             if (!binding) {
@@ -540,20 +548,22 @@ function create(options) {
     }
 
     // Whatever the evaluator cannot handle binds nothing at that site; it must never cost the
-    // file its other bindings.
-    function failClosed(fn) {
+    // file its other bindings. An expression too costly to evaluate may still be an ns:native
+    // value, so it gets no global chain either.
+    function failClosed(fn, exhausted) {
         return function () {
+            work = 0;
             try {
                 return fn.apply(null, arguments);
             } catch (e) {
-                return null;
+                return e === WORK_EXHAUSTED ? exhausted : null;
             }
         };
     }
 
     return {
-        evaluate: failClosed(evaluate),
-        javaType: failClosed(javaType),
+        evaluate: failClosed(evaluate, unresolved("the expression is too costly to evaluate")),
+        javaType: failClosed(javaType, { status: "unresolved" }),
     };
 }
 

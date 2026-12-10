@@ -131,6 +131,15 @@ describe("parser/js_parser tests", function () {
             chain.push("a10000.go();", "exports.ok = android.view.View.extend({ deepChainStillBound: function () { } });");
             fs.writeFileSync(path.join(appDir, "generated_deep_chain.js"), chain.join("\n") + "\n");
 
+            // Reads each binding twice: without a bound on its work the evaluator would take 2^40 steps.
+            const branching = ["// ns:native", "var b0 = require(\"./x\");"];
+            for (let i = 1; i <= 40; i++) {
+                branching.push("var b" + i + " = b" + (i - 1) + " || b" + (i - 1) + ";");
+            }
+            branching.push("b40.View.extend({ branchingChainNotBound: function () { } });",
+                "exports.ok = android.view.View.extend({ branchingChainStillBound: function () { } });");
+            fs.writeFileSync(path.join(appDir, "generated_branching_chain.js"), branching.join("\n") + "\n");
+
             clearOutput();
             try {
                 fs.unlinkSync(sbgWarningsFile);
@@ -227,11 +236,15 @@ describe("parser/js_parser tests", function () {
                 ["sites.js", "reportedGlobalSpread", "the class extending android.view.View is generated at runtime instead of prebuilt: it has a spread or computed member"],
                 ["sites.js", "reportedGlobalFinal", "android.widget.FinalWidget is final", "sites"],
                 ["sites.js", "ReportedGlobalClassSyntax", "class ReportedGlobalClassSyntax extends android.view.View with class syntax"],
+                ["sites.js", "reportedNamedSpread", "the class extending android.view.View is generated at runtime instead of prebuilt: it has a spread or computed member"],
+                ["sites.js", "reportedGlobalNamedSpread", "the class extending android.view.View is generated at runtime instead of prebuilt: it has a spread or computed member"],
             ];
             for (const [file, text, reason, rowFile] of expectations) {
                 expect(warningsAt(file, text, rowFile).filter(warning => warning.indexOf(reason) > -1).length).withContext(text).toBe(1);
             }
             expect(warnings.length).withContext(warnings.join("\n")).toBe(expectations.length);
+            expect(rows.filter(row => /reported(Global)?NamedSpread/.test(row[5]))).toEqual([]);
+            expect(rowWithMethod("boundNamed")[0]).toBe("android.view.View");
         });
 
         it("binds the other sites of a file with malformed ns:native sites", function () {
@@ -248,6 +261,8 @@ describe("parser/js_parser tests", function () {
 
         it("keeps a file's other bindings whatever the evaluator meets in it", function () {
             expect(rowWithMethod("deepChainStillBound")[0]).toBe("android.view.View");
+            expect(rowWithMethod("branchingChainStillBound")[0]).toBe("android.view.View");
+            expect(rows.filter(row => row[5].indexOf("branchingChainNotBound") > -1)).toEqual([]);
         });
     });
 

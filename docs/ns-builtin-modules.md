@@ -514,7 +514,17 @@ prebuilds, as far as it can tell from the bundle alone, the class of a
 `new Interface({...})`, the same way whether the type is a global
 (`android.view.View`) or reached through `ns:native`. Any class it does not
 prebuild, the runtime generates when the app first uses it, so what the
-generator misses costs startup time, not behavior:
+generator misses mostly costs startup time, with these exceptions:
+
+- A final class, or one without a constructor a subclass can call, cannot be
+  extended at runtime either: such an extend needs a change to the code.
+- A generated class exists only once the script has run, so Android cannot
+  create it before that, as it does an activity or another component the
+  manifest names. If the runtime cannot add the class to the app's class
+  loader, it loads it through a class loader of its own: JavaScript can use
+  it, but `Class.forName` with the app's class loader cannot find it.
+
+What the generator reads:
 
 - It reads specifiers that are static: a string literal, a template literal
   without substitutions, or a `const` declared in the same file with one, for
@@ -543,18 +553,26 @@ The runtime checks a prebuilt class against the JavaScript class before using
 it: an anonymous class must have the base, the interfaces and the members the
 script gives it, and a named one (`.extend("a.b.C", {...})`, `@JavaProxy`) the
 base class and interfaces. When they differ it logs a warning and generates
-the class instead.
+the class instead. A named class generated this way is named `a.b.C_runtime`:
+the APK's `a.b.C` still answers every Java lookup of `a.b.C`, so Android keeps
+creating that class for a component the manifest names. Such an instance gets
+the JavaScript implementation only when the prebuilt class extends the
+script's base class (or a subclass of it) and implements every interface the
+script lists; otherwise creating it fails.
 
 The build warns only where the generator found the base class on its classpath
 and still cannot prebuild the class: an implementation with a spread or
-computed member, class syntax without `@NativeClass`, a final class or one
-without a constructor it can extend, and overrides it cannot generate. The
-Gradle build shows these as `runSbg: Warning: ...` lines, even with `--quiet`.
+computed member (named or not), class syntax without `@NativeClass`, a final
+class or one without a constructor it can extend, and overrides it cannot
+generate. The Gradle build shows these as `runSbg: Warning: ...` lines, even
+with `--quiet`.
 
 To see every class the runtime generates because none was prebuilt, set
 `"android": { "warnRuntimeGeneratedClasses": true }` in the app's
 `package.json`. A debug build then logs a warning for each such class, once,
-naming it, its base class and interfaces, and the call site. It is off by
+naming it, its base class and interfaces, and the call site. An interface
+implemented with `java.lang.reflect.Proxy` (the `interfaceProxies` option)
+gets no warning: no class is generated for it. The option is off by
 default because an app served from a development server (HMR) has no prebuilt
 classes at all; release builds never log it.
 

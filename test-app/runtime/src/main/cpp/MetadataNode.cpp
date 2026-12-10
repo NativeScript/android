@@ -2423,10 +2423,13 @@ void MetadataNode::ExtendMethodCallback(const v8::FunctionCallbackInfo<v8::Value
         }
         // A named extend whose prebuilt class does not match gets a generated class of another
         // name, but Android still creates instances of the prebuilt class by the script's name.
+        // Those take the JavaScript implementation only when they are receivers of every method
+        // it calls on the base class; others stay without one.
         if (hasDot) {
             string requestedName = Util::ConvertFromCanonicalToJniName(fullClassName);
             if (requestedName != fullExtendedName &&
-                cache->ExtendedCtorFuncCache.find(requestedName) == cache->ExtendedCtorFuncCache.end()) {
+                cache->ExtendedCtorFuncCache.find(requestedName) == cache->ExtendedCtorFuncCache.end() &&
+                CallbackHandlers::HasCompatiblePrebuiltClass(clazz)) {
                 ExtendedClassCacheData requestedData(extendFunc, extendFuncTemplate->InstanceTemplate(), fullExtendedName, node);
                 requestedData.dispatchOverrides = extendedClassCallbackData->dispatchOverrides;
                 cache->ExtendedCtorFuncCache.emplace(requestedName, requestedData);

@@ -73,6 +73,9 @@ public class DexFactory {
     // Process-wide: injection puts a generated class in the app's class loader, where every
     // runtime's lookup of a prebuilt class by that name then finds it.
     private static final Set<String> generatedClassNames = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    // Generated in place of a named prebuilt class whose instances can take their JavaScript
+    // implementation. Process-wide, like generatedClassNames.
+    private static final Set<String> classesWithCompatiblePrebuilt = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     // Process-wide, like the native class cache that hands a resolved class to every runtime.
     private static final ConcurrentHashMap<Class<?>, Constructor<?>> interfaceProxyConstructors = new ConcurrentHashMap<Class<?>, Constructor<?>>();
 
@@ -250,15 +253,17 @@ public class DexFactory {
         }
         // A class the runtime generated was built from the script's own definition.
         boolean replacesMismatchedPrebuilt = false;
+        boolean mismatchedPrebuiltIsCompatible = false;
         if (pregeneratedClass != null && hasExplicitName && !generatedClassNames.contains(pregeneratedClass.getName())) {
             String mismatch = describeNamedPrebuiltMismatch(pregeneratedClass, baseClassName, implementedInterfaces);
             if (mismatch != null) {
                 warnPrebuiltClassMismatch(pregeneratedClass.getName(), mismatch);
-                pregeneratedClass = null;
                 // The interface's shared class stands in for a mismatched one under its own name.
                 if (!usesSharedInterfaceClass) {
                     replacesMismatchedPrebuilt = true;
+                    mismatchedPrebuiltIsCompatible = isCompatibleNamedPrebuilt(pregeneratedClass, baseClassName, implementedInterfaces);
                 }
+                pregeneratedClass = null;
             }
         }
         if (pregeneratedClass == null && usesSharedInterfaceClass) {
@@ -426,6 +431,9 @@ public class DexFactory {
         // Its instances resolve it by its own name, which no prebuilt class answers.
         if (replacesMismatchedPrebuilt) {
             this.injectedDexClasses.put(result.getName(), result);
+            if (mismatchedPrebuiltIsCompatible) {
+                classesWithCompatiblePrebuilt.add(result.getName());
+            }
         }
         recordRuntimeGeneratedClass(requestedClassName, result, isInterface, generated ? "generated" : "cached");
         if (warnRuntimeGeneratedClasses && com.tns.Runtime.isDebuggable()) {
@@ -638,6 +646,29 @@ public class DexFactory {
             return "does not implement " + missing + ", which its JavaScript class lists";
         }
         return null;
+    }
+
+    // Whether instances of namedClass can take the JavaScript implementation of the class
+    // generated in its place: they must be receivers of every method that class inherits.
+    private boolean isCompatibleNamedPrebuilt(Class<?> namedClass, String baseClassName, String[] implementedInterfaces) {
+        if (!baseClassName.isEmpty()) {
+            try {
+                if (!Class.forName(getClassToProxyName(baseClassName), false, classLoader).isAssignableFrom(namedClass)) {
+                    return false;
+                }
+            } catch (ClassNotFoundException | InvalidClassException e) {
+                return false;
+            }
+        }
+        return missingInterfaces(namedClass, implementedInterfaces) == null;
+    }
+
+    /**
+     * Whether the named prebuilt class this class was generated in place of can take its
+     * JavaScript implementation, so that instances Android creates of it reach JavaScript.
+     */
+    static boolean hasCompatiblePrebuilt(String generatedClassName) {
+        return classesWithCompatiblePrebuilt.contains(generatedClassName);
     }
 
     private static void warnRuntimeGeneratedClass(Class<?> generatedClass, String classToProxy, String[] implementedInterfaces, boolean isInterface, String requestedName, boolean fromDexCache,

@@ -11,6 +11,9 @@ exports.classSyntax = class ReportedClassSyntax extends nsNative.namespace("ns:n
 exports.globalSpread = android.view.View.extend({ ...spread, reportedGlobalSpread: function () { } });
 exports.globalFinal = android.widget.FinalWidget.extend({ reportedGlobalFinal: function () { } });
 exports.globalClassSyntax = class ReportedGlobalClassSyntax extends android.view.View { };
+exports.namedSpread = nsNative.namespace("ns:native/android/android.view").View.extend("org.example.ReportedNamedSpread", { ...spread, reportedNamedSpread: function () { } });
+exports.globalNamedSpread = android.view.View.extend("org.example.ReportedGlobalNamedSpread", { ...spread, reportedGlobalNamedSpread: function () { } });
+exports.named = nsNative.namespace("ns:native/android/android.view").View.extend("org.example.BoundNamed", { boundNamed: function () { } });
 
 // Types it cannot name, or that are not on its classpath: the runtime's to report.
 exports.varSpecifier = nsNative.namespace(VAR_SPECIFIER).View.extend({ silentVarSpecifier: function () { } });
