@@ -377,9 +377,62 @@ finding native symbols. It exists on every platform with whatever members that
 platform supports, so a feature check (`"Pointer" in interop`) is how portable
 code asks; a member a platform lacks is absent, never present-but-throwing.
 
-On Android the namespace is **empty**: Android has none of the native-memory
-members iOS exports here (`Pointer`, `Reference`, `sizeof`, …). It is still a
-frozen module, so `import * as interop from "ns:interop"` resolves everywhere.
+On Android the namespace holds the native-subclass contract every platform
+shares, `NativeClass` and `initializer`, and none of the native-memory members
+iOS exports here (`Pointer`, `Reference`, `sizeof`, …).
+
+#### Native classes
+
+An ES class extending a Java class or interface (`class MyView extends
+android.view.View {}`) is a native subclass (NativeScript/rfcs#56). Every one
+must be decorated with `NativeClass`; the runtime still registers an
+undecorated one, with a warning naming it. Its constructor runs for every
+instance, including the ones Java creates, and takes one options object:
+
+- `[initializer.args]` picks the Java constructor by its arguments, an array
+  resolved like any Java call's: `super({ [initializer.args]: [context, attrs] })`.
+  Without it the constructor with no parameters runs.
+- `[initializer.native]` is present when Java started the construction. It
+  holds a frozen `{ signature, args }`. Java has already run its constructor
+  then, so passing a new `[initializer.args]` to `super()` throws; pass the
+  options the constructor received on.
+
+```ts
+import { NativeClass } from "ns:interop";
+
+@NativeClass({ name: "org.example.MainActivity" })
+class MainActivity extends androidx.appcompat.app.AppCompatActivity {
+  onCreate(savedInstanceState: android.os.Bundle) {
+    super.onCreate(savedInstanceState);
+  }
+}
+
+@NativeClass({ android: { interfaces: [android.view.View.OnClickListener] } })
+class Listener extends java.lang.Object {
+  onClick(view: android.view.View) {}
+}
+```
+
+Options:
+
+| option | Android |
+|---|---|
+| `name` | The Java class's fully qualified name. Set it for a class Java creates by name: an activity or service the manifest lists, a fragment Android restores. Without it the runtime names the class after where it is defined. |
+| `android.interfaces` | Java interfaces the class implements besides what it extends. Deprecated, but still read when this option is absent, with a warning: a `static interfaces` array, and the prototype `interfaces` that `@Interfaces` sets. With this option set, those are ignored, also with a warning. |
+| `eager` | Registers the class when it is defined rather than on first use. |
+| `id` | Reserved for tooling; checked to be a string. |
+
+The Java class of an ES class that extends another ES class extends that
+class's Java class. A class may not define `init`, the constructor hook
+`extend()` classes use.
+
+The static binding generator prebuilds a decorated class into the APK when it
+can read it from the compiled script: the base a Java type it can name, the
+options literals, the methods plainly named. It warns about each native
+subclass it does not prebuild and why; the runtime generates those classes
+when they are first used, which a class Java creates by name before any script
+runs cannot wait for. Classes extending another ES class are always generated
+at runtime.
 
 ### `ns:interop/android`
 
@@ -414,8 +467,10 @@ exports** — the very same function objects, per realm:
 
 The global `interop` object, the cast globals and `Array.create` are ordinary
 writable, enumerable, configurable data properties. On Android the global
-`interop` has exactly one member, `escapeException`; it is a plain object, not
-the `ns:interop` namespace. New code should import from the modules.
+`interop` has two members, `escapeException` and `ns:interop`'s
+`initializer`; it is a plain object, not the `ns:interop` namespace. The global
+`NativeClass` is `ns:interop`'s, non-enumerable. New code should import from
+the modules.
 
 ### `ns:native`
 
