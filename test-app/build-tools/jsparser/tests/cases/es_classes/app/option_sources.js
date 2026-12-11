@@ -32,3 +32,58 @@ var SharedOptions = NativeClass(sharedOptions)(class extends android.view.View {
 var SharedAndroid = NativeClass({ name: "com.example.SharedAndroid", android: sharedAndroid })(class extends android.view.View {
     sharedAndroidDraw() { }
 });
+class EagerAfter extends android.view.View {
+    eagerAfterDraw() { }
+}
+NativeClass({ name: "com.example.EagerAfter", eager: true })(EagerAfter);
+EagerAfter.interfaces = [android.view.View.OnClickListener];
+class EagerBefore extends android.view.View {
+    eagerBeforeDraw() { }
+}
+EagerBefore.interfaces = [android.view.View.OnClickListener];
+NativeClass({ name: "com.example.EagerBefore", eager: true })(EagerBefore);
+class LazyAfter extends android.view.View {
+    lazyAfterDraw() { }
+}
+NativeClass({ name: "com.example.LazyAfter", eager: false })(LazyAfter);
+LazyAfter.interfaces = [android.view.View.OnClickListener];
+class EagerPrototypeAfter extends android.view.View {
+    eagerPrototypeAfterDraw() { }
+}
+NativeClass({ name: "com.example.EagerPrototypeAfter", eager: 1 })(EagerPrototypeAfter);
+EagerPrototypeAfter.prototype.interfaces = [android.view.View.OnClickListener];
+class EagerUnknown extends android.view.View {
+    eagerUnknownDraw() { }
+}
+if (EagerUnknown) {
+    EagerUnknown.interfaces = [android.view.View.OnClickListener];
+}
+NativeClass({ name: "com.example.EagerUnknown", eager: true })(EagerUnknown);
+@Interfaces([android.view.View.OnClickListener])
+@NativeClass({ name: "com.example.EagerOuterInterfaces", eager: true })
+class EagerOuterInterfaces extends android.view.View {
+    eagerOuterInterfacesDraw() { }
+}
+@NativeClass({ name: "com.example.EagerInnerInterfaces", eager: true })
+@Interfaces([android.view.View.OnClickListener])
+class EagerInnerInterfaces extends android.view.View {
+    eagerInnerInterfacesDraw() { }
+}
+var __decorate = function (decorators, target) {
+    for (var i = decorators.length - 1; i >= 0; i--) target = decorators[i](target) || target;
+    return target;
+};
+let EagerListOrder = class EagerListOrder extends android.view.View {
+    eagerListOrderDraw() { }
+};
+EagerListOrder = __decorate([
+    Interfaces([android.view.View.OnClickListener]),
+    NativeClass({ name: "com.example.EagerListOrder", eager: true })
+], EagerListOrder);
+let EagerDecorated = class EagerDecorated extends android.view.View {
+    eagerDecoratedDraw() { }
+};
+EagerDecorated.interfaces = [android.view.View.OnClickListener];
+EagerDecorated = __decorate([
+    NativeClass({ name: "com.example.EagerDecorated", eager: true })
+], EagerDecorated);

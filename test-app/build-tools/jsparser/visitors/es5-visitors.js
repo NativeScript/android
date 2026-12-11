@@ -559,6 +559,11 @@ var es5_visitors = (function() {
                 "and the static binding generator cannot tell which list the runtime reads"]);
             return;
         }
+        if (!options.hasInterfaces && legacy && options.eager && !_setBeforeRegistration(legacy, decoration)) {
+            _addSiteRecord(["skip", base.name, site, "it registers eagerly, and the static binding generator cannot tell " +
+                "whether its interfaces are set before that"]);
+            return;
+        }
         var interfaceList = options.hasInterfaces ? options.interfaces :
             (legacy ? _resolveInterfaceList(legacy.node, legacy.scope, 0, true) : options.interfaces);
         if (interfaceList.unresolved.length) {
@@ -689,6 +694,8 @@ var es5_visitors = (function() {
         for (var i = 0; i < list.elements.length; i++) {
             var found = _nativeClassDecorator(list.elements[i], scope, config);
             if (found) {
+                found.list = list;
+                found.index = i;
                 return found;
             }
         }
@@ -716,6 +723,8 @@ var es5_visitors = (function() {
      *	syntax, the plain call `NativeClass(options)(class ...)`, TypeScript's and esbuild's
      *	`X = __decorate([NativeClass(...)], X)`, and TypeScript's standard decorators, which
      *	pass a `_classDecorators` list to `__esDecorate` in a static block.
+     *	`path` is the call that applies it, null when the class definition does; `list` and
+     *	`index` place it in the list of decorators applied with it.
      */
     function _findNativeClassDecoration(path, config) {
         var node = path.node;
@@ -725,6 +734,9 @@ var es5_visitors = (function() {
         for (var i = 0; i < decorators.length; i++) {
             found = _nativeClassDecorator(decorators[i].expression, path.scope, config);
             if (found) {
+                found.path = null;
+                found.list = decorators;
+                found.index = i;
                 return found;
             }
         }
@@ -736,6 +748,7 @@ var es5_visitors = (function() {
         if (parent && parent.isCallExpression() && parent.node.arguments[0] === (path.parentPath.isParenthesizedExpression() ? path.parentPath.node : node)) {
             found = _nativeClassApplication(parent.node.callee, parent.scope, config);
             if (found) {
+                found.path = parent;
                 return found;
             }
         }
@@ -752,6 +765,9 @@ var es5_visitors = (function() {
                     call.node.arguments[call.node.arguments.length - 1] === reference.node &&
                     DECORATE_HELPER.test(_helperName(call.node.callee) || "")) {
                     found = _nativeClassInList(call.node.arguments[0], call.scope, config);
+                }
+                if (found) {
+                    found.path = call;
                 }
             }
             if (found) {
@@ -776,6 +792,9 @@ var es5_visitors = (function() {
                 var list = listBinding && listBinding.path.isVariableDeclarator() ? listBinding.path.node.init : null;
                 found = _nativeClassInList(list, listBinding ? listBinding.path.scope : null, config);
                 if (found) {
+                    // Standard decorators register in addInitializer, once every decorator has run.
+                    found.path = null;
+                    found.list = null;
                     return found;
                 }
             }
@@ -838,6 +857,11 @@ var es5_visitors = (function() {
         return null;
     }
 
+    function _isStaticallyFalsy(node, scope) {
+        return _isNullish(node, scope) || types.isBooleanLiteral(node, { value: false }) ||
+            types.isNumericLiteral(node, { value: 0 }) || types.isStringLiteral(node, { value: "" });
+    }
+
     function _isNullish(node, scope) {
         return types.isNullLiteral(node) || types.isUnaryExpression(node, { operator: "void" }) ||
             (types.isIdentifier(node, { name: "undefined" }) && !(scope && scope.getBinding("undefined")));
@@ -859,6 +883,8 @@ var es5_visitors = (function() {
         for (var i = 0; i < list.elements.length; i++) {
             var found = _interfacesDecoratorList(list.elements[i], scope, config);
             if (found) {
+                found.list = list;
+                found.index = i;
                 return found;
             }
         }
@@ -880,8 +906,10 @@ var es5_visitors = (function() {
      *	NativeClass options have none: a static `interfaces` (in the class body, a static
      *	block, or assigned to the class), or the prototype `interfaces` that @Interfaces or an
      *	assignment sets. The runtime prefers the static one, and reads the value it has when the
-     *	class registers. { form, node, scope }, { form, ambiguous } when the static one is
-     *	assigned both in and after the class body or more than once after it, or null.
+     *	class registers. { form, node, scope, path, list, index }, { form, ambiguous } when the
+     *	static one is assigned both in and after the class body or more than once after it, or
+     *	null. `path` is the expression that sets the list, null when the class definition does;
+     *	`list` and `index` place an @Interfaces in its list of decorators.
      */
     function _legacyInterfaces(path, config) {
         var node = path.node;
@@ -896,8 +924,8 @@ var es5_visitors = (function() {
             return types.isMemberExpression(object) && !object.computed &&
                 types.isIdentifier(object.property, { name: "prototype" }) && isClass(object.object);
         }
-        function staticFound(value, scope) {
-            return { form: "a static interfaces", node: value, scope: scope };
+        function staticFound(value, scope, setter) {
+            return { form: "a static interfaces", node: value, scope: scope, path: setter };
         }
 
         // Class elements are defined in order, so the last one in the body is in force.
@@ -908,7 +936,7 @@ var es5_visitors = (function() {
         for (var i = 0; i < body.length; i++) {
             var member = body[i];
             if (types.isClassProperty(member) && member.static && _staticKey(member) === "interfaces") {
-                bodyStatic = member.value ? staticFound(member.value, path.scope) : null;
+                bodyStatic = member.value ? staticFound(member.value, path.scope, null) : null;
                 bodyStaticCount++;
             }
             if (types.isStaticBlock(member)) {
@@ -916,7 +944,7 @@ var es5_visitors = (function() {
                     var inBlock = types.isExpressionStatement(member.body[st]) ?
                         _interfacesAssignment(member.body[st].expression, isClass) : null;
                     if (inBlock) {
-                        bodyStatic = staticFound(inBlock, path.get("body.body." + i).scope);
+                        bodyStatic = staticFound(inBlock, path.get("body.body." + i).scope, null);
                         bodyStaticCount++;
                     }
                 }
@@ -926,6 +954,11 @@ var es5_visitors = (function() {
         var decorators = node.decorators || [];
         for (var d = 0; d < decorators.length && !prototypeList; d++) {
             prototypeList = _interfacesDecoratorList(decorators[d].expression, path.scope, config);
+            if (prototypeList) {
+                prototypeList.path = null;
+                prototypeList.list = decorators;
+                prototypeList.index = d;
+            }
         }
 
         if (binding) {
@@ -936,23 +969,29 @@ var es5_visitors = (function() {
                     var statement = memberPath.parentPath;
                     var assigned = statement && _interfacesAssignment(statement.node, isClass);
                     if (assigned) {
-                        outsideStatics.push(staticFound(assigned, statement.scope));
+                        outsideStatics.push(staticFound(assigned, statement.scope, statement));
                         continue;
                     }
                     var prototypeAssignment = statement && statement.parentPath;
                     var onPrototype = prototypeAssignment && _interfacesAssignment(prototypeAssignment.node, isPrototype);
                     if (onPrototype && !prototypeList) {
-                        prototypeList = { node: onPrototype, scope: prototypeAssignment.scope };
+                        prototypeList = { node: onPrototype, scope: prototypeAssignment.scope, path: prototypeAssignment };
                     }
                 }
                 var call = reference.parentPath;
                 if (!prototypeList && call && call.isCallExpression() && call.node.arguments[0] === reference.node) {
                     prototypeList = _interfacesDecoratorList(call.node.callee, call.scope, config);
+                    if (prototypeList) {
+                        prototypeList.path = call;
+                    }
                 }
                 if (!prototypeList && call && call.isCallExpression() && call.node.arguments.length >= 2 &&
                     call.node.arguments[call.node.arguments.length - 1] === reference.node &&
                     DECORATE_HELPER.test(_helperName(call.node.callee) || "")) {
                     prototypeList = _interfacesDecoratorInList(call.node.arguments[0], call.scope, config);
+                    if (prototypeList) {
+                        prototypeList.path = call;
+                    }
                 }
             }
         }
@@ -979,11 +1018,37 @@ var es5_visitors = (function() {
                     var listBinding = path.scope.getBinding(expression.arguments[2].name);
                     var list = listBinding && listBinding.path.isVariableDeclarator() ? listBinding.path.node.init : null;
                     prototypeList = _interfacesDecoratorInList(list, listBinding ? listBinding.path.scope : null, config);
+                    if (prototypeList) {
+                        prototypeList.path = null;
+                        prototypeList.list = null;
+                    }
                 }
             }
         }
 
-        return prototypeList ? { form: "an interfaces on its prototype (what @Interfaces sets)", node: prototypeList.node, scope: prototypeList.scope } : null;
+        return prototypeList ? { form: "an interfaces on its prototype (what @Interfaces sets)", node: prototypeList.node,
+            scope: prototypeList.scope, path: prototypeList.path, list: prototypeList.list, index: prototypeList.index } : null;
+    }
+
+    /*
+     *	Whether a legacy interfaces list is provably set before NativeClass registers the class
+     *	eagerly, which happens as NativeClass is applied, or for standard decorators once every
+     *	decorator has run. Decorators in one list apply last to first under the legacy proposal.
+     */
+    function _setBeforeRegistration(legacy, decoration) {
+        if (legacy.list && legacy.list === decoration.list) {
+            return legacy.index > decoration.index;
+        }
+        if (!legacy.path) {
+            return true;
+        }
+        if (!decoration.path) {
+            return false;
+        }
+        var setter = legacy.path.parentPath;
+        var application = decoration.path.getStatementParent();
+        return !!setter && !!application && setter.isExpressionStatement() &&
+            setter.container === application.container && setter.key < application.key;
     }
 
     function _staticObject(node, scope, depth) {
@@ -1060,10 +1125,11 @@ var es5_visitors = (function() {
 
     /*
      *	The options of a NativeClass application that decide the Java class: `name` and
-     *	`android.interfaces`. `problem` says why they cannot be read statically.
+     *	`android.interfaces`, and whether `eager` may register it as NativeClass is applied.
+     *	`problem` says why they cannot be read statically.
      */
     function _readNativeClassOptions(node, scope) {
-        var result = { name: "", hasInterfaces: false, interfaces: { names: [], unresolved: [] } };
+        var result = { name: "", eager: false, hasInterfaces: false, interfaces: { names: [], unresolved: [] } };
         if (!node || _isNullish(node, scope)) {
             return result;
         }
@@ -1097,6 +1163,9 @@ var es5_visitors = (function() {
                 return result;
             }
             result.name = name;
+        }
+        if (properties.eager) {
+            result.eager = !_isStaticallyFalsy(properties.eager.value, options.scope);
         }
         if (properties.interfaces) {
             result.problem = "a top-level NativeClass interfaces option, which the runtime rejects: " +

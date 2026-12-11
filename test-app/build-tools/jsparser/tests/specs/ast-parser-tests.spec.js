@@ -475,6 +475,10 @@ describe("parser/js_parser tests", function () {
                 ownProtoKeyDraw: ["com.example.OwnProtoKey", ""],
                 sharedOptionsDraw: ["com.example.SharedOptions", "android.view.View.OnClickListener"],
                 sharedAndroidDraw: ["com.example.SharedAndroid", "android.view.View.OnClickListener"],
+                eagerBeforeDraw: ["com.example.EagerBefore", "android.view.View.OnClickListener"],
+                lazyAfterDraw: ["com.example.LazyAfter", "android.view.View.OnClickListener"],
+                eagerInnerInterfacesDraw: ["com.example.EagerInnerInterfaces", "android.view.View.OnClickListener"],
+                eagerDecoratedDraw: ["com.example.EagerDecorated", "android.view.View.OnClickListener"],
             };
             Object.keys(expected).forEach(method => {
                 const found = rowsWithMethod(method);
@@ -485,12 +489,18 @@ describe("parser/js_parser tests", function () {
         });
 
         it("does not prebuild a class whose interfaces or options may change before the runtime reads them", function () {
+            const eager = "it registers eagerly, and the static binding generator cannot tell whether its interfaces are set before that";
             const expected = {
                 protoAndroidDraw: ["option_sources.js:2:147", "NativeClass android options that set their prototype with __proto__"],
                 protoOptionsDraw: ["option_sources.js:5:87", "NativeClass options that set their prototype with __proto__"],
                 mutatedAndroidDraw: ["option_sources.js:13:99", "NativeClass android options in a variable used for more than NativeClass options"],
                 mutatedOptionsDraw: ["option_sources.js:18:50", "NativeClass options in a variable used for more than NativeClass options"],
                 heldAndroidDraw: ["option_sources.js:24:90", "NativeClass android options in a variable used for more than NativeClass options"],
+                eagerAfterDraw: ["option_sources.js:35:1", eager],
+                eagerPrototypeAfterDraw: ["option_sources.js:50:1", eager],
+                eagerUnknownDraw: ["option_sources.js:55:1", eager],
+                eagerOuterInterfacesDraw: ["option_sources.js:62:1", eager],
+                eagerListOrderDraw: ["option_sources.js:76:22", eager],
             };
             Object.keys(expected).forEach(method => {
                 const [site, reason] = expected[method];
