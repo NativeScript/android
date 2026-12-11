@@ -555,7 +555,7 @@ var es5_visitors = (function() {
             return;
         }
         if (!options.hasInterfaces && legacy && legacy.ambiguous) {
-            _addSiteRecord(["skip", base.name, site, "it has a static interfaces assigned in more than one place, " +
+            _addSiteRecord(["skip", base.name, site, "it has " + legacy.form + " assigned in more than one place, " +
                 "and the static binding generator cannot tell which list the runtime reads"]);
             return;
         }
@@ -908,8 +908,9 @@ var es5_visitors = (function() {
      *	assignment sets. The runtime prefers the static one, and reads the value it has when the
      *	class registers. { form, node, scope, path, list, index }, { form, ambiguous } when the
      *	static one is assigned both in and after the class body or more than once after it, or
-     *	null. `path` is the expression that sets the list, null when the class definition does;
-     *	`list` and `index` place an @Interfaces in its list of decorators.
+     *	the prototype one is set in more than one place, or null. `path` is the expression that
+     *	sets the list, null when the class definition does; `list` and `index` place an
+     *	@Interfaces in its list of decorators.
      */
     function _legacyInterfaces(path, config) {
         var node = path.node;
@@ -951,14 +952,20 @@ var es5_visitors = (function() {
             }
         }
 
-        var decorators = node.decorators || [];
-        for (var d = 0; d < decorators.length && !prototypeList; d++) {
-            prototypeList = _interfacesDecoratorList(decorators[d].expression, path.scope, config);
-            if (prototypeList) {
-                prototypeList.path = null;
-                prototypeList.list = decorators;
-                prototypeList.index = d;
+        // The runtime reads whichever of the prototype ones was set last.
+        var prototypeCount = 0;
+        function prototypeFound(found, setter, list, index) {
+            if (found) {
+                prototypeCount++;
+                if (!prototypeList) {
+                    prototypeList = { node: found.node, scope: found.scope, path: setter, list: list, index: index };
+                }
             }
+        }
+
+        var decorators = node.decorators || [];
+        for (var d = 0; d < decorators.length; d++) {
+            prototypeFound(_interfacesDecoratorList(decorators[d].expression, path.scope, config), null, decorators, d);
         }
 
         if (binding) {
@@ -974,24 +981,19 @@ var es5_visitors = (function() {
                     }
                     var prototypeAssignment = statement && statement.parentPath;
                     var onPrototype = prototypeAssignment && _interfacesAssignment(prototypeAssignment.node, isPrototype);
-                    if (onPrototype && !prototypeList) {
-                        prototypeList = { node: onPrototype, scope: prototypeAssignment.scope, path: prototypeAssignment };
+                    if (onPrototype) {
+                        prototypeFound({ node: onPrototype, scope: prototypeAssignment.scope }, prototypeAssignment);
                     }
                 }
                 var call = reference.parentPath;
-                if (!prototypeList && call && call.isCallExpression() && call.node.arguments[0] === reference.node) {
-                    prototypeList = _interfacesDecoratorList(call.node.callee, call.scope, config);
-                    if (prototypeList) {
-                        prototypeList.path = call;
-                    }
+                if (call && call.isCallExpression() && call.node.arguments[0] === reference.node) {
+                    prototypeFound(_interfacesDecoratorList(call.node.callee, call.scope, config), call);
                 }
-                if (!prototypeList && call && call.isCallExpression() && call.node.arguments.length >= 2 &&
+                if (call && call.isCallExpression() && call.node.arguments.length >= 2 &&
                     call.node.arguments[call.node.arguments.length - 1] === reference.node &&
                     DECORATE_HELPER.test(_helperName(call.node.callee) || "")) {
-                    prototypeList = _interfacesDecoratorInList(call.node.arguments[0], call.scope, config);
-                    if (prototypeList) {
-                        prototypeList.path = call;
-                    }
+                    var inList = _interfacesDecoratorInList(call.node.arguments[0], call.scope, config);
+                    prototypeFound(inList, call, inList && inList.list, inList && inList.index);
                 }
             }
         }
@@ -1003,29 +1005,26 @@ var es5_visitors = (function() {
             return outsideStatics[0] || bodyStatic;
         }
 
-        if (!prototypeList) {
-            for (var b = 0; b < body.length && !prototypeList; b++) {
-                if (!types.isStaticBlock(body[b])) {
+        for (var b = 0; b < body.length; b++) {
+            if (!types.isStaticBlock(body[b])) {
+                continue;
+            }
+            var statements = body[b].body;
+            for (var s = 0; s < statements.length; s++) {
+                var expression = statements[s].expression;
+                if (!types.isCallExpression(expression) || !ES_DECORATE_HELPER.test(_helperName(expression.callee) || "") ||
+                    !types.isIdentifier(expression.arguments[2])) {
                     continue;
                 }
-                var statements = body[b].body;
-                for (var s = 0; s < statements.length && !prototypeList; s++) {
-                    var expression = statements[s].expression;
-                    if (!types.isCallExpression(expression) || !ES_DECORATE_HELPER.test(_helperName(expression.callee) || "") ||
-                        !types.isIdentifier(expression.arguments[2])) {
-                        continue;
-                    }
-                    var listBinding = path.scope.getBinding(expression.arguments[2].name);
-                    var list = listBinding && listBinding.path.isVariableDeclarator() ? listBinding.path.node.init : null;
-                    prototypeList = _interfacesDecoratorInList(list, listBinding ? listBinding.path.scope : null, config);
-                    if (prototypeList) {
-                        prototypeList.path = null;
-                        prototypeList.list = null;
-                    }
-                }
+                var listBinding = path.scope.getBinding(expression.arguments[2].name);
+                var list = listBinding && listBinding.path.isVariableDeclarator() ? listBinding.path.node.init : null;
+                prototypeFound(_interfacesDecoratorInList(list, listBinding ? listBinding.path.scope : null, config), null, null);
             }
         }
 
+        if (prototypeCount > 1) {
+            return { form: "an interfaces on its prototype", ambiguous: true };
+        }
         return prototypeList ? { form: "an interfaces on its prototype (what @Interfaces sets)", node: prototypeList.node,
             scope: prototypeList.scope, path: prototypeList.path, list: prototypeList.list, index: prototypeList.index } : null;
     }

@@ -501,6 +501,8 @@ describe("parser/js_parser tests", function () {
                 eagerUnknownDraw: ["option_sources.js:55:1", eager],
                 eagerOuterInterfacesDraw: ["option_sources.js:62:1", eager],
                 eagerListOrderDraw: ["option_sources.js:76:22", eager],
+                protoTwiceDraw: ["option_sources.js:90:18", "an interfaces on its prototype assigned in more than one place"],
+                decoratedThenAssignedDraw: ["option_sources.js:96:1", "an interfaces on its prototype assigned in more than one place"],
             };
             Object.keys(expected).forEach(method => {
                 const [site, reason] = expected[method];

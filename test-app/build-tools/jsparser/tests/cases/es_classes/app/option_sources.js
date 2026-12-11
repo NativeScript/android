@@ -87,3 +87,15 @@ EagerDecorated.interfaces = [android.view.View.OnClickListener];
 EagerDecorated = __decorate([
     NativeClass({ name: "com.example.EagerDecorated", eager: true })
 ], EagerDecorated);
+let ProtoTwice = class ProtoTwice extends android.view.View {
+    protoTwiceDraw() { }
+};
+ProtoTwice.prototype.interfaces = [android.view.View.OnClickListener];
+ProtoTwice.prototype.interfaces = [android.view.View.OnLongClickListener];
+NativeClass({ name: "com.example.ProtoTwice" })(ProtoTwice);
+@Interfaces([android.view.View.OnClickListener])
+class DecoratedThenAssigned extends android.view.View {
+    decoratedThenAssignedDraw() { }
+}
+DecoratedThenAssigned.prototype.interfaces = [android.view.View.OnLongClickListener];
+NativeClass({ name: "com.example.DecoratedThenAssigned" })(DecoratedThenAssigned);
