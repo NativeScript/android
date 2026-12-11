@@ -297,6 +297,68 @@ describe("NativeClass ES classes", function () {
             expect(fromJava instanceof Modern).toBe(true);
         });
 
+        it("initializes an instance once when its constructor calls an override over a class made with extend()", function () {
+            var Legacy = java.util.ArrayList.extend({});
+            var runs = 0;
+            var Modern = NativeClass()(class extends Legacy {
+                constructor(options) {
+                    super(options);
+                    runs++;
+                    java.util.Collections.addAll(this, ["x"]);
+                }
+                add(value) {
+                    return super.add("<" + value + ">");
+                }
+            });
+
+            var fromJava = Modern.class.newInstance();
+            expect(runs).toBe(1);
+            expect(fromJava.size()).toBe(1);
+            expect(String(fromJava.get(0))).toBe("<x>");
+        });
+
+        it("runs the constructor when Java creates a class generated at runtime over a prebuilt Service", function () {
+            var PrebuiltService = android.app.Service.extend("com.tns.tests.esclasses.PrebuiltService", {
+                onBind: function () {
+                    return null;
+                }
+            });
+            var runs = 0;
+            // Computed, so the class is generated at runtime rather than prebuilt.
+            var Modern = NativeClass({ name: "com.tns.tests.esclasses." + "RuntimeService" })(class extends PrebuiltService {
+                constructor(options) {
+                    super(options);
+                    runs++;
+                }
+            });
+            expect(Modern.class.getSuperclass().getName()).toBe("com.tns.tests.esclasses.PrebuiltService");
+            var fromJava = Modern.class.newInstance();
+            expect(runs).toBe(1);
+            expect(fromJava instanceof Modern).toBe(true);
+        });
+
+        it("runs the constructor once over a Service class generated at runtime", function () {
+            // Both computed, so both classes are generated at runtime rather than prebuilt.
+            var RuntimeService = android.app.Service["extend"]({
+                onBind: function () {
+                    return null;
+                }
+            });
+            var runs = 0;
+            var Modern = NativeClass({ name: "com.tns.tests.esclasses." + "RuntimeServiceOverRuntime" })(class extends RuntimeService {
+                constructor(options) {
+                    super(options);
+                    runs++;
+                }
+            });
+            var fromJs = new Modern();
+            expect(runs).toBe(1);
+            var fromJava = Modern.class.newInstance();
+            expect(runs).toBe(2);
+            expect(fromJs instanceof Modern).toBe(true);
+            expect(fromJava instanceof Modern).toBe(true);
+        });
+
         it("gives classes with the same members their own Java classes", function () {
             var First = NativeClass()(class extends java.util.ArrayList {
                 constructor(options) {
@@ -356,7 +418,13 @@ describe("NativeClass ES classes", function () {
                     initializers.push(fn);
                 }
             };
-            class EagerOriginal extends java.util.ArrayList {}
+            var interfaceReads = 0;
+            class EagerOriginal extends java.util.ArrayList {
+                static get interfaces() {
+                    interfaceReads++;
+                    return undefined;
+                }
+            }
             var decorated = NativeClass({ eager: true })(EagerOriginal, context);
             class EagerReplacement extends decorated {}
 
@@ -373,8 +441,10 @@ describe("NativeClass ES classes", function () {
                 console.warn = originalWarn;
             }
             expect(initializers.length).toBe(1);
+            expect(interfaceReads).toBe(1);
             expect(warnings.join("\n")).not.toContain('class "EagerReplacement"');
             expect(java.util.ArrayList.class.isAssignableFrom(EagerOriginal.class)).toBe(true);
+            expect(interfaceReads).toBe(1);
         });
 
         it("serves instances Java creates of a compatible stale prebuilt class of its name", function () {
@@ -554,6 +624,15 @@ describe("NativeClass ES classes", function () {
             expect(java.lang.Runnable.class.isAssignableFrom(new RunnableList().getClass())).toBe(true);
         });
 
+        it("reads android.interfaces element by element, whatever Symbol.isConcatSpreadable says", function () {
+            var interfaces = [java.lang.Runnable];
+            interfaces[Symbol.isConcatSpreadable] = false;
+            var RunnableList = NativeClass({ android: { interfaces: interfaces } })(class extends java.util.ArrayList {
+                run() {}
+            });
+            expect(java.lang.Runnable.class.isAssignableFrom(new RunnableList().getClass())).toBe(true);
+        });
+
         it("reads the legacy interfaces the array held when reading began", function () {
             var growing = [];
             Object.defineProperty(growing, 0, {
@@ -651,6 +730,27 @@ describe("NativeClass ES classes", function () {
             expect(warnings.join("\n")).toContain('super(...) in Selected');
         });
 
+        it("compares every argument Java constructed with, though the selection shrinks as it is read", function () {
+            var Shrinking = NativeClass()(class Shrinking extends java.lang.Exception {
+                constructor(options) {
+                    var selection = [undefined, null];
+                    Object.defineProperty(selection, 0, {
+                        configurable: true,
+                        get: function () {
+                            selection.length = 1;
+                            return "message";
+                        }
+                    });
+                    super({ [NATIVE]: options[NATIVE], [ARGS]: selection });
+                }
+            });
+            var ctor = Shrinking.class.getConstructor([java.lang.String.class, java.lang.Throwable.class]);
+            var warnings = warningsDuring(function () {
+                ctor.newInstance(["message", null]);
+            });
+            expect(warnings.length).toBe(1);
+        });
+
         it("links the instance Java created before the ignored-arguments warning runs", function () {
             var inner = null;
             var Positional = NativeClass()(class extends java.util.ArrayList {
@@ -741,6 +841,23 @@ describe("NativeClass ES classes", function () {
             expect(seen[1].args).toEqual([]);
         });
 
+        it("passes a constructor argument that a class generated at runtime holds past register v255", function () {
+            var seen = [];
+            // Computed, so the class is generated at runtime rather than prebuilt.
+            var Wide = NativeClass({ name: "com.tns.tests.esclasses." + "WideConstructor" })(class extends com.tns.tests.WideConstructorBase {
+                constructor(options) {
+                    super(options);
+                    seen.push(options[NATIVE].args);
+                }
+            });
+            var instance = com.tns.tests.WideConstructorBase.create(Wide.class, "last");
+            expect(seen.length).toBe(1);
+            expect(seen[0].length).toBe(127);
+            expect(seen[0][125]).toBe(125);
+            expect(seen[0][126]).toBe("last");
+            expect(String(instance.last)).toBe("last");
+        });
+
         it("runs the constructor at the base constructor's first call into an override, before the base sets its fields", function () {
             var log = [];
             var nativeInit;
@@ -785,6 +902,25 @@ describe("NativeClass ES classes", function () {
             expect(messageOf(function () { new PrebuiltEarly(); })).toContain("Cannot find object id");
             expect(afterSuper).toBe(0);
             expect(hooks).toBe(0);
+        });
+
+        it("releases the instance Java created when its constructor throws before super() to JS", function () {
+            var Throwing = NativeClass()(class extends com.tns.tests.WeaklyTrackedBase {
+                constructor(options) {
+                    if (options && options[NATIVE]) {
+                        throw new Error("before super");
+                    }
+                    super(options);
+                }
+            });
+            expect(messageOf(function () { Throwing.class.newInstance(); })).toContain("before super");
+            var ref = com.tns.tests.WeaklyTrackedBase.last;
+            com.tns.tests.WeaklyTrackedBase.last = null;
+            for (var i = 0; i < 3; i++) {
+                java.lang.Runtime.getRuntime().gc();
+                java.lang.System.runFinalization();
+            }
+            expect(ref.get()).toBe(null);
         });
 
         it("passes the options on over a base with a no-argument constructor, wherever the construction starts", function () {

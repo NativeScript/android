@@ -261,6 +261,10 @@ public class Runtime {
     // class is only meaningful while the id is set, and only native code writes it.
     private int currentObjectId = -1;
     private Class<?> currentObjectClass;
+    // The instance whose JS instance createJSInstance is creating. Its JS constructor can
+    // call into a Java override whose class has not marked the instance initialized yet,
+    // because that class's constructor is still inside its superclass's.
+    private Object instanceBeingInitialized;
 
     private ExtractPolicy extractPolicy;
 
@@ -1094,8 +1098,16 @@ public class Runtime {
             if (objectId != -1 && instance.getClass() == runtime.currentObjectClass) {
                 runtime.currentObjectId = -1;
                 runtime.makeInstanceStrong(instance, objectId);
+            } else if (instance == runtime.instanceBeingInitialized) {
+                return;
             } else {
-                objectId = runtime.createJSInstance(instance, constructorSignature, constructorArgs);
+                Object outer = runtime.instanceBeingInitialized;
+                runtime.instanceBeingInitialized = instance;
+                try {
+                    objectId = runtime.createJSInstance(instance, constructorSignature, constructorArgs);
+                } finally {
+                    runtime.instanceBeingInitialized = outer;
+                }
             }
 
             recordOwningRuntime(instance, runtime.getRuntimeId(), objectId);

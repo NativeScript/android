@@ -8,7 +8,7 @@
 // `ns:interop/android`.
 
 const { initializer, markNativeClass, registerNativeClass } = binding;
-const { ArrayIsArray, ArrayPrototypeConcat, ObjectFreeze, TypeError } = primordials;
+const { ArrayIsArray, ArrayPrototypePush, ObjectFreeze, TypeError } = primordials;
 
 function readAndroidInterfaces(android) {
   if (android === undefined || android === null) {
@@ -24,9 +24,13 @@ function readAndroidInterfaces(android) {
   if (!ArrayIsArray(interfaces)) {
     throw new TypeError("NativeClass: `android.interfaces` must be an array of Java interfaces");
   }
-  // Copied into a fresh array: the caller's array must not pick, through its species,
-  // the array the runtime keeps.
-  return ArrayPrototypeConcat([], interfaces);
+  // Copied into a fresh plain array, which nothing on the caller's array (its species,
+  // say) can shape.
+  const copy = [];
+  for (let i = 0, length = interfaces.length; i < length; i++) {
+    ArrayPrototypePush(copy, interfaces[i]);
+  }
+  return copy;
 }
 
 function applyNativeClass(target, context, options) {

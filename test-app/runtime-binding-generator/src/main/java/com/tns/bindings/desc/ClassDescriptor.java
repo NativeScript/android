@@ -93,6 +93,11 @@ public interface ClassDescriptor extends Descriptor {
             return false;
         }
 
+        @Override
+        public boolean declaresField(String name) {
+            return false;
+        }
+
         public static String getBoxedTypeName(ClassDescriptor c) {
             String name = null;
             if (c.isPrimitive()) {
@@ -149,6 +154,8 @@ public interface ClassDescriptor extends Descriptor {
     ClassDescriptor[] getInterfaces();
 
     ClassDescriptor getSuperclass();
+
+    boolean declaresField(String name);
 
     static ClassDescriptor VOID = new PrimitiveTypeInfo("V");
     static ClassDescriptor BOOLEAN = new PrimitiveTypeInfo("Z");

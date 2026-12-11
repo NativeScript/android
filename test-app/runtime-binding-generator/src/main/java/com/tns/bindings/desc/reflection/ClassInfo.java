@@ -150,4 +150,14 @@ public class ClassInfo implements ClassDescriptor {
     public boolean isAbstract() {
         return Modifier.isAbstract(clazz.getModifiers());
     }
+
+    @Override
+    public boolean declaresField(String name) {
+        try {
+            clazz.getDeclaredField(name);
+            return true;
+        } catch (NoSuchFieldException e) {
+            return false;
+        }
+    }
 }

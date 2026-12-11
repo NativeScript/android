@@ -644,7 +644,8 @@ public class Dump {
         // created: a second initInstance would give the Java object a second JS instance.
         // This class's own flag is still set, or its methods would initialize it again.
         if (!isApplicationClass(classTo)) {
-            if (isBindingClass(classTo)) {
+            ClassDescriptor binding = getNearestBindingClass(classTo);
+            if (binding != null && initializesInConstructor(binding)) {
                 generateMarkInitialized(mv, thisRegister, tnsClassSignature);
             } else {
                 generateCtorInitializedBlock(mv, thisRegister, ctor, classSignature, tnsClassSignature);
@@ -798,16 +799,23 @@ public class Dump {
         mv.visitEnd();
     }
 
-    // Whether clazz is a NativeScript binding: a class generated for a JS class.
-    private boolean isBindingClass(ClassDescriptor clazz) {
+    // The nearest NativeScript binding (a class generated for a JS class) among clazz and its superclasses.
+    private ClassDescriptor getNearestBindingClass(ClassDescriptor clazz) {
         for (ClassDescriptor current = clazz; current != null; current = current.getSuperclass()) {
             for (ClassDescriptor iface : current.getInterfaces()) {
                 if (iface.getName().equals("com.tns.NativeScriptRuntimeBound")) {
-                    return true;
+                    return current;
                 }
             }
         }
-        return false;
+        return null;
+    }
+
+    // A Service binding the static binding generator built (one without the flag this class
+    // generates) initializes in its onCreate, which a generated subclass's onCreate does not
+    // call.
+    private boolean initializesInConstructor(ClassDescriptor binding) {
+        return !isServiceClass(binding) || binding.declaresField("__initialized");
     }
 
     private boolean isApplicationClass(ClassDescriptor clazz) {
@@ -822,6 +830,15 @@ public class Dump {
             }
         }
         return isApplicationClass;
+    }
+
+    private boolean isServiceClass(ClassDescriptor clazz) {
+        for (ClassDescriptor current = clazz; current != null; current = current.getSuperclass()) {
+            if (current.getName().equals("android.app.Service")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void generateRuntimeInitializedBlock(MethodVisitor mv, MethodDescriptor method, int thisRegister, String classSignature, String tnsClassSignature, String superClassname) {
@@ -981,7 +998,13 @@ public class Dump {
                 //register 1 contains the value of the arrayIndex
                 //i is the register containing the value of the object reference
                 //0 register contains the reference to the array
-                mv.visitArrayOperationInsn(org.ow2.asmdex.Opcodes.INSN_APUT_OBJECT, argNumber, 0, 1);
+                if (argNumber > 0xff) {
+                    // aput-object encodes its registers in 8 bits.
+                    mv.visitVarInsn(org.ow2.asmdex.Opcodes.INSN_MOVE_OBJECT_FROM16, 2, argNumber);
+                    mv.visitArrayOperationInsn(org.ow2.asmdex.Opcodes.INSN_APUT_OBJECT, 2, 0, 1);
+                } else {
+                    mv.visitArrayOperationInsn(org.ow2.asmdex.Opcodes.INSN_APUT_OBJECT, argNumber, 0, 1);
+                }
             }
 
 

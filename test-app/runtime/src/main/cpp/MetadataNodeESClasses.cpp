@@ -577,17 +577,19 @@ bool SameArguments(Isolate* isolate, Local<Context> context, Local<Value> select
     TryCatch tc(isolate);
     auto left = selection.As<Array>();
     auto right = javaArgs.As<Array>();
-    if (left->Length() != right->Length()) {
+    // javaArgs is frozen; the selection's getters can change its length.
+    uint32_t length = right->Length();
+    if (left->Length() != length) {
         return false;
     }
-    for (uint32_t i = 0; i < left->Length(); i++) {
+    for (uint32_t i = 0; i < length; i++) {
         Local<Value> a;
         Local<Value> b;
         if (!left->Get(context, i).ToLocal(&a) || !right->Get(context, i).ToLocal(&b) || !a->SameValue(b)) {
             return false;
         }
     }
-    return true;
+    return left->Length() == length;
 }
 
 // The construction ESRegisterInstanceCallback performs, which takes the Java
