@@ -79,7 +79,8 @@ void CallbackHandlers::Init(Isolate *isolate) {
                                                  "(Ljava/lang/Class;IJ)Ljava/lang/Object;");
         NS_CHECK(NEW_INTERFACE_PROXY_ID != nullptr);
 
-        INIT_INSTANCE_METHOD_ID = env.GetStaticMethodID(RUNTIME_CLASS, "initInstance", "(Ljava/lang/Object;)V");
+        INIT_INSTANCE_METHOD_ID = env.GetStaticMethodID(RUNTIME_CLASS, "initInstance",
+                                                        "(Ljava/lang/Object;Ljava/lang/String;[Ljava/lang/Object;)V");
         NS_CHECK(INIT_INSTANCE_METHOD_ID != nullptr);
 
         GET_TYPE_METADATA = env.GetStaticMethodID(RUNTIME_CLASS, "getTypeMetadata",
@@ -327,12 +328,12 @@ Local<Object> CallbackHandlers::ConstructESClassByJavaName(Isolate *isolate, con
     jclass clazz = ResolveClass(isolate, className, className, Local<Object>(), false);
     const auto &mi = MethodCache::ResolveConstructorSignature(argWrapper, className, clazz, false);
 
+    // No id is published, until the instance is initialized: initInstance must run the ES
+    // constructor, as for an instance Java creates, rather than take an enclosing JS
+    // construction's id.
+    ConstructionScope construction(runtime, -1, clazz);
     jobject instance;
     {
-        // No id is published: the generated constructor's initInstance must run the ES
-        // constructor, as for an instance Java creates, rather than take an enclosing
-        // JS construction's id.
-        ConstructionScope construction(runtime, -1, clazz);
         JsArgConverter argConverter(argWrapper.args, mi.parsedSig);
         instance = env.NewObjectA(clazz, mi.mid, argConverter.ToArgs());
     }
@@ -343,8 +344,16 @@ Local<Object> CallbackHandlers::ConstructESClassByJavaName(Isolate *isolate, con
 
     int javaObjectID = objectManager->FindObjectId(instance);
     if (javaObjectID == -1) {
-        // Its constructor does not initialize it: an Application binding.
-        env.CallStaticVoidMethod(RUNTIME_CLASS, INIT_INSTANCE_METHOD_ID, instance);
+        // Its constructor does not initialize it (an Application binding): initialized here
+        // with the constructor JS picked and its arguments.
+        JsArgToArrayConverter argsArray(argWrapper.args, false);
+        if (!argsArray.IsValid()) {
+            throw NativeScriptException("Failed to convert the arguments of " + className +
+                                        "'s constructor: " + argsArray.GetError().msg);
+        }
+        JniLocalRef signature(env.NewStringUTF(mi.signature.c_str()));
+        env.CallStaticVoidMethod(RUNTIME_CLASS, INIT_INSTANCE_METHOD_ID, instance, (jstring) signature,
+                                 argsArray.ToJavaArray());
         javaObjectID = objectManager->FindObjectId(instance);
     }
     if (javaObjectID == -1) {

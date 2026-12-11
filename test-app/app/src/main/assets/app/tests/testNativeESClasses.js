@@ -1302,6 +1302,31 @@ describe("NativeClass ES classes", function () {
                 expect(second).not.toBe(first);
             });
 
+            it("by new on its Java name for an Application, inside the construction of another instance of its class", function () {
+                var log = [];
+                var inner = null;
+                // Read before the class registers: the Java class, not the class itself.
+                var ByJavaName = com.tns.tests.esclasses.NestedApplication;
+                var NestedApplication = NativeClass({ name: "com.tns.tests.esclasses.NestedApplication" })(class extends com.tns.tests.CallbackApplication {
+                    constructor(...args) {
+                        super(...args);
+                        var native = args[0] && args[0][NATIVE];
+                        log.push(native ? native.signature + ":" + JSON.stringify(native.args) : "js");
+                        this.prop = "set";
+                    }
+                    constructed() {
+                        inner = new ByJavaName(false);
+                    }
+                });
+                var outer = new NestedApplication(true);
+                expect(log).toEqual(["(Z)V:[false]", "js"]);
+                expect(inner).not.toBe(outer);
+                expect(inner instanceof NestedApplication).toBe(true);
+                expect(outer instanceof NestedApplication).toBe(true);
+                expect(inner.prop).toBe("set");
+                expect(outer.prop).toBe("set");
+            });
+
             it("as the class its Java name names, once registered", function () {
                 var Named = NativeClass({ name: "com.tns.tests.esclasses.PackageMemberNamed" })(class extends com.tns.tests.ArgsConstructedBase {});
                 Named.class;
