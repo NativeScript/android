@@ -488,6 +488,54 @@ describe("NativeClass ES classes", function () {
             done();
         }));
 
+        it("constructs a prebuilt Service at an override called before onCreate, and not again in onCreate", function () {
+            var log = [];
+            var nativeInit;
+            var Attached = NativeClass({ name: "com.tns.tests.esclasses.AttachedService" })(class extends android.app.Service {
+                constructor(options) {
+                    super(options);
+                    nativeInit = options && options[NATIVE];
+                    log.push("ctor");
+                }
+                attachBaseContext(base) {
+                    super.attachBaseContext(base);
+                    log.push("attachBaseContext");
+                }
+                onCreate() {
+                    super.onCreate();
+                    log.push("onCreate");
+                }
+                onBind() {
+                    return null;
+                }
+            });
+            var service = com.tns.tests.JavaCreated.newServiceAttachedBeforeOnCreate(Attached.class);
+            expect(log).toEqual(["ctor", "attachBaseContext", "onCreate"]);
+            expect(nativeInit.signature).toBeNull();
+            expect(nativeInit.args).toEqual([]);
+            expect(service instanceof Attached).toBe(true);
+            expect(service.getBaseContext()).not.toBeNull();
+        });
+
+        it("does not construct a prebuilt Service JS created again when Java calls its overrides", function () {
+            var runs = 0;
+            var binds = 0;
+            var FromJs = NativeClass({ name: "com.tns.tests.esclasses.JsCreatedService" })(class extends android.app.Service {
+                constructor(options) {
+                    super(options);
+                    runs++;
+                }
+                onBind() {
+                    binds++;
+                    return null;
+                }
+            });
+            var service = new FromJs();
+            android.app.Service.class.getMethod("onBind", [android.content.Intent.class]).invoke(service, [null]);
+            expect(runs).toBe(1);
+            expect(binds).toBe(1);
+        });
+
         it("gives classes with the same members their own Java classes", function () {
             var First = NativeClass()(class extends java.util.ArrayList {
                 constructor(options) {
@@ -1069,23 +1117,53 @@ describe("NativeClass ES classes", function () {
             expect(fromJs.field).toBe("set");
         });
 
-        it("cannot construct a prebuilt class whose Java base constructor calls an override", function () {
-            var afterSuper = 0;
-            var hooks = 0;
+        it("runs a prebuilt class's constructor at the base constructor's first call into an override", function () {
+            var log = [];
+            var nativeInit;
             var PrebuiltEarly = NativeClass({ name: "com.tns.tests.esclasses.PrebuiltEarlyOverride" })(
                 class extends com.tns.tests.EarlyOverrideBase {
                     constructor(options) {
                         super(options);
-                        afterSuper++;
+                        nativeInit = options && options[NATIVE];
+                        log.push("ctor:" + this.field);
                     }
                     hook() {
-                        hooks++;
+                        log.push("hook:" + this.field);
                     }
                 });
-            expect(messageOf(function () { PrebuiltEarly.class.newInstance(); })).toContain("Cannot find object id");
-            expect(messageOf(function () { new PrebuiltEarly(); })).toContain("Cannot find object id");
-            expect(afterSuper).toBe(0);
-            expect(hooks).toBe(0);
+
+            var fromJava = PrebuiltEarly.class.newInstance();
+            expect(log).toEqual(["ctor:null", "hook:null"]);
+            expect(fromJava.field).toBe("set");
+            expect(fromJava instanceof PrebuiltEarly).toBe(true);
+            expect(nativeInit.signature).toBeNull();
+            expect(nativeInit.args).toEqual([]);
+
+            log.length = 0;
+            var fromJs = new PrebuiltEarly();
+            expect(log).toEqual(["hook:null", "ctor:set"]);
+            expect(fromJs.field).toBe("set");
+        });
+
+        it("runs a prebuilt extend's override that its Java base constructor calls, before init", function () {
+            var log = [];
+            var Legacy = com.tns.tests.EarlyOverrideBase.extend("com.tns.tests.esclasses.PrebuiltEarlyExtend", {
+                init: function () {
+                    log.push("init:" + this.field);
+                },
+                hook: function () {
+                    log.push("hook:" + this.field);
+                }
+            });
+
+            var fromJava = Legacy.class.newInstance();
+            expect(log).toEqual(["hook:null", "init:set"]);
+            expect(fromJava.field).toBe("set");
+
+            log.length = 0;
+            var fromJs = new Legacy();
+            expect(log).toEqual(["hook:null", "init:set"]);
+            expect(fromJs.field).toBe("set");
         });
 
         it("registers a named class on the first instance Java creates, before JS uses it", function () {

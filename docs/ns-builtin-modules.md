@@ -435,12 +435,11 @@ overrides runs the class's constructor at that call, before the Java
 constructor returns, so it can see Java fields not yet set. Those options carry
 a `null` signature and no arguments: the Java constructor is still running.
 Prebuilt `Application`, `Service` and `androidx.work` worker subclasses also see
-a `null` signature and no arguments. An `Application` initializes when the
-runtime starts and a `Service` in `onCreate`, both outside the constructor. A
-worker initializes in its constructor, on the main thread, without the
-constructor's arguments.
-A class the static binding generator prebuilt does not support that call yet:
-it throws, and the Java construction fails.
+a `null` signature and no arguments. Both an `Application` and a `Service`
+initialize outside the constructor. An `Application` initializes when the
+runtime starts. A `Service` initializes in `onCreate`, or earlier at an override
+Android calls before it, such as `attachBaseContext`. A worker initializes in
+its constructor, on the main thread, without the constructor's arguments.
 
 A class whose Java base has a constructor with no parameters passes the options
 on; one whose base has none passes them on only when Java created the instance:

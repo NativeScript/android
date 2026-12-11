@@ -20,6 +20,16 @@ public class JavaCreated {
         return service;
     }
 
+    /** Creates a Service and, as Android does, attaches its base context before onCreate. */
+    public static Object newServiceAttachedBeforeOnCreate(Class<?> clazz) throws Exception {
+        android.app.Service service = (android.app.Service) newInstance(clazz);
+        java.lang.reflect.Method attach = android.content.ContextWrapper.class.getDeclaredMethod("attachBaseContext", android.content.Context.class);
+        attach.setAccessible(true);
+        attach.invoke(service, com.tns.NativeScriptApplication.getInstance());
+        service.onCreate();
+        return service;
+    }
+
     /** As newInstance, from a later turn of this thread's looper, with no JS below it. */
     public static void newInstanceLater(final Class<?> clazz) {
         created = null;
