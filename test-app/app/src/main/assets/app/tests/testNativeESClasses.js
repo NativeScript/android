@@ -536,6 +536,26 @@ describe("NativeClass ES classes", function () {
             expect(binds).toBe(1);
         });
 
+        it("runs the constructor once for a prebuilt Service JS created, when Android then calls its onCreate", function () {
+            var runs = 0;
+            var bound;
+            var Created = NativeClass({ name: "com.tns.tests.esclasses.JsCreatedServiceOnCreate" })(class extends android.app.Service {
+                constructor(options) {
+                    super(options);
+                    runs++;
+                }
+                onBind() {
+                    bound = this;
+                    return null;
+                }
+            });
+            var service = new Created();
+            android.app.Service.class.getMethod("onCreate", []).invoke(service, []);
+            android.app.Service.class.getMethod("onBind", [android.content.Intent.class]).invoke(service, [null]);
+            expect(runs).toBe(1);
+            expect(bound).toBe(service);
+        });
+
         it("gives classes with the same members their own Java classes", function () {
             var First = NativeClass()(class extends java.util.ArrayList {
                 constructor(options) {

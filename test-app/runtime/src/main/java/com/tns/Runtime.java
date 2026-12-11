@@ -1404,6 +1404,12 @@ public class Runtime {
     @RuntimeCallable
     private long registerConstructedInstance(Object instance, int objectId) {
         makeInstanceStrong(instance, objectId);
+        // A binding whose constructor does not initialize it (a prebuilt Service) is linked to
+        // its JS object only here: without the tag, its onCreate would construct a second one.
+        // A proxy's handler fixed its owner already.
+        if (!(instance instanceof java.lang.reflect.Proxy)) {
+            recordOwningRuntime(instance, getRuntimeId(), objectId);
+        }
         return getUsedMemory();
     }
 
@@ -1622,8 +1628,8 @@ public class Runtime {
 
             // Unknown to this runtime: a binding still in its superclass constructor, or a
             // prebuilt Service before its onCreate, initialized here without the constructor
-            // that ran. One registered without a tag (a prebuilt Service JS created, a plain
-            // wrapper) already has its JS object and must not get a second.
+            // that ran. One registered without a tag (a plain wrapper JS made of it) already has
+            // a JS object and must not get a second.
             if (javaObject instanceof NativeScriptRuntimeBound) {
                 objectIdHint = runtime.objectTable.findId(javaObject);
                 if (objectIdHint == ObjectTable.NO_ID) {
