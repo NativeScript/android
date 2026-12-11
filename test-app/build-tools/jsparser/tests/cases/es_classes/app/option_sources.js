@@ -111,3 +111,40 @@ var ExtendedWithList = android.view.View.extend("com.example.ExtendedWithList", 
 var SharedList = NativeClass({ name: "com.example.SharedList", android: androidWithList })(class extends android.view.View {
     sharedListDraw() { }
 });
+const assignedList = [android.view.View.OnClickListener];
+const assignedHolder = {};
+assignedHolder.interfaces = assignedList;
+assignedHolder.interfaces.length = 0;
+var AssignedList = NativeClass({ name: "com.example.AssignedList", android: { interfaces: assignedList } })(class extends android.view.View {
+    assignedListDraw() { }
+});
+const fieldList = [android.view.View.OnClickListener];
+class FieldHolder {
+    static interfaces = fieldList;
+}
+FieldHolder.interfaces.length = 0;
+var FieldList = NativeClass({ name: "com.example.FieldList", android: { interfaces: fieldList } })(class extends android.view.View {
+    fieldListDraw() { }
+});
+const otherHeldList = [android.view.View.OnClickListener];
+class OtherHolder {
+    static interfaces = otherHeldList;
+}
+OtherHolder.interfaces.length = 0;
+class OtherHeld extends android.view.View {
+    static interfaces = otherHeldList;
+    otherHeldDraw() { }
+}
+NativeClass({ name: "com.example.OtherHeld" })(OtherHeld);
+const ownList = [android.view.View.OnClickListener];
+class OwnList extends android.view.View {
+    static interfaces = ownList;
+    ownListDraw() { }
+}
+NativeClass({ name: "com.example.OwnList" })(OwnList);
+const ownPrototypeList = [android.view.View.OnLongClickListener];
+class OwnPrototypeList extends android.view.View {
+    ownPrototypeListDraw() { }
+}
+OwnPrototypeList.prototype.interfaces = ownPrototypeList;
+NativeClass({ name: "com.example.OwnPrototypeList" })(OwnPrototypeList);

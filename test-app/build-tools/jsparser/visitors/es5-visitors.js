@@ -565,7 +565,7 @@ var es5_visitors = (function() {
             return;
         }
         var interfaceList = options.hasInterfaces ? options.interfaces :
-            (legacy ? _resolveInterfaceList(legacy.node, legacy.scope, 0, true) : options.interfaces);
+            (legacy ? _resolveInterfaceList(legacy.node, legacy.scope, 0, true, legacy.node) : options.interfaces);
         if (interfaceList.unresolved.length) {
             // One reached through ns:native that the parser cannot name is the runtime's to report.
             var unnamed = interfaceList.unresolved.filter(function (entry) { return !entry.fromNsNative; });
@@ -1781,9 +1781,10 @@ var es5_visitors = (function() {
     /*
      *	The Java names in an interfaces list (`@Interfaces([...])` or extend's `interfaces: [...]`).
      *	`unresolved` lists the entries that could not be named statically: a class built from the
-     *	rest would not implement them.
+     *	rest would not implement them. `legacyDeclaration` is the value of the class's own legacy
+     *	interfaces when that is what is resolved.
      */
-    function _resolveInterfaceList(node, scope, depth, unsharedAliasesOnly) {
+    function _resolveInterfaceList(node, scope, depth, unsharedAliasesOnly, legacyDeclaration) {
         depth = depth || 0;
         var result = { names: [], unresolved: [] };
 
@@ -1812,7 +1813,7 @@ var es5_visitors = (function() {
         if (types.isIdentifier(node) && depth < MAX_ALIAS_DEPTH) {
             var binding = scope && scope.getBinding(node.name);
             var value = _constantValue(binding, node.name);
-            if (value && value.member === null && (!unsharedAliasesOnly || _onlyReadAsInterfaces(binding))) {
+            if (value && value.member === null && (!unsharedAliasesOnly || _onlyReadAsInterfaces(binding, legacyDeclaration))) {
                 return _resolveInterfaceList(value.init, binding.path.scope, depth + 1, unsharedAliasesOnly);
             }
         }
@@ -1824,8 +1825,10 @@ var es5_visitors = (function() {
     /*
      *	Whether every use of a list variable only hands it to an interfaces slot, so nothing can
      *	change the array before the runtime reads it: `const` stops reassignment, not mutation.
+     *	A field or an assignment exposes the list through its owner, so the only one allowed is
+     *	`legacyDeclaration`, the decorated class's own.
      */
-    function _onlyReadAsInterfaces(binding) {
+    function _onlyReadAsInterfaces(binding, legacyDeclaration) {
         var declaration = binding.path.parentPath;
         if (declaration && declaration.parentPath && declaration.parentPath.isExportNamedDeclaration()) {
             return false;
@@ -1835,12 +1838,9 @@ var es5_visitors = (function() {
             if (types.isObjectProperty(parent) && parent.value === reference.node) {
                 return _staticKey(parent) === "interfaces" && _interfacesOwner(reference.parentPath.parentPath);
             }
-            if (types.isClassProperty(parent) && parent.value === reference.node) {
-                return _staticKey(parent) === "interfaces";
-            }
-            if (types.isAssignmentExpression(parent, { operator: "=" }) && parent.right === reference.node) {
-                return types.isMemberExpression(parent.left) && !parent.left.computed &&
-                    types.isIdentifier(parent.left.property, { name: "interfaces" });
+            if ((types.isClassProperty(parent) && parent.value === reference.node) ||
+                (types.isAssignmentExpression(parent, { operator: "=" }) && parent.right === reference.node)) {
+                return reference.node === legacyDeclaration;
             }
             return types.isCallExpression(parent) && parent.arguments[0] === reference.node && types.isIdentifier(parent.callee) &&
                 !!currentConfig && parent.callee.name === currentConfig.interfacesDecoratorName;

@@ -484,6 +484,8 @@ describe("parser/js_parser tests", function () {
                 eagerDecoratedDraw: ["com.example.EagerDecorated", "android.view.View.OnClickListener"],
                 sharedListDraw: ["com.example.SharedList", "android.view.View.OnClickListener"],
                 deepSharedDraw: ["com.example.DeepShared", "android.view.View.OnClickListener"],
+                ownListDraw: ["com.example.OwnList", "android.view.View.OnClickListener"],
+                ownPrototypeListDraw: ["com.example.OwnPrototypeList", "android.view.View.OnLongClickListener"],
             };
             Object.keys(expected).forEach(method => {
                 const found = rowsWithMethod(method);
@@ -509,6 +511,9 @@ describe("parser/js_parser tests", function () {
                 protoTwiceDraw: ["option_sources.js:90:18", "an interfaces on its prototype assigned in more than one place"],
                 decoratedThenAssignedDraw: ["option_sources.js:96:1", "an interfaces on its prototype assigned in more than one place"],
                 heldListDraw: ["option_sources.js:105:97", "android.interfaces the static binding generator cannot name (heldList)"],
+                assignedListDraw: ["option_sources.js:118:109", "android.interfaces the static binding generator cannot name (assignedList)"],
+                fieldListDraw: ["option_sources.js:126:100", "android.interfaces the static binding generator cannot name (fieldList)"],
+                otherHeldDraw: ["option_sources.js:134:1", "interfaces the static binding generator cannot name (otherHeldList)"],
             };
             Object.keys(expected).forEach(method => {
                 const [site, reason] = expected[method];
