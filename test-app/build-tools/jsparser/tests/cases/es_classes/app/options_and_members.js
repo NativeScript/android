@@ -118,3 +118,17 @@ let SelfApplied = class extends android.view.View {
     selfAppliedDraw() { }
 };
 SelfApplied = NativeClass({ name: "com.example.SelfApplied" })(SelfApplied);
+var __decorate = function (decorators, target) {
+    for (var i = decorators.length - 1; i >= 0; i--) target = decorators[i](target) || target;
+    return target;
+};
+let ReplacedByDecorate = class extends android.view.View {
+    replacedByDecorateDraw() { }
+};
+ReplacedByDecorate = __decorate([replaceClass], ReplacedByDecorate);
+NativeClass({ name: "com.example.ReplacedByDecorate" })(ReplacedByDecorate);
+let InterfacesDecorated = class extends android.view.View {
+    interfacesDecoratedDraw() { }
+};
+InterfacesDecorated = __decorate([Interfaces([android.view.View.OnClickListener])], InterfacesDecorated);
+NativeClass({ name: "com.example.InterfacesDecorated" })(InterfacesDecorated);

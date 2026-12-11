@@ -803,8 +803,9 @@ var es5_visitors = (function() {
     }
 
     // Whether a variable holds no class but this one: besides the class, it is only assigned
-    // what applying decorators to it returns, `X = __decorate([...], X)` or
-    // `X = NativeClass(...)(X)`. Any other call may return another class.
+    // what applying decorators to it returns, `X = __decorate([...], X)` with a decorator the
+    // parser reads in the list, or `X = NativeClass(...)(X)`. Any other call may return
+    // another class.
     function _holdsOnlyClass(binding, classNode) {
         function isClass(value) {
             while (types.isParenthesizedExpression(value)) {
@@ -824,7 +825,9 @@ var es5_visitors = (function() {
             }
             var args = value.arguments;
             if (args.length >= 2 && isBinding(args[args.length - 1], scope) && DECORATE_HELPER.test(_helperName(value.callee) || "")) {
-                return true;
+                return types.isArrayExpression(args[0]) && args[0].elements.some(function (decorator) {
+                    return _knownDecorator(decorator, scope);
+                });
             }
             return args.length > 0 && isBinding(args[0], scope) && !!_nativeClassApplication(value.callee, scope, currentConfig);
         }
@@ -841,6 +844,16 @@ var es5_visitors = (function() {
             var value = getRightExpression(violation.node);
             return isClass(value) || decorates(value, violation.scope);
         });
+    }
+
+    // NativeClass, or the legacy JavaProxy or Interfaces decorator.
+    function _knownDecorator(expression, scope) {
+        if (_nativeClassDecorator(expression, scope, currentConfig)) {
+            return true;
+        }
+        return types.isCallExpression(expression) && types.isIdentifier(expression.callee) &&
+            (expression.callee.name === currentConfig.interfacesDecoratorName ||
+                expression.callee.name === currentConfig.extendDecoratorName);
     }
 
     // The variable a class is assigned to, which a `__decorate` call is passed.
