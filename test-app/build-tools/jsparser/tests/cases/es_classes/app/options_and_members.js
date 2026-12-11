@@ -90,3 +90,17 @@ const interfaces = [android.view.View.OnClickListener];
 var ShorthandList = NativeClass({ name: "com.example.ShorthandList", android: { interfaces } })(class extends android.view.View {
     shorthandListDraw() { }
 });
+var GlobalNamed = global.NativeClass({ name: "com.example.GlobalNamed" })(class extends android.view.View {
+    globalNamedDraw() { }
+});
+var VoidAndroid = NativeClass({ name: "com.example.VoidAndroid", android: void 0 })(class extends android.view.View {
+    voidAndroidDraw() { }
+});
+var InitAccessor = NativeClass()(class extends android.view.View {
+    get init() { return 0; }
+    initAccessorDraw() { }
+});
+var ComputedAccessor = NativeClass()(class extends android.view.View {
+    get [Symbol.toStringTag]() { return "ComputedAccessor"; }
+    computedAccessorDraw() { }
+});

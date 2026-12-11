@@ -1141,7 +1141,7 @@ var es5_visitors = (function() {
             var name = types.isStringLiteral(member.key) ? member.key.value :
                 (!member.computed && types.isIdentifier(member.key) ? member.key.name : null);
             if (name === null) {
-                result.dynamic = true;
+                result.dynamic = result.dynamic || member.kind === "method";
                 continue;
             }
             if (name === "init") {
