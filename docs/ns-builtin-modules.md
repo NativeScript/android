@@ -443,8 +443,11 @@ before then, through a Java field the base constructor set, read by a static
 getter during the class's registration or by the constructor before `super()`.
 Reaching it then throws a `TypeError`: "The JavaScript object of
 `org.example.MyClass` is not available until its constructor calls super()".
-An `error` listener for that constructor that reaches the instance gets a plain
-Java object, not an instance of the class. This is unsupported.
+If the constructor throws before `super()`, or returns without calling it, an
+`error` listener for that error that reaches the instance gets an instance of
+the class whose methods work, but which its constructor did not initialize.
+When the error reaches Java instead, that object is released, and a later call
+that initializes the instance constructs it again.
 
 *Platform note (Android):* a Java constructor that calls a method the class
 overrides runs the class's constructor at that call, before the Java

@@ -1433,6 +1433,63 @@ describe("NativeClass ES classes", function () {
             expect(instance.prop).toBe("set");
         });
 
+        it("gives an error listener the instance, with its class's methods, when the constructor Java started does not complete", raisesGlobalErrors(function (done) {
+            var Base = com.tns.tests.SelfPublishingBase;
+            var mode;
+            var Failing = NativeClass()(class extends com.tns.tests.SelfPublishingBase {
+                constructor(options) {
+                    if (options && options[NATIVE]) {
+                        if (mode === "throw") {
+                            throw new Error("incomplete construction: threw");
+                        }
+                        return {};
+                    }
+                    super(options);
+                }
+                describe() {
+                    return "js:" + (this.prop || "none");
+                }
+            });
+            var seen = [];
+            function onError(e) {
+                var message = String(e.error && e.error.message);
+                if (message.indexOf("incomplete construction") === -1 && message.indexOf("without calling super") === -1) {
+                    return;
+                }
+                var instance = Base.last;
+                seen.push({ instance: instance, isInstance: instance instanceof Failing, described: String(Base.describeLast()) });
+            }
+            global.addEventListener("error", onError);
+            var JavaCreated = com.tns.tests.JavaCreated;
+            var created = [];
+            function createLater(nextMode, then) {
+                mode = nextMode;
+                JavaCreated.newInstanceLater(Failing.class);
+                var turns = 0;
+                (function poll() {
+                    if (JavaCreated.created === null && turns++ < 50) {
+                        setTimeout(poll, 10);
+                        return;
+                    }
+                    created.push(JavaCreated.created);
+                    JavaCreated.created = null;
+                    then();
+                })();
+            }
+            createLater("throw", function () {
+                createLater("return", function () {
+                    global.removeEventListener("error", onError);
+                    expect(seen.length).toBe(2);
+                    seen.forEach(function (entry, i) {
+                        expect(entry.isInstance).toBe(true);
+                        expect(entry.described).toBe("js:none");
+                        expect(entry.instance).toBe(created[i]);
+                    });
+                    done();
+                });
+            });
+        }));
+
         it("warns, naming the class Java gets, when Java creates a class that two classes share by name", function () {
             var name = "com.tns.tests.esclasses." + "SharedByName";
             var runs = [];

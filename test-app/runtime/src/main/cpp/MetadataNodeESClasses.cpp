@@ -909,8 +909,37 @@ bool MetadataNode::TryConstructESInstanceFromJava(Isolate* isolate, JNIEnv* env,
     state->pending.pop_back();
     constructing.End();
 
+    // Linked before the error is reported, so a listener that reaches the instance gets it.
+    Local<Object> unconstructed;
+    if (!pending.consumed) {
+        // The constructor threw before super(), or never reached it: the instance still
+        // takes the class's methods, so Java's calls into it are not lost.
+        __android_log_print(ANDROID_LOG_ERROR, "JS",
+                            "The constructor of %s did not complete for an instance Java created; its "
+                            "methods are bound without it.",
+                            DottedName(jniName).c_str());
+        const Persistent<ObjectTemplate>* instanceTemplate = nullptr;
+        DispatchOverrides* dispatchOverrides = nullptr;
+        unconstructed = CreateExtendedJSWrapper(isolate, objectManager, jniName, &instanceTemplate, &dispatchOverrides);
+        if (unconstructed.IsEmpty()) {
+            throw NativeScriptException("Failed to create JavaScript extend wrapper for class '" + jniName + "'");
+        }
+        V8SetPrivateValue(isolate, unconstructed, V8StringConstants::GetImplementationObjectPrivate(isolate),
+                          Local<Object>::New(isolate, *data->ext->implementationObject));
+        objectManager->Link(unconstructed, javaObjectID, clazz, ObjectManager::LinkKind::kExtended,
+                            instanceTemplate, dispatchOverrides);
+    }
+    // An error that reaches Java leaves nothing linked, as when no JS ran: Java's
+    // initInstance then constructs the instance again rather than find it initialized.
+    auto releaseUnconstructed = [&]() {
+        if (!unconstructed.IsEmpty()) {
+            objectManager->ReleaseLink(unconstructed);
+        }
+    };
+
     if (!constructed && tc.HasCaught()) {
         if (!NativeScriptException::ContainUncaughtCallbackException(isolate, tc)) {
+            releaseUnconstructed();
             throw NativeScriptException(tc, "The constructor of " + DottedName(jniName) +
                                             " failed for an instance Java created");
         }
@@ -921,27 +950,9 @@ bool MetadataNode::TryConstructESInstanceFromJava(Isolate* isolate, JNIEnv* env,
         TryCatch reportTc(isolate);
         isolate->ThrowException(Exception::Error(V8String(isolate, message)));
         if (!NativeScriptException::ContainUncaughtCallbackException(isolate, reportTc)) {
+            releaseUnconstructed();
             throw NativeScriptException(reportTc, message);
         }
-    }
-
-    if (!pending.consumed) {
-        // The constructor threw before super(), or never reached it: the instance still
-        // takes the class's methods, so Java's calls into it are not lost.
-        __android_log_print(ANDROID_LOG_ERROR, "JS",
-                            "The constructor of %s did not complete for an instance Java created; its "
-                            "methods are bound without it.",
-                            DottedName(jniName).c_str());
-        const Persistent<ObjectTemplate>* instanceTemplate = nullptr;
-        DispatchOverrides* dispatchOverrides = nullptr;
-        auto wrapper = CreateExtendedJSWrapper(isolate, objectManager, jniName, &instanceTemplate, &dispatchOverrides);
-        if (wrapper.IsEmpty()) {
-            throw NativeScriptException("Failed to create JavaScript extend wrapper for class '" + jniName + "'");
-        }
-        V8SetPrivateValue(isolate, wrapper, V8StringConstants::GetImplementationObjectPrivate(isolate),
-                          Local<Object>::New(isolate, *data->ext->implementationObject));
-        objectManager->Link(wrapper, javaObjectID, clazz, ObjectManager::LinkKind::kExtended, instanceTemplate,
-                            dispatchOverrides);
     }
 
     return true;

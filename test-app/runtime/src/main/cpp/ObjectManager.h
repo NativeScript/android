@@ -141,6 +141,10 @@ class ObjectManager {
 
   void ReleaseNativeCounterpart(v8::Local<v8::Object>& object);
 
+  // As ReleaseNativeCounterpart, for a link the runtime drops itself: not counted as
+  // an explicit release.
+  void ReleaseLink(const v8::Local<v8::Object>& owner);
+
   /*
    * Java's construction of an instance, until its class's constructor has run: the
    * instance's JS object is the one that constructor links, so making a wrapper for it

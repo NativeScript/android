@@ -2134,6 +2134,11 @@ void ObjectManager::ReleaseNativeCounterpart(v8::Local<v8::Object>& object) {
     throw NativeScriptException("Trying to release a non native object!");
   }
 
+  ReleaseLink(owner);
+  m_lifetimeStats.releasedExplicitly++;
+}
+
+void ObjectManager::ReleaseLink(const Local<Object>& owner) {
   auto javaObjectID = LinkedIdOf(owner);
 
   JEnv env;
@@ -2141,7 +2146,6 @@ void ObjectManager::ReleaseNativeCounterpart(v8::Local<v8::Object>& object) {
   env.CallVoidMethod(m_javaRuntimeObject, RELEASE_NATIVE_INSTANCE_METHOD_ID,
                      javaObjectID);
   m_releaseCount++;
-  m_lifetimeStats.releasedExplicitly++;
   // What weak collections keyed on the object stays keyed on the released
   // canary, now a plain JS object, for as long as it lives.
   KeepWeakCollectionKey(javaObjectID);
