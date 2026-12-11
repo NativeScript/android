@@ -422,6 +422,63 @@ describe("Wrapper lifetime modes", function () {
         expect(typeof made.hashCode()).toBe("number");
     });
 
+    it("rebuilds an ES class instance with its class and state, without running its constructor again", function () {
+        var NativeClass = require("ns:interop").NativeClass;
+        var runs = 0;
+        var Counted = NativeClass()(class extends java.lang.Object {
+            constructor(...args) {
+                super(...args);
+                runs++;
+                this.label = "js";
+            }
+            toString() {
+                return "counted:" + this.label;
+            }
+        });
+        var ByName = NativeClass({ name: "com.tns.tests.esclasses.CanaryByJavaName" })(class extends java.lang.Object {
+            constructor(...args) {
+                super(...args);
+                runs++;
+                this.label = "js";
+            }
+            toString() {
+                return "counted:" + this.label;
+            }
+        });
+        var rebuilds = stats().canaryRebuilds;
+        var prototypes = (function () {
+            var fromJs = new Counted();
+            var fromJava = fromJs.getClass().newInstance();
+            fromJava.label = "java";
+            var byName = new com.tns.tests.esclasses.CanaryByJavaName();
+            byName.label = "name";
+            var list = new java.util.ArrayList();
+            list.add(fromJs);
+            list.add(fromJava);
+            list.add(byName);
+            Holder.held = list;
+            return [fromJs, fromJava, byName].map(Object.getPrototypeOf);
+        })();
+        expect(runs).toBe(3);
+        collectBoth();
+        collectJava();
+
+        var list = Holder.held;
+        var instances = [list.get(0), list.get(1), list.get(2)];
+        if (canary) {
+            expect(stats().canaryRebuilds).toBeGreaterThan(rebuilds + 2);
+        }
+        [[Counted, "js"], [Counted, "java"], [ByName, "name"]].forEach(function (expected, i) {
+            var instance = instances[i];
+            expect(Object.getPrototypeOf(instance)).toBe(prototypes[i]);
+            expect(instance instanceof expected[0]).toBe(true);
+            expect(instance.label).toBe(expected[1]);
+            expect(String(java.lang.String.valueOf(instance))).toBe("counted:" + expected[1]);
+            expect(list.get(i)).toBe(instance);
+        });
+        expect(runs).toBe(3);
+    });
+
     it("keeps the state a TypeScript-style subclass sets in its constructor", function () {
         var Greeter = (function (_super) {
             __extends(Greeter, _super);
