@@ -483,6 +483,7 @@ describe("parser/js_parser tests", function () {
                 eagerInnerInterfacesDraw: ["com.example.EagerInnerInterfaces", "android.view.View.OnClickListener"],
                 eagerDecoratedDraw: ["com.example.EagerDecorated", "android.view.View.OnClickListener"],
                 sharedListDraw: ["com.example.SharedList", "android.view.View.OnClickListener"],
+                deepSharedDraw: ["com.example.DeepShared", "android.view.View.OnClickListener"],
             };
             Object.keys(expected).forEach(method => {
                 const found = rowsWithMethod(method);

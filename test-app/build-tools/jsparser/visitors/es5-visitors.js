@@ -1083,8 +1083,23 @@ var es5_visitors = (function() {
      *	Whether every use of an options variable only hands it to NativeClass, directly or as the
      *	`android` of options that are, so nothing can change the object before the runtime reads
      *	it: `const` stops reassignment, not mutation.
+     *	Memoized: options variables shared at every level make the walk exponential.
      */
+    var onlyReadAsOptionsResults = new WeakMap();
+
     function _onlyReadAsOptions(binding, depth) {
+        var results = onlyReadAsOptionsResults.get(binding);
+        if (!results) {
+            results = [];
+            onlyReadAsOptionsResults.set(binding, results);
+        }
+        if (results[depth] === undefined) {
+            results[depth] = _checkOnlyReadAsOptions(binding, depth);
+        }
+        return results[depth];
+    }
+
+    function _checkOnlyReadAsOptions(binding, depth) {
         var declaration = binding.path.parentPath;
         if (depth >= MAX_ALIAS_DEPTH || (declaration && declaration.parentPath && declaration.parentPath.isExportNamedDeclaration())) {
             return false;
