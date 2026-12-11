@@ -1771,7 +1771,7 @@ describe("NativeClass ES classes", function () {
             }
         });
 
-        it("generates a class in place of a named prebuilt one that implements an interface the class dropped before it registered", function () {
+        it("keeps a named prebuilt class that implements an interface the class dropped before it registered, and warns", function () {
             var NamedExtra = NativeClass({ name: "com.tns.tests.esclasses.NamedExtraInterface" })(class extends java.util.ArrayList {
                 static interfaces = [java.lang.Runnable];
                 run() {}
@@ -1781,9 +1781,12 @@ describe("NativeClass ES classes", function () {
                 return new NamedExtra();
             });
 
-            expect(java.lang.Runnable.class.isAssignableFrom(instance.getClass())).toBe(false);
-            expect(String(instance.getClass().getName())).not.toBe("com.tns.tests.esclasses.NamedExtraInterface");
-            expectRejectedPrebuilt(instance, "com.tns.tests.esclasses.NamedExtraInterface", "implements java.lang.Runnable, which its JavaScript class does not list");
+            expect(String(instance.getClass().getName())).toBe("com.tns.tests.esclasses.NamedExtraInterface");
+            expect(NamedExtra.class.equals(instance.getClass())).toBe(true);
+            expect(java.lang.Runnable.class.isAssignableFrom(instance.getClass())).toBe(true);
+            expect(generatedAtRuntime(instance.getClass())).toBe(false);
+            expect(com.tns.tests.LogcatUtil.countJsWarnings("com.tns.tests.esclasses.NamedExtraInterface",
+                "implements java.lang.Runnable, which its JavaScript class does not list")).toBe(1);
         });
     });
 

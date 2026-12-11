@@ -163,6 +163,18 @@ describe("Interfaces of prebuilt classes", function () {
         expectRejectedPrebuilt(instance, "RemovedMember", "overrides toString, which its JavaScript class does not define");
     });
 
+    it("loads from the APK a class whose member overriding a Java method has a value other than a function", function () {
+        var ValueMember = java.lang.Object.extend({
+            toString: "not a function",
+            valueMemberMarker: function () {
+            }
+        });
+        var instance = new ValueMember();
+
+        expect(runtimeGeneratedEntries(instance.getClass().getName())).toEqual([]);
+        expect(instance.getClass().getDeclaredMethod("toString", []) !== null).toBe(true);
+    });
+
     it("generates a class in place of a prebuilt one that implements an interface dropped before the class is used, and warns", function () {
         var ExtraInterface = (function (_super) {
             __extends(ExtraInterface, _super);

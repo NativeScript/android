@@ -724,9 +724,11 @@ What the generator reads:
 The runtime checks a prebuilt class against the JavaScript class before using
 it: an anonymous class must have the base, the interfaces and the members the
 script gives it, and no other interfaces or overrides, and a named one
-(`.extend("a.b.C", {...})`, `@JavaProxy`) the base class and interfaces and no
-other interfaces. When they differ it logs a warning and generates
-the class instead. A named class generated this way is named `a.b.C_runtime`:
+(`.extend("a.b.C", {...})`, `@JavaProxy`) the base class and interfaces. When
+they differ it logs a warning and generates the class instead. A named class
+that implements interfaces the script does not list is still used, with a
+warning, since Android may create it by its name; Java calls to those
+interfaces' methods fail unless the script defines them. A named class generated this way is named `a.b.C_runtime`:
 the APK's `a.b.C` still answers every Java lookup of `a.b.C`, so Android keeps
 creating that class for a component the manifest names. Such an instance gets
 the JavaScript implementation only when the prebuilt class extends the

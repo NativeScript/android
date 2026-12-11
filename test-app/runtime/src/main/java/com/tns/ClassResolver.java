@@ -12,7 +12,7 @@ class ClassResolver {
         this.classStorageService = classStorageService;
     }
 
-    Class<?> resolveClass(String baseClassName, String fullClassName, DexFactory dexFactory, String[] methodOverrides, String[] implementedInterfaces, boolean isInterface, boolean hasExplicitName) throws ClassNotFoundException, IOException {
+    Class<?> resolveClass(String baseClassName, String fullClassName, DexFactory dexFactory, String[] methodOverrides, String[] implementedInterfaces, String[] valueMembers, boolean isInterface, boolean hasExplicitName) throws ClassNotFoundException, IOException {
         String canonicalClassName = fullClassName.replace('/', '.');
         String canonicalBaseClassName = baseClassName.replace('/', '.');
         String name = "";
@@ -23,14 +23,14 @@ class ClassResolver {
 
         // if binding generate proxy or load pregenerated
         if (isBindingClass) {
-            clazz = dexFactory.resolveClass(canonicalBaseClassName, name, className, methodOverrides, implementedInterfaces, isInterface, hasExplicitName);
+            clazz = dexFactory.resolveClass(canonicalBaseClassName, name, className, methodOverrides, implementedInterfaces, valueMembers, isInterface, hasExplicitName);
         }
 
         if (clazz == null) {
             try {
                 clazz = classStorageService.retrieveClass(className);
                 if (hasExplicitName) {
-                    clazz = dexFactory.resolveNamedClass(clazz, canonicalBaseClassName, name, className, methodOverrides, implementedInterfaces, isInterface);
+                    clazz = dexFactory.resolveNamedClass(clazz, canonicalBaseClassName, name, className, methodOverrides, implementedInterfaces, valueMembers, isInterface);
                 }
             } catch (LookedUpClassNotFound notFound) {
                 // A named proxy (`Base.extend('a.b.C', {...})` / @JavaProxy)
@@ -40,7 +40,7 @@ class ClassResolver {
                 // and interfaces alike, so supply the class the same way
                 // anonymous extends are supplied.
                 try {
-                    clazz = dexFactory.resolveClass(canonicalBaseClassName, name, className, methodOverrides, implementedInterfaces, isInterface, hasExplicitName);
+                    clazz = dexFactory.resolveClass(canonicalBaseClassName, name, className, methodOverrides, implementedInterfaces, valueMembers, isInterface, hasExplicitName);
                 } catch (Throwable generationFailure) {
                     // The precise not-found is the actionable error; a failed
                     // generation attempt is its detail, not its replacement.
