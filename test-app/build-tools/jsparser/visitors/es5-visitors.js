@@ -995,10 +995,43 @@ var es5_visitors = (function() {
             var binding = scope && scope.getBinding(node.name);
             var value = _constantValue(binding, node.name);
             if (value && value.member === null) {
-                return _staticObject(value.init, binding.path.scope, depth + 1);
+                return _onlyReadAsOptions(binding, depth) ? _staticObject(value.init, binding.path.scope, depth + 1) : { escapes: true };
             }
         }
         return null;
+    }
+
+    /*
+     *	Whether every use of an options variable only hands it to NativeClass, directly or as the
+     *	`android` of options that are, so nothing can change the object before the runtime reads
+     *	it: `const` stops reassignment, not mutation.
+     */
+    function _onlyReadAsOptions(binding, depth) {
+        var declaration = binding.path.parentPath;
+        if (depth >= MAX_ALIAS_DEPTH || (declaration && declaration.parentPath && declaration.parentPath.isExportNamedDeclaration())) {
+            return false;
+        }
+        return binding.referencePaths.every(function (reference) {
+            var parent = reference.parentPath;
+            if (parent.isObjectProperty() && parent.node.value === reference.node && _staticKey(parent.node) === "android") {
+                return _handedToNativeClass(parent.parentPath, depth);
+            }
+            return _handedToNativeClass(reference, depth);
+        });
+    }
+
+    // Whether an expression is NativeClass's options argument, or the initializer of a
+    // variable only read as such.
+    function _handedToNativeClass(path, depth) {
+        var parent = path.parentPath;
+        if (parent.isCallExpression() && parent.node.arguments[0] === path.node) {
+            return !!currentConfig && _isNativeClass(parent.node.callee, parent.scope, currentConfig);
+        }
+        if (parent.isVariableDeclarator() && parent.node.init === path.node && types.isIdentifier(parent.node.id)) {
+            var binding = parent.scope.getBinding(parent.node.id.name);
+            return !!binding && binding.constant && _onlyReadAsOptions(binding, depth + 1);
+        }
+        return false;
     }
 
     function _staticKey(property) {
@@ -1039,6 +1072,10 @@ var es5_visitors = (function() {
             result.problem = "NativeClass options that are not an object literal";
             return result;
         }
+        if (options.escapes) {
+            result.problem = "NativeClass options in a variable used for more than NativeClass options, which may change them";
+            return result;
+        }
         if (_inheritsProperties(options.node)) {
             result.problem = "NativeClass options that set their prototype with __proto__";
             return result;
@@ -1068,6 +1105,10 @@ var es5_visitors = (function() {
         }
         if (properties.android && !_isNullish(properties.android.value, options.scope)) {
             var android = _staticObject(properties.android.value, options.scope);
+            if (android && android.escapes) {
+                result.problem = "NativeClass android options in a variable used for more than NativeClass options, which may change them";
+                return result;
+            }
             if (android && _inheritsProperties(android.node)) {
                 result.problem = "NativeClass android options that set their prototype with __proto__";
                 return result;

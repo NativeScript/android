@@ -473,6 +473,8 @@ describe("parser/js_parser tests", function () {
         it("binds the options and interfaces nothing can change before the runtime reads them", function () {
             const expected = {
                 ownProtoKeyDraw: ["com.example.OwnProtoKey", ""],
+                sharedOptionsDraw: ["com.example.SharedOptions", "android.view.View.OnClickListener"],
+                sharedAndroidDraw: ["com.example.SharedAndroid", "android.view.View.OnClickListener"],
             };
             Object.keys(expected).forEach(method => {
                 const found = rowsWithMethod(method);
@@ -486,6 +488,9 @@ describe("parser/js_parser tests", function () {
             const expected = {
                 protoAndroidDraw: ["option_sources.js:2:147", "NativeClass android options that set their prototype with __proto__"],
                 protoOptionsDraw: ["option_sources.js:5:87", "NativeClass options that set their prototype with __proto__"],
+                mutatedAndroidDraw: ["option_sources.js:13:99", "NativeClass android options in a variable used for more than NativeClass options"],
+                mutatedOptionsDraw: ["option_sources.js:18:50", "NativeClass options in a variable used for more than NativeClass options"],
+                heldAndroidDraw: ["option_sources.js:24:90", "NativeClass android options in a variable used for more than NativeClass options"],
             };
             Object.keys(expected).forEach(method => {
                 const [site, reason] = expected[method];

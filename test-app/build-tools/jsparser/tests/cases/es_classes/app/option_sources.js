@@ -8,3 +8,27 @@ var ProtoOptions = NativeClass({ "__proto__": { name: "com.example.ProtoOptions"
 var OwnProtoKey = NativeClass({ name: "com.example.OwnProtoKey", ["__proto__"]: { name: "com.example.Ignored" } })(class extends android.view.View {
     ownProtoKeyDraw() { }
 });
+const mutatedAndroid = { interfaces: [android.view.View.OnClickListener] };
+mutatedAndroid.interfaces = [];
+var MutatedAndroid = NativeClass({ name: "com.example.MutatedAndroid", android: mutatedAndroid })(class extends android.view.View {
+    mutatedAndroidDraw() { }
+});
+const mutatedOptions = { name: "com.example.MutatedOptions" };
+mutatedOptions.name = "com.example.Renamed";
+var MutatedOptions = NativeClass(mutatedOptions)(class extends android.view.View {
+    mutatedOptionsDraw() { }
+});
+const heldAndroid = { interfaces: [android.view.View.OnClickListener] };
+const holder = { android: heldAndroid };
+holder.android.interfaces = [];
+var HeldAndroid = NativeClass({ name: "com.example.HeldAndroid", android: heldAndroid })(class extends android.view.View {
+    heldAndroidDraw() { }
+});
+const sharedAndroid = { interfaces: [android.view.View.OnClickListener] };
+const sharedOptions = { name: "com.example.SharedOptions", android: sharedAndroid };
+var SharedOptions = NativeClass(sharedOptions)(class extends android.view.View {
+    sharedOptionsDraw() { }
+});
+var SharedAndroid = NativeClass({ name: "com.example.SharedAndroid", android: sharedAndroid })(class extends android.view.View {
+    sharedAndroidDraw() { }
+});
