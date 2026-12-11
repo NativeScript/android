@@ -1788,6 +1788,29 @@ describe("NativeClass ES classes", function () {
             expect(java.io.Flushable.class.isAssignableFrom(instance.getClass())).toBe(true);
         });
 
+        it("does not prebuild a class under a name the file changes in its options", function () {
+            const writtenOptions = { name: "com.tns.tests.esclasses.WrittenOptionsFirst" };
+            writtenOptions.name = "com.tns.tests.esclasses.WrittenOptionsSecond";
+            var Second = NativeClass(writtenOptions)(class extends java.lang.Object {
+                toString() {
+                    return "second";
+                }
+            });
+            var First = NativeClass({ name: ["com", "tns", "tests", "esclasses", "WrittenOptionsFirst"].join(".") })(class extends java.lang.Object {
+                hashCode() {
+                    return 42;
+                }
+            });
+            var first = new First();
+            var second = new Second();
+
+            expect(String(first.getClass().getName())).toBe("com.tns.tests.esclasses.WrittenOptionsFirst");
+            expect(declaresMethod(first.getClass(), "hashCode")).toBe(true);
+            expect(java.util.Objects.hashCode(first)).toBe(42);
+            expect(String(second.getClass().getName())).toBe("com.tns.tests.esclasses.WrittenOptionsSecond");
+            expect(String(java.lang.String.valueOf(second))).toBe("second");
+        });
+
         it("keeps a named prebuilt class that implements an interface the class dropped before it registered, and warns", function () {
             var NamedExtra = NativeClass({ name: "com.tns.tests.esclasses.NamedExtraInterface" })(class extends java.util.ArrayList {
                 static interfaces = [java.lang.Runnable];

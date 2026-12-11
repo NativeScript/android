@@ -997,7 +997,8 @@ var es5_visitors = (function() {
         return staticList || prototypeList;
     }
 
-    // An object literal, written in place or held by a constant.
+    // An object literal, written in place or held by a constant. `changed` instead when the
+    // file writes to the constant.
     function _staticObject(node, scope, depth) {
         depth = depth || 0;
         if (types.isObjectExpression(node)) {
@@ -1007,10 +1008,55 @@ var es5_visitors = (function() {
             var binding = scope && scope.getBinding(node.name);
             var value = _constantValue(binding, node.name);
             if (value && value.member === null) {
+                if (_writtenThrough(binding)) {
+                    return { changed: node.name };
+                }
                 return _staticObject(value.init, binding.path.scope, depth + 1);
             }
         }
         return null;
+    }
+
+    // Array methods that change the array they are called on.
+    var CHANGING_ARRAY_METHODS = ["copyWithin", "fill", "pop", "push", "reverse", "shift", "sort", "splice", "unshift"];
+
+    var writtenBindings = new WeakMap();
+
+    /*
+     *	Whether the file writes to the value of binding, or to a value it holds, through the
+     *	binding's own name: assigns, updates or deletes a property, or calls an array method that
+     *	changes the array. Writes through other names that reach the value are not seen.
+     */
+    function _writtenThrough(binding) {
+        var cached = writtenBindings.get(binding);
+        if (cached !== undefined) {
+            return cached;
+        }
+        var written = binding.referencePaths.some(function (reference) {
+            var outermost = reference;
+            while (outermost.parentPath && outermost.parentPath.isMemberExpression() &&
+                outermost.parentPath.node.object === outermost.node) {
+                outermost = outermost.parentPath;
+            }
+            if (outermost === reference) {
+                return false;
+            }
+            var parent = outermost.parentPath;
+            if (parent.isAssignmentExpression() && parent.node.left === outermost.node) {
+                return true;
+            }
+            if (parent.isUpdateExpression() || parent.isUnaryExpression({ operator: "delete" })) {
+                return true;
+            }
+            if (parent.isCallExpression() && parent.node.callee === outermost.node) {
+                var method = outermost.node.computed ? (types.isStringLiteral(outermost.node.property) ? outermost.node.property.value : null) :
+                    outermost.node.property.name;
+                return method === null || CHANGING_ARRAY_METHODS.indexOf(method) !== -1;
+            }
+            return false;
+        });
+        writtenBindings.set(binding, written);
+        return written;
     }
 
     function _staticKey(property) {
@@ -1051,7 +1097,11 @@ var es5_visitors = (function() {
             result.problem = "NativeClass options that are not an object literal";
             return result;
         }
-        var properties = _lastProperties(options.node, options.scope);
+        var properties = options.changed ? CHANGED : _lastProperties(options.node, options.scope);
+        if (properties === CHANGED) {
+            result.problem = "NativeClass options the file changes after creating them";
+            return result;
+        }
         if (!properties) {
             result.problem = "NativeClass options built with a spread, a method or a computed key";
             return result;
@@ -1076,7 +1126,11 @@ var es5_visitors = (function() {
         }
         if (properties.android && !_isNullish(properties.android.value, properties.android.scope)) {
             var android = _staticObject(properties.android.value, properties.android.scope);
-            var androidProperties = android ? _lastProperties(android.node, android.scope) : null;
+            var androidProperties = !android ? null : android.changed ? CHANGED : _lastProperties(android.node, android.scope);
+            if (androidProperties === CHANGED) {
+                result.problem = "NativeClass android options the file changes after creating them";
+                return result;
+            }
             if (!androidProperties) {
                 result.problem = android ? "NativeClass android options built with a spread, a method or a computed key" :
                     "NativeClass android options that are not an object literal";
@@ -1090,6 +1144,9 @@ var es5_visitors = (function() {
         }
         return result;
     }
+
+    // _lastProperties of an object a spread reaches through a constant the file writes to.
+    var CHANGED = Object.freeze(Object.create(null));
 
     // Read once per object literal: constants can spread one another many times over.
     var lastPropertiesByObject = new WeakMap();
@@ -1119,9 +1176,12 @@ var es5_visitors = (function() {
         for (var i = 0; i < properties.length; i++) {
             if (types.isSpreadElement(properties[i])) {
                 var spread = depth < MAX_ALIAS_DEPTH ? _staticObject(properties[i].argument, scope) : null;
+                if (spread && spread.changed) {
+                    return CHANGED;
+                }
                 var spreadProperties = spread ? _lastProperties(spread.node, spread.scope, depth + 1) : null;
-                if (!spreadProperties) {
-                    return null;
+                if (!spreadProperties || spreadProperties === CHANGED) {
+                    return spreadProperties;
                 }
                 for (var spreadKey in spreadProperties) {
                     result[spreadKey] = spreadProperties[spreadKey];
@@ -1691,6 +1751,10 @@ var es5_visitors = (function() {
             var binding = scope && scope.getBinding(node.name);
             var value = _constantValue(binding, node.name);
             if (value && value.member === null) {
+                if (_writtenThrough(binding)) {
+                    result.unresolved.push(node.name + ", which the file changes");
+                    return result;
+                }
                 return _resolveInterfaceList(value.init, binding.path.scope, depth + 1);
             }
         }
