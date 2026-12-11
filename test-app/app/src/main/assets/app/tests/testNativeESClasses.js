@@ -579,6 +579,30 @@ describe("NativeClass ES classes", function () {
             expect(service.prop).toBe("set");
         });
 
+        it("runs a prebuilt Service's constructor once when JS constructs it by its Java name", function () {
+            var natives = [];
+            var bound;
+            var ByName = NativeClass({ name: "com.tns.tests.esclasses.ServiceByJavaName" })(class extends android.app.Service {
+                constructor(...args) {
+                    super(...args);
+                    natives.push(args[0] && args[0][NATIVE]);
+                    this.prop = "set";
+                }
+                onBind() {
+                    bound = this;
+                    return null;
+                }
+            });
+            var service = new com.tns.tests.esclasses.ServiceByJavaName();
+            android.app.Service.class.getMethod("onCreate", []).invoke(service, []);
+            android.app.Service.class.getMethod("onBind", [android.content.Intent.class]).invoke(service, [null]);
+            expect(natives.length).toBe(1);
+            expect(natives[0].signature).toBe("()V");
+            expect(service instanceof ByName).toBe(true);
+            expect(service.prop).toBe("set");
+            expect(bound).toBe(service);
+        });
+
         it("gives classes with the same members their own Java classes", function () {
             var First = NativeClass()(class extends java.util.ArrayList {
                 constructor(options) {
@@ -1207,6 +1231,68 @@ describe("NativeClass ES classes", function () {
             var fromJs = new Legacy();
             expect(log).toEqual(["hook:null", "init:set"]);
             expect(fromJs.field).toBe("set");
+        });
+
+        describe("constructed through any path", function () {
+            function expectConstructedOnce(instance, Class, natives) {
+                expect(natives.length).toBe(1);
+                expect(instance instanceof Class).toBe(true);
+                expect(instance.prop).toBe("set");
+                expect(String(com.tns.tests.ArgsConstructedBase.describeFromJava(instance))).toBe("js:set:a:2");
+            }
+
+            it("by new on the class", function () {
+                var natives = [];
+                var ByNew = NativeClass({ name: "com.tns.tests.esclasses.ArgsByNew" })(class extends com.tns.tests.ArgsConstructedBase {
+                    constructor(...args) {
+                        super(...args);
+                        natives.push(args[0] && args[0][NATIVE]);
+                        this.prop = "set";
+                    }
+                    describe() {
+                        return "js:" + this.prop + ":" + this.label + ":" + this.count;
+                    }
+                });
+                var instance = new ByNew("a", 2);
+                expectConstructedOnce(instance, ByNew, natives);
+                expect(natives[0]).toBeUndefined();
+            });
+
+            it("by Java", function () {
+                var natives = [];
+                var ByJava = NativeClass({ name: "com.tns.tests.esclasses.ArgsByJava" })(class extends com.tns.tests.ArgsConstructedBase {
+                    constructor(...args) {
+                        super(...args);
+                        natives.push(args[0] && args[0][NATIVE]);
+                        this.prop = "set";
+                    }
+                    describe() {
+                        return "js:" + this.prop + ":" + this.label + ":" + this.count;
+                    }
+                });
+                var instance = com.tns.tests.ArgsConstructedBase.create(ByJava.class, "a", 2);
+                expectConstructedOnce(instance, ByJava, natives);
+                expect(natives[0].signature).toBe("(Ljava/lang/String;I)V");
+                expect(natives[0].args).toEqual(["a", 2]);
+            });
+
+            it("by new on its Java name, with the Java constructor JS picked", function () {
+                var natives = [];
+                var ByName = NativeClass({ name: "com.tns.tests.esclasses.ArgsByJavaName" })(class extends com.tns.tests.ArgsConstructedBase {
+                    constructor(...args) {
+                        super(...args);
+                        natives.push(args[0] && args[0][NATIVE]);
+                        this.prop = "set";
+                    }
+                    describe() {
+                        return "js:" + this.prop + ":" + this.label + ":" + this.count;
+                    }
+                });
+                var first = new com.tns.tests.esclasses.ArgsByJavaName("a", 2);
+                expectConstructedOnce(first, ByName, natives);
+                expect(natives[0].signature).toBe("(Ljava/lang/String;I)V");
+                expect(natives[0].args).toEqual(["a", 2]);
+            });
         });
 
         it("registers a named class on the first instance Java creates, before JS uses it", function () {

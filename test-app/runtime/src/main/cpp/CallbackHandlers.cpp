@@ -79,6 +79,9 @@ void CallbackHandlers::Init(Isolate *isolate) {
                                                  "(Ljava/lang/Class;IJ)Ljava/lang/Object;");
         NS_CHECK(NEW_INTERFACE_PROXY_ID != nullptr);
 
+        INIT_INSTANCE_METHOD_ID = env.GetStaticMethodID(RUNTIME_CLASS, "initInstance", "(Ljava/lang/Object;)V");
+        NS_CHECK(INIT_INSTANCE_METHOD_ID != nullptr);
+
         GET_TYPE_METADATA = env.GetStaticMethodID(RUNTIME_CLASS, "getTypeMetadata",
                                                   "(Ljava/lang/String;I)[Ljava/lang/String;");
         NS_CHECK(GET_TYPE_METADATA != nullptr);
@@ -312,6 +315,44 @@ bool CallbackHandlers::RegisterInstance(Isolate *isolate, const Local<Object> &j
     }
 
     return success;
+}
+
+Local<Object> CallbackHandlers::ConstructESClassByJavaName(Isolate *isolate, const string &className,
+                                                           const ArgsWrapper &argWrapper) {
+    auto runtime = Runtime::GetRuntime(isolate);
+    auto objectManager = runtime->GetObjectManager();
+    JavaCallScope javaCallScope(runtime);
+    JEnv env;
+
+    jclass clazz = ResolveClass(isolate, className, className, Local<Object>(), false);
+    const auto &mi = MethodCache::ResolveConstructorSignature(argWrapper, className, clazz, false);
+
+    jobject instance;
+    {
+        // No id is published: the generated constructor's initInstance must run the ES
+        // constructor, as for an instance Java creates, rather than take an enclosing
+        // JS construction's id.
+        ConstructionScope construction(runtime, -1, clazz);
+        JsArgConverter argConverter(argWrapper.args, mi.parsedSig);
+        instance = env.NewObjectA(clazz, mi.mid, argConverter.ToArgs());
+    }
+    JniLocalRef localInstance(instance);
+    if (localInstance.IsNull()) {
+        throw NativeScriptException("Failed to create the Java instance of " + className);
+    }
+
+    int javaObjectID = objectManager->FindObjectId(instance);
+    if (javaObjectID == -1) {
+        // Its constructor does not initialize it: an Application binding.
+        env.CallStaticVoidMethod(RUNTIME_CLASS, INIT_INSTANCE_METHOD_ID, instance);
+        javaObjectID = objectManager->FindObjectId(instance);
+    }
+    if (javaObjectID == -1) {
+        // A worker binding constructed off the main thread initializes on the main runtime.
+        throw NativeScriptException("An instance of " + className +
+                                    " belongs to another runtime and cannot be constructed here");
+    }
+    return objectManager->GetJsObjectByJavaObject(javaObjectID);
 }
 
 jclass CallbackHandlers::ResolveClass(Isolate *isolate, const string &baseClassName,
@@ -2295,6 +2336,7 @@ jmethodID CallbackHandlers::RESOLVE_CLASS_METHOD_ID = nullptr;
 jmethodID CallbackHandlers::HAS_COMPATIBLE_PREBUILT_CLASS_METHOD_ID = nullptr;
 jmethodID CallbackHandlers::REGISTER_CONSTRUCTED_INSTANCE_ID = nullptr;
 jmethodID CallbackHandlers::NEW_INTERFACE_PROXY_ID = nullptr;
+jmethodID CallbackHandlers::INIT_INSTANCE_METHOD_ID = nullptr;
 jmethodID CallbackHandlers::GET_TYPE_METADATA = nullptr;
 jmethodID CallbackHandlers::GET_DEFAULT_METHOD_NAMES = nullptr;
 jmethodID CallbackHandlers::ENABLE_VERBOSE_LOGGING_METHOD_ID = nullptr;

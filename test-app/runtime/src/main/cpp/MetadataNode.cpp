@@ -1716,11 +1716,17 @@ void MetadataNode::ClassConstructorCallback(const v8::FunctionCallbackInfo<v8::V
         auto isolate = info.GetIsolate();
         auto node = reinterpret_cast<MetadataNode*>(info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
 
-        SetInstanceMetadata(isolate, thiz, node);
-
         ArgsWrapper argWrapper(info, ArgType::Class);
 
         const auto& className = node->m_name;
+        // Its JS object is the ES instance, never `this`: one JS object per Java object.
+        if (IsESClassForJava(isolate, className)) {
+            info.GetReturnValue().Set(CallbackHandlers::ConstructESClassByJavaName(isolate, className, argWrapper));
+            return;
+        }
+
+        SetInstanceMetadata(isolate, thiz, node);
+
         bool success = CallbackHandlers::RegisterInstance(isolate, thiz, className, argWrapper, Local<Object>(), false, className);
     } catch (NativeScriptException& e) {
         e.ReThrowToV8();

@@ -422,6 +422,18 @@ While Java constructs an instance, the first construction of that class to reach
 `super()` without Java's options takes Java's instance, so a constructor that
 creates another instance of its own class does so after `super()`.
 
+However an instance is created, by JS or by Java, the class's constructor runs
+for it exactly once, and the one JS object for its Java object is the instance
+that constructor built.
+
+*Platform note (Android):* the Java name of a class, such as
+`org.example.MyView`, gives the Java class rather than the class. `new` through
+it still creates an instance of the class, as Java would: it runs the Java
+constructor those arguments resolve to, then the class's constructor with
+`[initializer.native]` for that Java constructor, and returns the instance. A
+class generated at runtime, whose name is computed, has no Java name JS can
+reach.
+
 *Platform note (Android):* an instance Java creates has no JS object until its
 constructor reaches `super()`. JS that gets hold of the Java instance before
 then gets a plain Java object, not an instance of the class, and later lookups

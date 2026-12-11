@@ -47,6 +47,14 @@ namespace tns {
                                      const v8::Persistent<v8::ObjectTemplate> *instanceTemplate = nullptr,
                                      DispatchOverrides *dispatchOverrides = nullptr);
 
+        /*
+         * JS constructing the Java class of an ES class by its Java name: Java creates the
+         * instance as it would without JS, so the ES constructor runs with
+         * [initializer.native] for the Java constructor chosen. Returns the ES instance.
+         */
+        static v8::Local<v8::Object> ConstructESClassByJavaName(v8::Isolate *isolate, const std::string &className,
+                                                                const ArgsWrapper &argWrapper);
+
         // Whether GetImplementedInterfaces would list any interface, without calling Java.
         static bool HasImplementedInterfaces(v8::Isolate *isolate, const v8::Local<v8::Object> &implementationObject);
 
@@ -265,6 +273,8 @@ namespace tns {
         static jmethodID REGISTER_CONSTRUCTED_INSTANCE_ID;
 
         static jmethodID NEW_INTERFACE_PROXY_ID;
+
+        static jmethodID INIT_INSTANCE_METHOD_ID;
 
         static jmethodID GET_TYPE_METADATA;
 
