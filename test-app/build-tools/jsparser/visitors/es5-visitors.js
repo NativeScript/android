@@ -1803,7 +1803,10 @@ var es5_visitors = (function() {
         }
         return binding.referencePaths.every(function (reference) {
             var parent = reference.parent;
-            if ((types.isObjectProperty(parent) || types.isClassProperty(parent)) && parent.value === reference.node) {
+            if (types.isObjectProperty(parent) && parent.value === reference.node) {
+                return _staticKey(parent) === "interfaces" && _interfacesOwner(reference.parentPath.parentPath);
+            }
+            if (types.isClassProperty(parent) && parent.value === reference.node) {
                 return _staticKey(parent) === "interfaces";
             }
             if (types.isAssignmentExpression(parent, { operator: "=" }) && parent.right === reference.node) {
@@ -1813,6 +1816,21 @@ var es5_visitors = (function() {
             return types.isCallExpression(parent) && parent.arguments[0] === reference.node && types.isIdentifier(parent.callee) &&
                 !!currentConfig && parent.callee.name === currentConfig.interfacesDecoratorName;
         });
+    }
+
+    // Whether an object literal is one whose `interfaces` is read as a class's interfaces:
+    // NativeClass options, their `android`, or the implementation object passed to extend().
+    function _interfacesOwner(objectPath) {
+        var parent = objectPath.parentPath;
+        if (parent.isObjectProperty() && parent.node.value === objectPath.node && _staticKey(parent.node) === "android") {
+            return _handedToNativeClass(parent.parentPath, 0);
+        }
+        if (parent.isCallExpression() && types.isMemberExpression(parent.node.callee) && !parent.node.callee.computed &&
+            types.isIdentifier(parent.node.callee.property, { name: "extend" })) {
+            var args = parent.node.arguments;
+            return args.length > 0 && args.length <= 2 && args[args.length - 1] === objectPath.node;
+        }
+        return _handedToNativeClass(objectPath, 0);
     }
 
     // A class built from part of its members would never call the others from Java; the

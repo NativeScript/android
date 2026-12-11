@@ -99,3 +99,15 @@ class DecoratedThenAssigned extends android.view.View {
 }
 DecoratedThenAssigned.prototype.interfaces = [android.view.View.OnLongClickListener];
 NativeClass({ name: "com.example.DecoratedThenAssigned" })(DecoratedThenAssigned);
+const heldList = [android.view.View.OnClickListener];
+const listHolder = { interfaces: heldList };
+listHolder.interfaces.length = 0;
+var HeldList = NativeClass({ name: "com.example.HeldList", android: { interfaces: heldList } })(class extends android.view.View {
+    heldListDraw() { }
+});
+const sharedList = [android.view.View.OnClickListener];
+const androidWithList = { interfaces: sharedList };
+var ExtendedWithList = android.view.View.extend("com.example.ExtendedWithList", { interfaces: sharedList, extendedWithListDraw() { } });
+var SharedList = NativeClass({ name: "com.example.SharedList", android: androidWithList })(class extends android.view.View {
+    sharedListDraw() { }
+});

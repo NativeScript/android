@@ -479,6 +479,7 @@ describe("parser/js_parser tests", function () {
                 lazyAfterDraw: ["com.example.LazyAfter", "android.view.View.OnClickListener"],
                 eagerInnerInterfacesDraw: ["com.example.EagerInnerInterfaces", "android.view.View.OnClickListener"],
                 eagerDecoratedDraw: ["com.example.EagerDecorated", "android.view.View.OnClickListener"],
+                sharedListDraw: ["com.example.SharedList", "android.view.View.OnClickListener"],
             };
             Object.keys(expected).forEach(method => {
                 const found = rowsWithMethod(method);
@@ -503,6 +504,7 @@ describe("parser/js_parser tests", function () {
                 eagerListOrderDraw: ["option_sources.js:76:22", eager],
                 protoTwiceDraw: ["option_sources.js:90:18", "an interfaces on its prototype assigned in more than one place"],
                 decoratedThenAssignedDraw: ["option_sources.js:96:1", "an interfaces on its prototype assigned in more than one place"],
+                heldListDraw: ["option_sources.js:105:97", "android.interfaces the static binding generator cannot name (heldList)"],
             };
             Object.keys(expected).forEach(method => {
                 const [site, reason] = expected[method];
