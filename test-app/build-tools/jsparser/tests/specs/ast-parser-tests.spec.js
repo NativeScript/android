@@ -564,6 +564,31 @@ describe("parser/js_parser tests", function () {
             expect([list[6], list[8]]).toEqual(["com.example.DoubledList", "android.view.View.OnClickListener"]);
         });
 
+        it("reads a constant the same wherever the file first reaches it", function () {
+            const expected = {
+                shallowDraw: ["com.example.Shallow", ""],
+                shallowListDraw: ["com.example.ShallowList", "android.view.View.OnClickListener"],
+            };
+            Object.keys(expected).forEach(method => {
+                const found = rowsWithMethod(method);
+                expect(found.length).withContext(method).toBe(1);
+                const row = found[0] || [];
+                expect([row[6], row[8]]).withContext(method).toEqual(expected[method]);
+            });
+            ["tooDeepDraw", "tooDeepListDraw"].forEach(method => {
+                expect(rowsWithMethod(method).length).withContext(method).toBe(0);
+            });
+            expect(warningAt("spread_limits.js:37:38").join("\n")).toContain("NativeClass options built with a spread, a method or a computed key");
+            expect(warningAt("spread_limits.js:77:108").join("\n")).toContain("android.interfaces the static binding generator cannot name (shallowList");
+        });
+
+        it("names an entry it cannot resolve once, however many spreads repeat it", function () {
+            expect(rowsWithMethod("unnamedDoubledDraw").length).toBe(0);
+            const found = warningAt("spread_limits.js:110:110");
+            expect(found.length).toBe(1);
+            expect(found[0] || "").toContain("android.interfaces the static binding generator cannot name (<CallExpression>);");
+        });
+
         it("does not prebuild a class whose spread it cannot follow in the same file", function () {
             ["importedSpreadDraw", "reassignedSpreadDraw", "calledSpreadDraw", "mixedSpreadDraw",
                 "importedOptionsDraw", "methodOptionsDraw"].forEach(method => {

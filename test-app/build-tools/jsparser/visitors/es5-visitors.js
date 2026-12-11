@@ -1091,26 +1091,48 @@ var es5_visitors = (function() {
         return result;
     }
 
-    // Read once per object literal: constants can spread one another many times over.
+    // Read once per object literal and depth: constants can spread one another many times over.
     var lastPropertiesByObject = new WeakMap();
-    var IN_PROGRESS = {};
+
+    /*
+     *	read()'s result for node at depth, computed once. How deep a literal is reached decides
+     *	where MAX_ALIAS_DEPTH cuts its read short, so the result is kept per depth. A node read
+     *	again while its own read is under way is part of a cycle, which onCycle() answers.
+     */
+    function _readOnce(cache, node, depth, read, onCycle) {
+        var entry = cache.get(node);
+        if (!entry) {
+            entry = { reading: false, byDepth: new Map() };
+            cache.set(node, entry);
+        }
+        if (entry.reading) {
+            return onCycle();
+        }
+        if (entry.byDepth.has(depth)) {
+            return entry.byDepth.get(depth);
+        }
+        entry.reading = true;
+        var result;
+        try {
+            result = read();
+        } finally {
+            entry.reading = false;
+        }
+        entry.byDepth.set(depth, result);
+        return result;
+    }
 
     // The value that defines each key of an object literal, the last one with that key, and the
     // scope to read it in. A spread of an object the parser can read contributes its keys. Null
     // when the object has any other spread, a method or a computed key. Callers must not change
     // the result, which is shared.
     function _lastProperties(objectNode, scope, depth) {
-        var cached = lastPropertiesByObject.get(objectNode);
-        if (cached === IN_PROGRESS) {
+        depth = depth || 0;
+        return _readOnce(lastPropertiesByObject, objectNode, depth, function () {
+            return _readLastProperties(objectNode, scope, depth);
+        }, function () {
             return null;
-        }
-        if (cached !== undefined) {
-            return cached;
-        }
-        lastPropertiesByObject.set(objectNode, IN_PROGRESS);
-        var result = _readLastProperties(objectNode, scope, depth || 0);
-        lastPropertiesByObject.set(objectNode, result);
-        return result;
+        });
     }
 
     function _readLastProperties(objectNode, scope, depth) {
@@ -1674,16 +1696,12 @@ var es5_visitors = (function() {
         depth = depth || 0;
 
         if (types.isArrayExpression(node)) {
-            var cached = interfaceListsByArray.get(node);
-            if (cached === IN_PROGRESS) {
+            var list = _readOnce(interfaceListsByArray, node, depth, function () {
+                return _readInterfaceList(node, scope, depth);
+            }, function () {
                 return { names: [], unresolved: [_describeNode(node)] };
-            }
-            if (cached === undefined) {
-                interfaceListsByArray.set(node, IN_PROGRESS);
-                cached = _readInterfaceList(node, scope, depth);
-                interfaceListsByArray.set(node, cached);
-            }
-            return { names: cached.names.slice(), unresolved: cached.unresolved.slice() };
+            });
+            return { names: list.names.slice(), unresolved: list.unresolved.slice() };
         }
 
         var result = { names: [], unresolved: [] };
@@ -1699,7 +1717,7 @@ var es5_visitors = (function() {
         return result;
     }
 
-    // Read once per array literal: constants can spread one another many times over.
+    // Read once per array literal and depth: constants can spread one another many times over.
     var interfaceListsByArray = new WeakMap();
 
     function _readInterfaceList(node, scope, depth) {
@@ -1710,7 +1728,9 @@ var es5_visitors = (function() {
                 spread.names.forEach(function (name) {
                     _pushUnique(result.names, name);
                 });
-                result.unresolved = result.unresolved.concat(spread.unresolved);
+                spread.unresolved.forEach(function (entry) {
+                    _addUnresolved(result.unresolved, entry);
+                });
                 return;
             }
             var nsType = _nsBase(element, scope, currentConfig);
@@ -1718,7 +1738,7 @@ var es5_visitors = (function() {
                 if (nsType.status === "type") {
                     _pushUnique(result.names, nsType.name);
                 } else {
-                    result.unresolved.push({ fromNsNative: true });
+                    _addUnresolved(result.unresolved, NS_NATIVE_UNRESOLVED);
                 }
                 return;
             }
@@ -1727,10 +1747,20 @@ var es5_visitors = (function() {
             if (name && name.indexOf(".") > 0) {
                 _pushUnique(result.names, name);
             } else {
-                result.unresolved.push(_describeNode(element));
+                _addUnresolved(result.unresolved, _describeNode(element));
             }
         });
         return result;
+    }
+
+    // An interface reached through ns:native that the parser cannot name; the runtime reports it.
+    var NS_NATIVE_UNRESOLVED = { fromNsNative: true };
+
+    // Each unresolved entry is listed once, so the list stays as short as the source that names it.
+    function _addUnresolved(unresolved, entry) {
+        if (unresolved.indexOf(entry) === -1) {
+            unresolved.push(entry);
+        }
     }
 
     // A class built from part of its members would never call the others from Java; the
