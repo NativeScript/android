@@ -8,9 +8,34 @@ public class JavaCreated {
         return clazz.getDeclaredConstructor().newInstance();
     }
 
-    /** Creates a Service and calls onCreate, once more if the first call throws. */
+    /**
+     * As newInstance, on a thread with no runtime: a Service created there is initialized
+     * later, as one created before the runtime starts.
+     */
+    public static Object newInstanceWithoutRuntime(final Class<?> clazz) throws Exception {
+        final Object[] result = new Object[1];
+        final Exception[] failure = new Exception[1];
+        Thread thread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    result[0] = newInstance(clazz);
+                } catch (Exception e) {
+                    failure[0] = e;
+                }
+            }
+        });
+        thread.start();
+        thread.join();
+        if (failure[0] != null) {
+            throw failure[0];
+        }
+        return result[0];
+    }
+
+    /** Creates a Service without a runtime and calls onCreate, once more if the first call throws. */
     public static Object newServiceRetryingOnCreate(Class<?> clazz) throws Exception {
-        android.app.Service service = (android.app.Service) newInstance(clazz);
+        android.app.Service service = (android.app.Service) newInstanceWithoutRuntime(clazz);
         try {
             service.onCreate();
         } catch (RuntimeException e) {
@@ -20,9 +45,12 @@ public class JavaCreated {
         return service;
     }
 
-    /** Creates a Service and, as Android does, attaches its base context before onCreate. */
+    /**
+     * Creates a Service without a runtime and, as Android does, attaches its base context
+     * before onCreate.
+     */
     public static Object newServiceAttachedBeforeOnCreate(Class<?> clazz) throws Exception {
-        android.app.Service service = (android.app.Service) newInstance(clazz);
+        android.app.Service service = (android.app.Service) newInstanceWithoutRuntime(clazz);
         java.lang.reflect.Method attach = android.content.ContextWrapper.class.getDeclaredMethod("attachBaseContext", android.content.Context.class);
         attach.setAccessible(true);
         attach.invoke(service, com.tns.NativeScriptApplication.getInstance());

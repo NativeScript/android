@@ -246,6 +246,28 @@ public class GeneratorTest {
     }
 
     @Test
+    public void testAServiceInitializesInItsConstructorOnlyOnceTheRuntimeIsUp() throws Exception {
+        List<DataRow> libs = new ArrayList<>();
+        libs.add(new DataRow(dependenciesDir));
+        Generator generator = new Generator(null, libs);
+        Binding binding = generator.generateBinding(new DataRow("android.app.Service*****onCreate*com.example.S*app/s.js**es"));
+
+        Iterable<String> options = new ArrayList<String>(Arrays.asList("-cp", dependenciesDir));
+        Class<?> service = InMemoryJavaCompiler.compile(binding.getClassname(), binding.getContent(), options);
+
+        com.tns.Runtime.initInstanceCalls.clear();
+        com.tns.Runtime.initialized = false;
+        Object beforeRuntime = service.newInstance();
+        Assert.assertEquals(Arrays.<String>asList(), com.tns.Runtime.initInstanceCalls);
+        ((android.app.Service) beforeRuntime).onCreate();
+        Assert.assertEquals(Arrays.asList((String) null), com.tns.Runtime.initInstanceCalls);
+
+        com.tns.Runtime.initInstanceCalls.clear();
+        service.newInstance();
+        Assert.assertEquals(Arrays.asList("()V"), com.tns.Runtime.initInstanceCalls);
+    }
+
+    @Test
     public void testAnESInterfaceImplementationGetsTheInterfaceClass() throws Exception {
         Generator generator = new Generator(null, new ArrayList<DataRow>());
 

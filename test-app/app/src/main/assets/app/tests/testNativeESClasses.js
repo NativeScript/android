@@ -556,6 +556,29 @@ describe("NativeClass ES classes", function () {
             expect(bound).toBe(service);
         });
 
+        it("runs a prebuilt Service's constructor when Java creates it, with its constructor, and not again in onCreate", function () {
+            var natives = [];
+            var Created = NativeClass({ name: "com.tns.tests.esclasses.JavaCreatedService" })(class extends android.app.Service {
+                constructor(...args) {
+                    super(...args);
+                    natives.push(args[0] && args[0][NATIVE]);
+                    this.prop = "set";
+                }
+                onBind() {
+                    return this.prop;
+                }
+            });
+            var service = com.tns.tests.JavaCreated.newInstance(Created.class);
+            expect(natives.length).toBe(1);
+            expect(natives[0].signature).toBe("()V");
+            expect(natives[0].args).toEqual([]);
+
+            android.app.Service.class.getMethod("onCreate", []).invoke(service, []);
+            expect(natives.length).toBe(1);
+            expect(service instanceof Created).toBe(true);
+            expect(service.prop).toBe("set");
+        });
+
         it("gives classes with the same members their own Java classes", function () {
             var First = NativeClass()(class extends java.util.ArrayList {
                 constructor(options) {

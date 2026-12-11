@@ -119,6 +119,12 @@ public class MethodsWriterImpl implements MethodsWriter {
 
         if (!isForApplicationClass && !isForServiceClass && !isForAndroidWorkerClass) {
             writeInitInstanceWithConstructorArguments(method);
+        } else if (isForServiceClass) {
+            // Without a runtime yet, onCreate starts one and initializes the instance.
+            writeIfStatementBeginning(RUNTIME_IS_INITIALIZED_METHOD_CALL);
+            writer.write(OPENING_CURLY_BRACKET_LITERAL);
+            writeInitInstanceWithConstructorArguments(method);
+            writer.write(CLOSING_CURLY_BRACKET_LITERAL);
         } else if (isForAndroidWorkerClass) {
             writer.write(RUNTIME_INIT_INSTANCE_FROM_POSSIBLE_NON_MAIN_THREAD_METHOD_CALL_STATEMENT);
         }
