@@ -502,6 +502,7 @@ MetadataNode::ESClassData* MetadataNode::RegisterESClass(Isolate* isolate, Local
         classData.dispatchOverrides = ext->dispatchOverrides;
         classData.isESClass = true;
         cache->ExtendedCtorFuncCache.emplace(fullExtendedName, classData);
+        PublishESClassAsPackageMember(isolate, fullExtendedName, ctor);
     } else if (!isInterface) {
         cache->SharedExtendedClasses.emplace(fullExtendedName, false);
     }
@@ -517,6 +518,7 @@ MetadataNode::ESClassData* MetadataNode::RegisterESClass(Isolate* isolate, Local
             requestedData.dispatchOverrides = ext->dispatchOverrides;
             requestedData.isESClass = true;
             cache->ExtendedCtorFuncCache.emplace(requestedName, requestedData);
+            PublishESClassAsPackageMember(isolate, requestedName, ctor);
         }
     }
 

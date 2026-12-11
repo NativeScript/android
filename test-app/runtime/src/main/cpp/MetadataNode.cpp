@@ -425,6 +425,8 @@ Local<Object> MetadataNode::CreatePackageObject(Isolate* isolate) {
                            Private::ForApi(isolate, Local<String>::New(isolate, *cache->PackageKey)),
                            extData).ToChecked();
 
+    cache->PackageObjects[m_treeNode].Reset(isolate, packageObj);
+
     auto ptrChildren = this->m_treeNode->children;
     if (ptrChildren != nullptr) {
         const auto& children = *ptrChildren;
@@ -441,6 +443,56 @@ Local<Object> MetadataNode::CreatePackageObject(Isolate* isolate) {
     }
 
     return packageObj;
+}
+
+Local<Function> MetadataNode::RegisteredESClass(Isolate* isolate, const string& jniName) {
+    auto cache = GetMetadataNodeCache(isolate);
+    if (cache->ESClasses == nullptr) {
+        return Local<Function>();
+    }
+    auto found = cache->ExtendedCtorFuncCache.find(jniName);
+    if (found == cache->ExtendedCtorFuncCache.end() || !found->second.isESClass) {
+        return Local<Function>();
+    }
+    return Local<Function>::New(isolate, *found->second.extendedCtorFunction);
+}
+
+void MetadataNode::PublishESClassAsPackageMember(Isolate* isolate, const string& jniName, Local<Function> ctor) {
+    // A nested class's binary name has no package member of its own.
+    auto lastSlash = jniName.rfind('/');
+    if (lastSlash == string::npos || jniName.find('$', lastSlash) != string::npos) {
+        return;
+    }
+    string packageName = jniName.substr(0, lastSlash);
+    std::replace(packageName.begin(), packageName.end(), '/', '.');
+    auto package = FindStaticPackage(packageName);
+    if (package == nullptr) {
+        return;
+    }
+    auto cache = GetMetadataNodeCache(isolate);
+    auto packageObject = cache->PackageObjects.find(package->m_treeNode);
+    if (packageObject == cache->PackageObjects.end()) {
+        // The member is read for the first time once the package object exists.
+        return;
+    }
+    string simpleName = jniName.substr(lastSlash + 1);
+    bool declared = false;
+    if (package->m_treeNode->children != nullptr) {
+        for (auto child : *package->m_treeNode->children) {
+            if (child->name == simpleName) {
+                declared = true;
+                break;
+            }
+        }
+    }
+    if (!declared) {
+        return;
+    }
+    auto context = isolate->GetCurrentContext();
+    auto object = packageObject->second.Get(isolate);
+    auto name = ArgConverter::ConvertToV8String(isolate, simpleName);
+    object->DefineOwnProperty(context, name, ctor, PropertyAttribute::ReadOnly).Check();
+    V8SetPrivateValue(isolate, object, name, ctor);
 }
 
 void MetadataNode::SetClassAccessor(Local<Function>& ctorFunction) {
@@ -1975,7 +2027,8 @@ void MetadataNode::PackageGetterCallback(Local<Name> property, const PropertyCal
 
             if (foundChild) {
                 auto childNode = MetadataNode::GetOrCreateInternal(child.treeNode);
-                cachedItem = childNode->CreateWrapper(isolate);
+                auto esClass = RegisteredESClass(isolate, childNode->m_name);
+                cachedItem = esClass.IsEmpty() ? childNode->CreateWrapper(isolate) : esClass.As<Object>();
                 InitPackageMember(isolate, node, child, cachedItem);
                 V8SetPrivateValue(isolate, thiz, strProperty, cachedItem);
             }
@@ -2946,6 +2999,12 @@ MetadataNode::PackageMemberLookup MetadataNode::ResolvePackageMember(Isolate* is
         return PackageMemberLookup::kMissingAtRuntime;
     }
     Local<Value> value = childNode->GetConstructorFunction(isolate);
+    if (path.size() == 1) {
+        auto esClass = RegisteredESClass(isolate, childNode->m_name);
+        if (!esClass.IsEmpty()) {
+            value = esClass;
+        }
+    }
     InitPackageMember(isolate, package, child, value);
 
     /*

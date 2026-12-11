@@ -426,13 +426,16 @@ However an instance is created, by JS or by Java, the class's constructor runs
 for it exactly once, and the one JS object for its Java object is the instance
 that constructor built.
 
-*Platform note (Android):* the Java name of a class, such as
-`org.example.MyView`, gives the Java class rather than the class. `new` through
-it still creates an instance of the class, as Java would: it runs the Java
-constructor those arguments resolve to, then the class's constructor with
-`[initializer.native]` for that Java constructor, and returns the instance. A
-class generated at runtime, whose name is computed, has no Java name JS can
-reach.
+*Platform note (Android):* once a class registers, its Java name is the class
+itself, as on iOS: `org.example.MyView === MyView`, so `instanceof`, statics and
+`new org.example.MyView(context)` all go through the class. Before then, as for
+a class with a `name` that JS has not used yet, the Java name gives the Java
+class. `new` through it still creates an instance of the class, as Java would:
+it runs the Java constructor those arguments resolve to, then the class's
+constructor with `[initializer.native]` for that Java constructor, and returns
+the instance. A class generated at runtime, whose name is computed, has no Java
+name JS can reach, and a `ns:` package import binds the member it found when it
+was imported.
 
 *Platform note (Android):* an instance Java creates has no JS object until its
 constructor reaches `super()`. JS that gets hold of the Java instance before

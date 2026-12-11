@@ -1292,6 +1292,62 @@ describe("NativeClass ES classes", function () {
                 expectConstructedOnce(first, ByName, natives);
                 expect(natives[0].signature).toBe("(Ljava/lang/String;I)V");
                 expect(natives[0].args).toEqual(["a", 2]);
+
+                // Registered by the first construction, the Java name is the class itself.
+                expect(com.tns.tests.esclasses.ArgsByJavaName).toBe(ByName);
+                natives.length = 0;
+                var second = new com.tns.tests.esclasses.ArgsByJavaName("a", 2);
+                expectConstructedOnce(second, ByName, natives);
+                expect(natives[0]).toBeUndefined();
+                expect(second).not.toBe(first);
+            });
+
+            it("as the class its Java name names, once registered", function () {
+                var Named = NativeClass({ name: "com.tns.tests.esclasses.PackageMemberNamed" })(class extends com.tns.tests.ArgsConstructedBase {});
+                Named.class;
+                expect(com.tns.tests.esclasses.PackageMemberNamed).toBe(Named);
+            });
+
+            it("as the class its Java name names, when its package is first read after it registered", function () {
+                var Unread = NativeClass({ name: "com.tns.tests.esclasses.unread.PackageMemberUnread" })(class extends java.lang.Object {});
+                Unread.class;
+                expect(com.tns.tests.esclasses.unread.PackageMemberUnread).toBe(Unread);
+            });
+
+            it("as the class its Java name names, once a lazy class registers, for instances Java hands back", function () {
+                var runs = 0;
+                var Lazy = NativeClass({ name: "com.tns.tests.esclasses.PackageMemberLazy" })(class extends java.lang.Object {
+                    constructor(...args) {
+                        super(...args);
+                        runs++;
+                        this.prop = "set";
+                    }
+                });
+                var before = com.tns.tests.esclasses.PackageMemberLazy;
+                expect(before).not.toBe(Lazy);
+
+                var javaClass = java.lang.Class.forName("com.tns.tests.esclasses.PackageMemberLazy", true, com.tns.Runtime.class.getClassLoader());
+                var fromJava = javaClass.newInstance();
+                expect(runs).toBe(1);
+                expect(com.tns.tests.esclasses.PackageMemberLazy).toBe(Lazy);
+                expect(fromJava instanceof com.tns.tests.esclasses.PackageMemberLazy).toBe(true);
+
+                var list = new java.util.ArrayList();
+                list.add(fromJava);
+                list.add(new java.lang.Object());
+                var compared = [];
+                java.util.Collections.sort(list, new java.util.Comparator({
+                    compare: function (a, b) {
+                        compared.push(a instanceof Lazy ? a : b);
+                        return 0;
+                    }
+                }));
+                expect(compared.length).toBeGreaterThan(0);
+                expect(compared[0]).toBe(fromJava);
+                expect(compared[0] instanceof com.tns.tests.esclasses.PackageMemberLazy).toBe(true);
+                expect(list.get(list.indexOf(fromJava))).toBe(fromJava);
+                expect(fromJava.prop).toBe("set");
+                expect(runs).toBe(1);
             });
         });
 
