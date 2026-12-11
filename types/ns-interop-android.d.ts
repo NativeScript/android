@@ -16,7 +16,6 @@ declare module "ns:interop" {
        * prebuilds the class only when this is an array literal, or a constant
        * holding one, of types it can name, such as `java.lang.Runnable` or one
        * read from `ns:native`; it may spread such constants of the same file.
-       * A constant the file writes to, such as by `push`, is not read.
        * The runtime generates the class instead when the list holds other types
        * by the time the class registers. A named class that implements more
        * interfaces than the list holds is kept, with a warning.

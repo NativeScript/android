@@ -504,8 +504,9 @@ describe("parser/js_parser tests", function () {
                 // The prototype of an options object is not read.
                 protoAndroidDraw: ["com.example.ProtoAndroid", ""],
                 protoOptionsDraw: ["", ""],
-                // Options and lists held by constants are read as initialized when the file
-                // writes to them only through other names.
+                // Options and lists held by constants are read as initialized.
+                mutatedAndroidDraw: ["com.example.MutatedAndroid", listener],
+                mutatedOptionsDraw: ["com.example.MutatedOptions", ""],
                 heldAndroidDraw: ["com.example.HeldAndroid", listener],
                 heldListDraw: ["com.example.HeldList", listener],
                 assignedListDraw: ["com.example.AssignedList", listener],
@@ -513,6 +514,7 @@ describe("parser/js_parser tests", function () {
                 otherHeldDraw: ["com.example.OtherHeld", listener],
                 helperListDraw: ["com.example.HelperList", listener],
                 decoratorListDraw: ["com.example.DecoratorList", listener],
+                mutatedListDraw: ["com.example.MutatedList", listener],
                 // A legacy interfaces is read wherever the source sets it, however the class registers.
                 eagerAfterDraw: ["com.example.EagerAfter", listener],
                 eagerPrototypeAfterDraw: ["com.example.EagerPrototypeAfter", listener],
@@ -531,7 +533,7 @@ describe("parser/js_parser tests", function () {
                 expect([row[6], row[8]]).withContext(method).toEqual(expected[method]);
             });
             expect(warnings.filter(warning => warning.indexOf("option_sources.js:") > -1 &&
-                warning.indexOf("instead of prebuilt") > -1).length).toBe(2);
+                warning.indexOf("instead of prebuilt") > -1)).toEqual([]);
         });
 
         it("prebuilds with the lists and options a spread takes from the same file, each interface once", function () {
@@ -560,48 +562,6 @@ describe("parser/js_parser tests", function () {
             expect([rowsWithMethod("doubledDraw").length, (rowsWithMethod("doubledDraw")[0] || [])[6]]).toEqual([1, "com.example.Doubled"]);
             const list = rowsWithMethod("doubledListDraw")[0] || [];
             expect([list[6], list[8]]).toEqual(["com.example.DoubledList", "android.view.View.OnClickListener"]);
-        });
-
-        it("does not prebuild a class whose options or interfaces the file writes to through the constant", function () {
-            ["assignedNameDraw", "computedNameDraw", "compoundNameDraw", "updatedOptionsDraw", "deletedNameDraw",
-                "nestedWriteDraw", "writtenAndroidDraw", "writtenSpreadDraw", "pushedListDraw", "splicedListDraw",
-                "indexedListDraw", "listInOptionsDraw", "mutatedAndroidDraw", "mutatedOptionsDraw", "mutatedListDraw"].forEach(method => {
-                expect(rowsWithMethod(method).length).withContext(method).toBe(0);
-            });
-            const options = "it has NativeClass options the file changes after creating them";
-            const expected = {
-                "written_constants.js:7:46": options,
-                "written_constants.js:12:46": options,
-                "written_constants.js:17:46": options,
-                "written_constants.js:22:50": options,
-                "written_constants.js:27:44": options,
-                "written_constants.js:32:44": options,
-                "written_constants.js:37:99": "it has NativeClass android options the file changes after creating them",
-                "written_constants.js:42:61": options,
-                "written_constants.js:47:103": "it has android.interfaces the static binding generator cannot name (pushedList, which the file changes)",
-                "written_constants.js:52:111": "it has android.interfaces the static binding generator cannot name (splicedList, which the file changes)",
-                "written_constants.js:57:1": "it has interfaces the static binding generator cannot name (indexedList, which the file changes)",
-                "written_constants.js:64:48": options,
-                "option_sources.js:13:99": "it has NativeClass android options the file changes after creating them",
-                "option_sources.js:18:50": options,
-                "options_and_members.js:54:106": "it has android.interfaces the static binding generator cannot name (mutatedList, which the file changes)",
-            };
-            Object.keys(expected).forEach(site => {
-                expect(warningAt(site).filter(warning => warning.indexOf(expected[site]) > -1).length).withContext(site).toBe(1);
-            });
-        });
-
-        it("prebuilds a class whose options and interfaces the file only reads", function () {
-            const expected = {
-                readOptionsDraw: ["com.example.ReadOptions", "android.view.View.OnClickListener"],
-                readListDraw: ["com.example.ReadList", "android.view.View.OnClickListener"],
-            };
-            Object.keys(expected).forEach(method => {
-                const found = rowsWithMethod(method);
-                expect(found.length).withContext(method).toBe(1);
-                const row = found[0] || [];
-                expect([row[6], row[8]]).withContext(method).toEqual(expected[method]);
-            });
         });
 
         it("does not prebuild a class whose spread it cannot follow in the same file", function () {
