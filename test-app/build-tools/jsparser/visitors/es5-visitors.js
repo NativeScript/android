@@ -1039,6 +1039,10 @@ var es5_visitors = (function() {
             result.problem = "NativeClass options that are not an object literal";
             return result;
         }
+        if (_inheritsProperties(options.node)) {
+            result.problem = "NativeClass options that set their prototype with __proto__";
+            return result;
+        }
         var properties = _lastProperties(options.node);
         if (!properties) {
             result.problem = "NativeClass options built with a spread, a method or a computed key";
@@ -1064,6 +1068,10 @@ var es5_visitors = (function() {
         }
         if (properties.android && !_isNullish(properties.android.value, options.scope)) {
             var android = _staticObject(properties.android.value, options.scope);
+            if (android && _inheritsProperties(android.node)) {
+                result.problem = "NativeClass android options that set their prototype with __proto__";
+                return result;
+            }
             var androidProperties = android ? _lastProperties(android.node) : null;
             if (!androidProperties) {
                 result.problem = android ? "NativeClass android options built with a spread, a method or a computed key" :
@@ -1077,6 +1085,16 @@ var es5_visitors = (function() {
             }
         }
         return result;
+    }
+
+    // Whether an object literal has a prototype the runtime may read options through: a plain
+    // `__proto__: value` sets it, where a computed or shorthand `__proto__` is an own property.
+    function _inheritsProperties(objectNode) {
+        return objectNode.properties.some(function (property) {
+            return types.isObjectProperty(property) && !property.computed && !property.shorthand &&
+                (types.isIdentifier(property.key, { name: "__proto__" }) || types.isStringLiteral(property.key, { value: "__proto__" })) &&
+                !types.isNullLiteral(property.value);
+        });
     }
 
     // The property that defines each key of an object literal: the last one with that key.

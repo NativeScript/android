@@ -469,6 +469,31 @@ describe("parser/js_parser tests", function () {
             const named = generated(/com\/example\/LegacyNamed\.java$/);
             expect(named.length ? fs.readFileSync(named[0], "utf-8") : "").toContain("android.view.View.OnClickListener");
         });
+
+        it("binds the options and interfaces nothing can change before the runtime reads them", function () {
+            const expected = {
+                ownProtoKeyDraw: ["com.example.OwnProtoKey", ""],
+            };
+            Object.keys(expected).forEach(method => {
+                const found = rowsWithMethod(method);
+                expect(found.length).withContext(method).toBe(1);
+                const row = found[0] || [];
+                expect([row[6], row[8]]).withContext(method).toEqual(expected[method]);
+            });
+        });
+
+        it("does not prebuild a class whose interfaces or options may change before the runtime reads them", function () {
+            const expected = {
+                protoAndroidDraw: ["option_sources.js:2:147", "NativeClass android options that set their prototype with __proto__"],
+                protoOptionsDraw: ["option_sources.js:5:87", "NativeClass options that set their prototype with __proto__"],
+            };
+            Object.keys(expected).forEach(method => {
+                const [site, reason] = expected[method];
+                expect(rowsWithMethod(method).length).withContext(method).toBe(0);
+                expect(warningAt(site).filter(warning => warning.indexOf("prebuilt: it has " + reason) > -1 ||
+                    warning.indexOf("prebuilt: " + reason) > -1).length).withContext(method + " " + site).toBe(1);
+            });
+        });
     });
 
     describe("es5-visitors tests", function () {
