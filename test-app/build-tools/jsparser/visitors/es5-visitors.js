@@ -533,6 +533,13 @@ var es5_visitors = (function() {
             }
             return;
         }
+        if (decoration.ambiguous) {
+            if (base.name) {
+                _addSiteRecord(["skip", base.name, site, "it is assigned to a variable that holds another value too, " +
+                    "and the static binding generator cannot tell which one NativeClass is applied to"]);
+            }
+            return;
+        }
 
         if (!base.name) {
             if (base.status !== "foreign") {
@@ -547,8 +554,13 @@ var es5_visitors = (function() {
             _addSiteRecord(["skip", base.name, site, "it has " + options.problem]);
             return;
         }
+        if (!options.hasInterfaces && legacy && legacy.ambiguous) {
+            _addSiteRecord(["skip", base.name, site, "it has a static interfaces assigned in more than one place, " +
+                "and the static binding generator cannot tell which list the runtime reads"]);
+            return;
+        }
         var interfaceList = options.hasInterfaces ? options.interfaces :
-            (legacy ? _resolveInterfaceList(legacy.node, legacy.scope) : options.interfaces);
+            (legacy ? _resolveInterfaceList(legacy.node, legacy.scope, 0, true) : options.interfaces);
         if (interfaceList.unresolved.length) {
             // One reached through ns:native that the parser cannot name is the runtime's to report.
             var unnamed = interfaceList.unresolved.filter(function (entry) { return !entry.fromNsNative; });
@@ -559,9 +571,9 @@ var es5_visitors = (function() {
             }
             return;
         }
-        if (members.hasInit) {
-            _addSiteRecord(["skip", base.name, site, "it has an init() method, which an ES class cannot define: " +
-                "the runtime rejects the class"]);
+        if (members.hasInit && (config.interfaceNames || []).indexOf(base.name) === -1) {
+            _addSiteRecord(["skip", base.name, site, "it has an init() method, which an ES class extending a Java class " +
+                "cannot define: the runtime rejects the class"]);
             return;
         }
 
@@ -730,23 +742,20 @@ var es5_visitors = (function() {
 
         var binding = _classBinding(path);
         if (binding) {
-            for (var r = 0; r < binding.referencePaths.length; r++) {
+            for (var r = 0; r < binding.referencePaths.length && !found; r++) {
                 var reference = binding.referencePaths[r];
                 var call = reference.parentPath;
                 if (call && call.isCallExpression() && call.node.arguments[0] === reference.node) {
                     found = _nativeClassApplication(call.node.callee, call.scope, config);
-                    if (found) {
-                        return found;
-                    }
                 }
-                if (call && call.isCallExpression() && call.node.arguments.length >= 2 &&
+                if (!found && call && call.isCallExpression() && call.node.arguments.length >= 2 &&
                     call.node.arguments[call.node.arguments.length - 1] === reference.node &&
                     DECORATE_HELPER.test(_helperName(call.node.callee) || "")) {
                     found = _nativeClassInList(call.node.arguments[0], call.scope, config);
-                    if (found) {
-                        return found;
-                    }
                 }
+            }
+            if (found) {
+                return _holdsOnlyClass(binding, node) ? found : { ambiguous: true };
             }
         }
 
@@ -772,6 +781,33 @@ var es5_visitors = (function() {
             }
         }
         return null;
+    }
+
+    // Whether a variable holds no class but this one: besides the class, it is only assigned
+    // what a call it is passed to returns, as in `X = __decorate([...], X)`.
+    function _holdsOnlyClass(binding, classNode) {
+        function isClass(value) {
+            while (types.isParenthesizedExpression(value)) {
+                value = value.expression;
+            }
+            return value === classNode;
+        }
+        var declaration = binding.path;
+        var declared = declaration.isClassDeclaration() ? declaration.node === classNode :
+            declaration.isVariableDeclarator() && (!declaration.node.init || isClass(declaration.node.init));
+        if (!declared) {
+            return false;
+        }
+        return binding.constantViolations.every(function (violation) {
+            if (!violation.isAssignmentExpression({ operator: "=" })) {
+                return false;
+            }
+            var value = getRightExpression(violation.node);
+            return isClass(value) || (types.isCallExpression(value) && value.arguments.some(function (argument) {
+                return types.isIdentifier(argument, { name: binding.identifier.name }) &&
+                    violation.scope.getBinding(argument.name) === binding;
+            }));
+        });
     }
 
     // The variable a class is assigned to, which a `__decorate` call is passed.
@@ -803,7 +839,7 @@ var es5_visitors = (function() {
     }
 
     function _isNullish(node, scope) {
-        return types.isNullLiteral(node) ||
+        return types.isNullLiteral(node) || types.isUnaryExpression(node, { operator: "void" }) ||
             (types.isIdentifier(node, { name: "undefined" }) && !(scope && scope.getBinding("undefined")));
     }
 
@@ -843,7 +879,9 @@ var es5_visitors = (function() {
      *	An interfaces list declared the legacy way, which the runtime still reads when the
      *	NativeClass options have none: a static `interfaces` (in the class body, a static
      *	block, or assigned to the class), or the prototype `interfaces` that @Interfaces or an
-     *	assignment sets. The runtime prefers the static one. { form, node, scope } or null.
+     *	assignment sets. The runtime prefers the static one, and reads the value it has when the
+     *	class registers. { form, node, scope }, { form, ambiguous } when the static one is
+     *	assigned both in and after the class body or more than once after it, or null.
      */
     function _legacyInterfaces(path, config) {
         var node = path.node;
@@ -862,18 +900,24 @@ var es5_visitors = (function() {
             return { form: "a static interfaces", node: value, scope: scope };
         }
 
+        // Class elements are defined in order, so the last one in the body is in force.
+        var bodyStatic = null;
+        var bodyStaticCount = 0;
+        var outsideStatics = [];
         var body = node.body.body;
         for (var i = 0; i < body.length; i++) {
             var member = body[i];
-            if (types.isClassProperty(member) && member.static && _staticKey(member) === "interfaces" && member.value) {
-                return staticFound(member.value, path.scope);
+            if (types.isClassProperty(member) && member.static && _staticKey(member) === "interfaces") {
+                bodyStatic = member.value ? staticFound(member.value, path.scope) : null;
+                bodyStaticCount++;
             }
             if (types.isStaticBlock(member)) {
                 for (var st = 0; st < member.body.length; st++) {
                     var inBlock = types.isExpressionStatement(member.body[st]) ?
                         _interfacesAssignment(member.body[st].expression, isClass) : null;
                     if (inBlock) {
-                        return staticFound(inBlock, path.scope);
+                        bodyStatic = staticFound(inBlock, path.get("body.body." + i).scope);
+                        bodyStaticCount++;
                     }
                 }
             }
@@ -892,7 +936,8 @@ var es5_visitors = (function() {
                     var statement = memberPath.parentPath;
                     var assigned = statement && _interfacesAssignment(statement.node, isClass);
                     if (assigned) {
-                        return staticFound(assigned, statement.scope);
+                        outsideStatics.push(staticFound(assigned, statement.scope));
+                        continue;
                     }
                     var prototypeAssignment = statement && statement.parentPath;
                     var onPrototype = prototypeAssignment && _interfacesAssignment(prototypeAssignment.node, isPrototype);
@@ -910,6 +955,13 @@ var es5_visitors = (function() {
                     prototypeList = _interfacesDecoratorInList(call.node.arguments[0], call.scope, config);
                 }
             }
+        }
+
+        if (outsideStatics.length > 1 || (outsideStatics.length && bodyStaticCount)) {
+            return { form: "a static interfaces", ambiguous: true };
+        }
+        if (outsideStatics.length || bodyStatic) {
+            return outsideStatics[0] || bodyStatic;
         }
 
         if (!prototypeList) {
@@ -979,7 +1031,7 @@ var es5_visitors = (function() {
      */
     function _readNativeClassOptions(node, scope) {
         var result = { name: "", hasInterfaces: false, interfaces: { names: [], unresolved: [] } };
-        if (!node) {
+        if (!node || _isNullish(node, scope)) {
             return result;
         }
         var options = _staticObject(node, scope);
@@ -987,65 +1039,103 @@ var es5_visitors = (function() {
             result.problem = "NativeClass options that are not an object literal";
             return result;
         }
-        var properties = options.node.properties;
-        for (var i = 0; i < properties.length; i++) {
-            var property = properties[i];
-            if (!types.isObjectProperty(property)) {
-                result.problem = "NativeClass options built with a spread or a method";
+        var properties = _lastProperties(options.node);
+        if (!properties) {
+            result.problem = "NativeClass options built with a spread, a method or a computed key";
+            return result;
+        }
+        if (properties.name) {
+            var name = _staticStringValue(properties.name.value, options.scope);
+            if (name === null) {
+                result.problem = "a NativeClass name that is not a string literal";
                 return result;
             }
-            var key = _staticKey(property);
-            if (key === null) {
-                result.problem = "NativeClass options with a computed key";
+            var nameProblem = _nativeClassNameProblem(name);
+            if (nameProblem) {
+                result.problem = nameProblem;
                 return result;
             }
-            if (key === "name") {
-                var name = _staticStringValue(property.value, options.scope);
-                if (name === null) {
-                    result.problem = "a NativeClass name that is not a string literal";
-                    return result;
-                }
-                if (!_testJavaProxyName(name)) {
-                    result.problem = "a NativeClass name that is not a fully qualified Java class name, which the runtime rejects";
-                    return result;
-                }
-                result.name = name;
-            } else if (key === "interfaces") {
-                result.problem = "a top-level NativeClass interfaces option, which the runtime rejects: " +
-                    "pass it as { android: { interfaces } }";
+            result.name = name;
+        }
+        if (properties.interfaces) {
+            result.problem = "a top-level NativeClass interfaces option, which the runtime rejects: " +
+                "pass it as { android: { interfaces } }";
+            return result;
+        }
+        if (properties.android && !_isNullish(properties.android.value, options.scope)) {
+            var android = _staticObject(properties.android.value, options.scope);
+            var androidProperties = android ? _lastProperties(android.node) : null;
+            if (!androidProperties) {
+                result.problem = android ? "NativeClass android options built with a spread, a method or a computed key" :
+                    "NativeClass android options that are not an object literal";
                 return result;
-            } else if (key === "android") {
-                var android = _staticObject(property.value, options.scope);
-                if (!android) {
-                    result.problem = "NativeClass android options that are not an object literal";
-                    return result;
-                }
-                for (var a = 0; a < android.node.properties.length; a++) {
-                    var androidProperty = android.node.properties[a];
-                    if (!types.isObjectProperty(androidProperty) || _staticKey(androidProperty) === null) {
-                        result.problem = "NativeClass android options built with a spread, a method or a computed key";
-                        return result;
-                    }
-                    if (_staticKey(androidProperty) === "interfaces" && !_isNullish(androidProperty.value, android.scope)) {
-                        result.hasInterfaces = true;
-                        result.interfaces = _resolveInterfaceList(androidProperty.value, android.scope);
-                    }
-                }
+            }
+            var interfaces = androidProperties.interfaces;
+            if (interfaces && !_isNullish(interfaces.value, android.scope)) {
+                result.hasInterfaces = true;
+                result.interfaces = _resolveInterfaceList(interfaces.value, android.scope, 0, true);
             }
         }
         return result;
     }
 
+    // The property that defines each key of an object literal: the last one with that key.
+    // Null when the object has a spread, a method or a computed key.
+    function _lastProperties(objectNode) {
+        var result = Object.create(null);
+        var properties = objectNode.properties;
+        for (var i = 0; i < properties.length; i++) {
+            var key = types.isObjectProperty(properties[i]) ? _staticKey(properties[i]) : null;
+            if (key === null) {
+                return null;
+            }
+            result[key] = properties[i];
+        }
+        return result;
+    }
+
+    // The generator writes `$` in a name as `_`, so a name with one is not the class it generates.
+    var GENERATED_NAME_PART = /^[A-Za-z_][A-Za-z0-9_]*$/;
+    var JAVA_RESERVED_WORDS = ["abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class",
+        "const", "continue", "default", "do", "double", "else", "enum", "extends", "false", "final", "finally", "float",
+        "for", "goto", "if", "implements", "import", "instanceof", "int", "interface", "long", "native", "new", "null",
+        "package", "private", "protected", "public", "return", "short", "static", "strictfp", "super", "switch",
+        "synchronized", "this", "throw", "throws", "transient", "true", "try", "void", "volatile", "while", "_"];
+
+    /*
+     *	Why a NativeClass name cannot be prebuilt, or null. The runtime (ValidateJavaClassName)
+     *	admits any dex class name, but the generator writes Java source, so every part must be an
+     *	ASCII Java identifier.
+     */
+    function _nativeClassNameProblem(name) {
+        var runtimeParts = name.split(/[./]/);
+        var rejected = name.indexOf(".") === -1 || runtimeParts.some(function (part) {
+            return part === "" || /[\u0000-\u007f]/.test(part.replace(/[A-Za-z0-9_$-]/g, ""));
+        });
+        if (rejected) {
+            return "a NativeClass name that is not a fully qualified Java class name, which the runtime rejects";
+        }
+        var generated = name.split(".").every(function (part) {
+            return GENERATED_NAME_PART.test(part) && JAVA_RESERVED_WORDS.indexOf(part) === -1;
+        });
+        if (!generated) {
+            return "a NativeClass name the static binding generator cannot generate a Java class under (" + name + ")";
+        }
+        return null;
+    }
+
     /*
      *	The prototype methods the runtime reads from an ES class: own, plainly named, with a
-     *	function value. Accessors, fields and statics are not among them.
+     *	function value. Accessors, fields and statics are not among them, and an accessor
+     *	defined after a method of the same name replaces it.
      */
     function _classMembers(classNode) {
         var result = { names: [], dynamic: false, hasInit: false };
+        var isMethod = Object.create(null);
         var body = classNode.body.body;
         for (var i = 0; i < body.length; i++) {
             var member = body[i];
-            if (!types.isClassMethod(member) || member.kind !== "method" || member.static) {
+            if (!types.isClassMethod(member) || member.kind === "constructor" || member.static) {
                 continue;
             }
             var name = types.isStringLiteral(member.key) ? member.key.value :
@@ -1057,10 +1147,12 @@ var es5_visitors = (function() {
             if (name === "init") {
                 result.hasInit = true;
             }
+            isMethod[name] = member.kind === "method";
             if (MEMBER_NAME_PATTERN.test(name)) {
                 _pushUnique(result.names, name);
             }
         }
+        result.names = result.names.filter(function (name) { return isMethod[name]; });
         return result;
     }
 
@@ -1082,7 +1174,15 @@ var es5_visitors = (function() {
         var decorators = classNode.decorators || [];
         if (decorators.length) {
             var last = decorators[decorators.length - 1];
-            return _scanTo(source, last.end, last.loc.end, "class");
+            var position = { offset: last.end, line: last.loc.end.line, column: last.loc.end.column };
+            // `@dec export class` and `@dec export default class`.
+            ["export", "default"].forEach(function (modifier) {
+                var at = _scanTo(source, position.offset, position, modifier);
+                if (at && !/[A-Za-z0-9_$]/.test(source[at.offset + modifier.length] || "")) {
+                    position = { offset: at.offset + modifier.length, line: at.line, column: at.column + modifier.length };
+                }
+            });
+            return _scanTo(source, position.offset, position, "class");
         }
         return { line: classNode.loc.start.line, column: classNode.loc.start.column };
     }
@@ -1133,7 +1233,7 @@ var es5_visitors = (function() {
                 break;
             }
         }
-        return source.substr(i, token.length) === token ? { line: line, column: column } : null;
+        return source.substr(i, token.length) === token ? { offset: i, line: line, column: column } : null;
     }
 
     /*
@@ -1527,7 +1627,7 @@ var es5_visitors = (function() {
      *	`unresolved` lists the entries that could not be named statically: a class built from the
      *	rest would not implement them.
      */
-    function _resolveInterfaceList(node, scope, depth) {
+    function _resolveInterfaceList(node, scope, depth, unsharedAliasesOnly) {
         depth = depth || 0;
         var result = { names: [], unresolved: [] };
 
@@ -1556,13 +1656,36 @@ var es5_visitors = (function() {
         if (types.isIdentifier(node) && depth < MAX_ALIAS_DEPTH) {
             var binding = scope && scope.getBinding(node.name);
             var value = _constantValue(binding, node.name);
-            if (value && value.member === null) {
-                return _resolveInterfaceList(value.init, binding.path.scope, depth + 1);
+            if (value && value.member === null && (!unsharedAliasesOnly || _onlyReadAsInterfaces(binding))) {
+                return _resolveInterfaceList(value.init, binding.path.scope, depth + 1, unsharedAliasesOnly);
             }
         }
 
         result.unresolved.push(_describeNode(node));
         return result;
+    }
+
+    /*
+     *	Whether every use of a list variable only hands it to an interfaces slot, so nothing can
+     *	change the array before the runtime reads it: `const` stops reassignment, not mutation.
+     */
+    function _onlyReadAsInterfaces(binding) {
+        var declaration = binding.path.parentPath;
+        if (declaration && declaration.parentPath && declaration.parentPath.isExportNamedDeclaration()) {
+            return false;
+        }
+        return binding.referencePaths.every(function (reference) {
+            var parent = reference.parent;
+            if ((types.isObjectProperty(parent) || types.isClassProperty(parent)) && parent.value === reference.node) {
+                return _staticKey(parent) === "interfaces";
+            }
+            if (types.isAssignmentExpression(parent, { operator: "=" }) && parent.right === reference.node) {
+                return types.isMemberExpression(parent.left) && !parent.left.computed &&
+                    types.isIdentifier(parent.left.property, { name: "interfaces" });
+            }
+            return types.isCallExpression(parent) && parent.arguments[0] === reference.node && types.isIdentifier(parent.callee) &&
+                !!currentConfig && parent.callee.name === currentConfig.interfacesDecoratorName;
+        });
     }
 
     // A class built from part of its members would never call the others from Java; the

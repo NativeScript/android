@@ -1,0 +1,92 @@
+var NativeClass = require("ns:interop").NativeClass;
+let Reassigned = class extends android.view.View {
+    reassignedFirstDraw() { }
+};
+Reassigned = class extends android.view.View {
+    reassignedSecondDraw() { }
+};
+NativeClass({ name: "com.example.Reassigned" })(Reassigned);
+var StaticTwice = NativeClass()(class extends android.view.View {
+    static interfaces = [android.view.View.OnClickListener];
+    static interfaces = [android.view.View.OnLongClickListener];
+    staticTwiceDraw() { }
+});
+class StaticOutside extends android.view.View {
+    static interfaces = [android.view.View.OnClickListener];
+    staticOutsideDraw() { }
+}
+StaticOutside.interfaces = [android.view.View.OnLongClickListener];
+NativeClass(StaticOutside);
+const Listener = android.view.View.OnClickListener;
+class BlockScoped extends android.view.View {
+    static {
+        const Listener = android.view.View.OnLongClickListener;
+        this.interfaces = [Listener];
+    }
+    blockScopedDraw() { }
+}
+NativeClass(BlockScoped);
+var DigitName = NativeClass({ name: "com.example.1Widget" })(class extends android.view.View {
+    digitNameDraw() { }
+});
+var KeywordName = NativeClass({ name: "com.example.class" })(class extends android.view.View {
+    keywordNameDraw() { }
+});
+var SpaceName = NativeClass({ name: "com.example.Bad Name" })(class extends android.view.View {
+    spaceNameDraw() { }
+});
+var DollarName = NativeClass({ name: "com.example.Dollar$Widget" })(class extends android.view.View {
+    dollarNameDraw() { }
+});
+var LastNull = NativeClass({ android: { interfaces: [android.view.View.OnClickListener], interfaces: null } })(class extends android.view.View {
+    static interfaces = [android.view.View.OnLongClickListener];
+    lastNullDraw() { }
+});
+var LastEmpty = NativeClass({ android: { interfaces: [android.view.View.OnClickListener], interfaces: [] } })(class extends android.view.View {
+    static interfaces = [android.view.View.OnLongClickListener];
+    lastEmptyDraw() { }
+});
+var LastAndroid = NativeClass({ android: { interfaces: [android.view.View.OnClickListener] }, android: {} })(class extends android.view.View {
+    lastAndroidDraw() { }
+});
+const mutatedList = [android.view.View.OnClickListener];
+mutatedList.length = 0;
+var MutatedList = NativeClass({ name: "com.example.MutatedList", android: { interfaces: mutatedList } })(class extends android.view.View {
+    mutatedListDraw() { }
+});
+const stableList = [android.view.View.OnClickListener];
+var StableList = NativeClass({ name: "com.example.StableList", android: { interfaces: stableList } })(class extends android.view.View {
+    stableListDraw() { }
+});
+var AccessorReplaced = NativeClass()(class extends android.view.View {
+    onDraw(canvas) { }
+    get onDraw() { return 0; }
+    accessorReplacedDraw() { }
+});
+var MethodRestored = NativeClass()(class extends android.view.View {
+    get onAttachedToWindow() { return 0; }
+    onAttachedToWindow() { }
+    methodRestoredDraw() { }
+});
+var ListenerWithInit = NativeClass({ name: "com.example.ListenerWithInit" })(class extends android.view.View.OnClickListener {
+    listenerInitDraw() { }
+    init() { }
+});
+var NullAndroid = NativeClass({ name: "com.example.NullAndroid", android: null })(class extends android.view.View {
+    nullAndroidDraw() { }
+});
+var NullOptions = NativeClass(null)(class extends android.view.View {
+    nullOptionsDraw() { }
+});
+var GlobalThisNamed = globalThis.NativeClass({ name: "com.example.GlobalThisNamed" })(class extends android.view.View {
+    globalThisDraw() { }
+});
+function shadowed(globalThis) {
+    return globalThis.NativeClass()(class extends android.view.View {
+        shadowedGlobalThisDraw() { }
+    });
+}
+const interfaces = [android.view.View.OnClickListener];
+var ShorthandList = NativeClass({ name: "com.example.ShorthandList", android: { interfaces } })(class extends android.view.View {
+    shorthandListDraw() { }
+});

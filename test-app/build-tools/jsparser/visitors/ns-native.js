@@ -498,6 +498,10 @@ function create(options) {
             return evaluateBinding(binding, node.name, node, depth);
         }
         if (types.isMemberExpression(node) || types.isOptionalMemberExpression(node)) {
+            if ((isFreeIdentifier(node.object, scope, "globalThis") || isFreeIdentifier(node.object, scope, "global")) &&
+                memberName(node, scope) === "NativeClass") {
+                return { kind: "nativeClass" };
+            }
             var object = evaluate(node.object, scope, depth + 1);
             if (!isNsValue(object)) {
                 return null;

@@ -360,8 +360,71 @@ describe("parser/js_parser tests", function () {
         });
 
         it("does not bind classes it cannot name statically, or that are not decorated", function () {
-            ["undecoratedDraw", "dynamicNameDraw", "computedDraw", "childDraw", "unknownInterfaceDraw", "topLevelDraw", "init"].forEach(method => {
+            ["undecoratedDraw", "dynamicNameDraw", "computedDraw", "childDraw", "unknownInterfaceDraw", "topLevelDraw"].forEach(method => {
                 expect(rowsWithMethod(method).length).withContext(method).toBe(0);
+            });
+            expect(rowsWithMethod("init").filter(row => row[0] === "android.view.View").length).toBe(0);
+        });
+
+        it("binds the classes of webpack chunks that only define the ns:interop module", function () {
+            const expected = {
+                splitMinifiedDraw: ["android.view.View", "", "", "", "", "com.example.SplitMinified", "webpack_split_consumer.js", ""],
+                spacedRequireDraw: ["android.view.View", "", "", "", "", "com.example.SpacedRequire", "webpack_spaced.js", ""],
+            };
+            Object.keys(expected).forEach(method => {
+                const found = rowsWithMethod(method);
+                expect(found.length).withContext(method).toBe(1);
+                const row = found[0] || [];
+                expect([row[0], row[1], row[2], row[3], row[4], row[6], row[7], row[8]]).withContext(method).toEqual(expected[method]);
+            });
+        });
+
+        it("binds the members, interfaces and names the runtime reads when the class registers", function () {
+            const expected = {
+                // The last static interfaces in the class body, read in the scope it is written in.
+                staticTwiceDraw: ["android.view.View", "options_and_members", "9", "33", "", "", "", "android.view.View.OnLongClickListener"],
+                blockScopedDraw: ["android.view.View", "options_and_members", "21", "1", "BlockScoped", "", "", "android.view.View.OnLongClickListener"],
+                // The last android.interfaces: nullish leaves the legacy list in force, [] does not.
+                lastNullDraw: ["android.view.View", "options_and_members", "41", "112", "", "", "", "android.view.View.OnLongClickListener"],
+                lastEmptyDraw: ["android.view.View", "options_and_members", "45", "111", "", "", "", ""],
+                lastAndroidDraw: ["android.view.View", "options_and_members", "49", "110", "", "", "", ""],
+                stableListDraw: ["android.view.View", "", "", "", "", "com.example.StableList", "options_and_members.js", "android.view.View.OnClickListener"],
+                shorthandListDraw: ["android.view.View", "", "", "", "", "com.example.ShorthandList", "options_and_members.js", "android.view.View.OnClickListener"],
+                nullAndroidDraw: ["android.view.View", "", "", "", "", "com.example.NullAndroid", "options_and_members.js", ""],
+                nullOptionsDraw: ["android.view.View", "options_and_members", "78", "37", "", "", "", ""],
+                globalThisDraw: ["android.view.View", "", "", "", "", "com.example.GlobalThisNamed", "options_and_members.js", ""],
+                listenerInitDraw: ["android.view.View.OnClickListener", "", "", "", "", "com.example.ListenerWithInit", "options_and_members.js", ""],
+                // Named after the `class` keyword, past the export modifiers.
+                exportedDraw: ["android.view.View", "exported", "2", "8", "ExportedView", "", "", ""],
+                exportedDefaultDraw: ["android.view.View", "exported", "6", "16", "ExportedDefault", "", "", ""],
+            };
+            Object.keys(expected).forEach(method => {
+                const found = rowsWithMethod(method);
+                expect(found.length).withContext(method).toBe(1);
+                const row = found[0] || [];
+                expect([row[0], row[1], row[2], row[3], row[4], row[6], row[7], row[8]]).withContext(method).toEqual(expected[method]);
+            });
+            expect(rowsWithMethod("accessorReplacedDraw")[0][5].split(",")).toEqual(["accessorReplacedDraw"]);
+            expect(rowsWithMethod("methodRestoredDraw")[0][5].split(",").sort()).toEqual(["methodRestoredDraw", "onAttachedToWindow"]);
+        });
+
+        it("does not prebuild a class whose Java class it cannot tell from the source", function () {
+            ["reassignedFirstDraw", "reassignedSecondDraw", "staticOutsideDraw", "digitNameDraw", "keywordNameDraw",
+                "spaceNameDraw", "dollarNameDraw", "mutatedListDraw", "shadowedGlobalThisDraw"].forEach(method => {
+                expect(rowsWithMethod(method).length).withContext(method).toBe(0);
+            });
+            const expected = {
+                "options_and_members.js:2:18": "it is assigned to a variable that holds another value too",
+                "options_and_members.js:5:14": "it is assigned to a variable that holds another value too",
+                "options_and_members.js:14:1": "it has a static interfaces assigned in more than one place",
+                "options_and_members.js:29:62": "a NativeClass name the static binding generator cannot generate a Java class under (com.example.1Widget)",
+                "options_and_members.js:32:62": "a NativeClass name the static binding generator cannot generate a Java class under (com.example.class)",
+                "options_and_members.js:35:63": "which the runtime rejects",
+                "options_and_members.js:38:69": "a NativeClass name the static binding generator cannot generate a Java class under (com.example.Dollar$Widget)",
+                "options_and_members.js:54:106": "it has android.interfaces the static binding generator cannot name (mutatedList)",
+            };
+            Object.keys(expected).forEach(site => {
+                expect(warningAt(site).filter(warning => warning.indexOf(expected[site]) > -1).length).withContext(site).toBe(1);
             });
         });
 

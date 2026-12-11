@@ -207,12 +207,14 @@ const nsNativeExternalsByFile = {};
 // ASTs the pre-pass parsed, handed to the visit instead of parsing those files again.
 const prePassAsts = new Map();
 let nsNativeInApp = false;
-const NS_NATIVE_EXTERNAL = /(?:require\(\s*|from\s*)["'`]ns:(?:native|interop)/;
+// Any file naming the specifier: collectExternals decides which uses are module factories.
+const NS_NATIVE_EXTERNAL = /["'`]ns:(?:native|interop)/;
 
 function collectNsNativeExternals(filesToTraverse) {
   for (const fp of filesToTraverse) {
     const text = fs.readFileSync(fp, "utf8");
-    if (text.indexOf(nsNative.NS_NATIVE) === -1 && text.indexOf("NativeClass") === -1) {
+    if (text.indexOf(nsNative.NS_NATIVE) === -1 && text.indexOf(nsNative.NS_INTEROP) === -1 &&
+        text.indexOf("NativeClass") === -1) {
       continue;
     }
     nsNativeInApp = true;
