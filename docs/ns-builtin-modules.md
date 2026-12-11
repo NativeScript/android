@@ -422,6 +422,14 @@ While Java constructs an instance, the first construction of that class to reach
 `super()` without Java's options takes Java's instance, so a constructor that
 creates another instance of its own class does so after `super()`.
 
+*Platform note (Android):* an instance Java creates has no JS object until its
+constructor reaches `super()`. JS that gets hold of the Java instance before
+then gets a plain Java object, not an instance of the class, and later lookups
+return that same plain object. JS can get hold of it through a Java field that
+the base constructor set, read by a static getter during the class's
+registration, by the constructor before `super()`, or by an `error` listener
+for that constructor. This is unsupported.
+
 *Platform note (Android):* a Java constructor that calls a method the class
 overrides runs the class's constructor at that call, before the Java
 constructor returns, so it can see Java fields not yet set. Those options carry

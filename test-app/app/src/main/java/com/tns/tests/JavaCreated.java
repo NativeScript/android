@@ -8,6 +8,18 @@ public class JavaCreated {
         return clazz.getDeclaredConstructor().newInstance();
     }
 
+    /** Creates a Service and calls onCreate, once more if the first call throws. */
+    public static Object newServiceRetryingOnCreate(Class<?> clazz) throws Exception {
+        android.app.Service service = (android.app.Service) newInstance(clazz);
+        try {
+            service.onCreate();
+        } catch (RuntimeException e) {
+            // The retry below is the case under test.
+        }
+        service.onCreate();
+        return service;
+    }
+
     /** As newInstance, from a later turn of this thread's looper, with no JS below it. */
     public static void newInstanceLater(final Class<?> clazz) {
         created = null;

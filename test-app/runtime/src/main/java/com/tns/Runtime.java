@@ -1121,6 +1121,21 @@ public class Runtime {
         // again, through an override whose class has not marked it initialized yet.
         recordOwningRuntime(instance, getRuntimeId(), javaObjectID);
 
+        try {
+            runJSConstruction(instance, javaObjectID, constructorSignature, constructorArgs);
+        } catch (Throwable t) {
+            // With nothing linked, a later initInstance (a prebuilt Service's next onCreate)
+            // must construct it again rather than find it initialized.
+            if (instance instanceof NativeScriptRuntimeBound && !objectTable.contains(javaObjectID)) {
+                ((NativeScriptRuntimeBound) instance).setRuntimeTag__ns(0);
+            }
+            throw t;
+        }
+
+        return javaObjectID;
+    }
+
+    private void runJSConstruction(Object instance, int javaObjectID, String constructorSignature, Object[] constructorArgs) {
         Class<?> clazz = instance.getClass();
 
         if (!loadedJavaScriptExtends.containsKey(clazz)) {
@@ -1153,8 +1168,6 @@ public class Runtime {
         if (logger.isEnabled()) {
             logger.write("JSInstance for " + instance.getClass().toString() + " created with overrides");
         }
-
-        return javaObjectID;
     }
 
     /*

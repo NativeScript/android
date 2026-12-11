@@ -469,6 +469,25 @@ describe("NativeClass ES classes", function () {
             expect(fromJava instanceof Modern).toBe(true);
         });
 
+        it("constructs a prebuilt Service again on the onCreate after one whose constructor threw", raisesGlobalErrors(function (done) {
+            var attempts = 0;
+            var Retried = NativeClass({ name: "com.tns.tests.esclasses.RetriedService" })(class extends android.app.Service {
+                constructor(options) {
+                    if (++attempts === 1) {
+                        throw new Error("first attempt");
+                    }
+                    super(options);
+                }
+                onBind() {
+                    return null;
+                }
+            });
+            var service = com.tns.tests.JavaCreated.newServiceRetryingOnCreate(Retried.class);
+            expect(attempts).toBe(2);
+            expect(service instanceof Retried).toBe(true);
+            done();
+        }));
+
         it("gives classes with the same members their own Java classes", function () {
             var First = NativeClass()(class extends java.util.ArrayList {
                 constructor(options) {
