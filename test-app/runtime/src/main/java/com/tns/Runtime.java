@@ -261,10 +261,6 @@ public class Runtime {
     // class is only meaningful while the id is set, and only native code writes it.
     private int currentObjectId = -1;
     private Class<?> currentObjectClass;
-    // The instance whose JS instance createJSInstance is creating. Its JS constructor can
-    // call into a Java override whose class has not marked the instance initialized yet,
-    // because that class's constructor is still inside its superclass's.
-    private Object instanceBeingInitialized;
 
     private ExtractPolicy extractPolicy;
 
@@ -1093,21 +1089,20 @@ public class Runtime {
                         + "\". Construct it on the runtime's own thread, or from JS.");
             }
 
+            // Initialized already, or being initialized: each generated class in the hierarchy
+            // initializes on its own, and a prebuilt Service again in its onCreate.
+            if (instance instanceof NativeScriptRuntimeBound
+                    && ((NativeScriptRuntimeBound) instance).getRuntimeTag__ns() != 0) {
+                return;
+            }
+
             int objectId = runtime.currentObjectId;
 
             if (objectId != -1 && instance.getClass() == runtime.currentObjectClass) {
                 runtime.currentObjectId = -1;
                 runtime.makeInstanceStrong(instance, objectId);
-            } else if (instance == runtime.instanceBeingInitialized) {
-                return;
             } else {
-                Object outer = runtime.instanceBeingInitialized;
-                runtime.instanceBeingInitialized = instance;
-                try {
-                    objectId = runtime.createJSInstance(instance, constructorSignature, constructorArgs);
-                } finally {
-                    runtime.instanceBeingInitialized = outer;
-                }
+                objectId = runtime.createJSInstance(instance, constructorSignature, constructorArgs);
             }
 
             recordOwningRuntime(instance, runtime.getRuntimeId(), objectId);
@@ -1119,6 +1114,9 @@ public class Runtime {
     private int createJSInstance(Object instance, String constructorSignature, Object[] constructorArgs) {
         // Registered by createJSInstanceNative, which holds the isolate lock.
         int javaObjectID = generateNewObjectId(getRuntimeId());
+        // Before any JS runs: the JS constructor can reach initInstance for this instance
+        // again, through an override whose class has not marked it initialized yet.
+        recordOwningRuntime(instance, getRuntimeId(), javaObjectID);
 
         Class<?> clazz = instance.getClass();
 

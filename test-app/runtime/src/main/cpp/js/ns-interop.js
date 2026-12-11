@@ -8,7 +8,7 @@
 // `ns:interop/android`.
 
 const { initializer, markNativeClass, registerNativeClass } = binding;
-const { ArrayIsArray, ArrayPrototypePush, ObjectFreeze, TypeError } = primordials;
+const { ArrayIsArray, MathFloor, ObjectDefineProperty, ObjectFreeze, TypeError } = primordials;
 
 function readAndroidInterfaces(android) {
   if (android === undefined || android === null) {
@@ -25,10 +25,19 @@ function readAndroidInterfaces(android) {
     throw new TypeError("NativeClass: `android.interfaces` must be an array of Java interfaces");
   }
   // Copied into a fresh plain array, which nothing on the caller's array (its species,
-  // say) can shape.
+  // say) or on Array.prototype (an index setter) can shape. The length is read and
+  // coerced once.
+  let length = +interfaces.length;
+  length = length > 0 ? MathFloor(length < 0xffffffff ? length : 0xffffffff) : 0;
   const copy = [];
-  for (let i = 0, length = interfaces.length; i < length; i++) {
-    ArrayPrototypePush(copy, interfaces[i]);
+  for (let i = 0; i < length; i++) {
+    ObjectDefineProperty(copy, i, {
+      __proto__: null,
+      value: interfaces[i],
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   }
   return copy;
 }
@@ -37,24 +46,26 @@ function applyNativeClass(target, context, options) {
   if (typeof target !== "function") {
     throw new TypeError("NativeClass decorates a class");
   }
-  if (options.id !== undefined && typeof options.id !== "string") {
+  // Each option is read once: a getter could answer differently on a second read.
+  const { id, name, eager, interfaces: misplacedInterfaces, android } = options;
+  if (id !== undefined && typeof id !== "string") {
     throw new TypeError("NativeClass: `id` must be a string");
   }
-  if (options.interfaces !== undefined) {
+  if (misplacedInterfaces !== undefined) {
     throw new TypeError(
       "NativeClass: interfaces is an Android option; pass it as { android: { interfaces } }"
     );
   }
-  if (options.name !== undefined && (typeof options.name !== "string" || options.name === "")) {
+  if (name !== undefined && (typeof name !== "string" || name === "")) {
     throw new TypeError("NativeClass: `name` must be a non-empty string");
   }
-  const interfaces = readAndroidInterfaces(options.android);
+  const interfaces = readAndroidInterfaces(android);
 
   // Read when the class registers, as own state of this exact class: a
   // decorated base does not cover an undecorated subclass.
-  markNativeClass(target, options.name, interfaces);
+  markNativeClass(target, name, interfaces);
 
-  if (options.eager) {
+  if (eager) {
     // Standard decorators run before static field initializers; addInitializer
     // defers to after the class is fully defined. Legacy decorators and plain
     // calls already run late. The initializer's `this` is the final class, which

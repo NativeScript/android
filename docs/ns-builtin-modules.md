@@ -481,13 +481,15 @@ Options:
 | option | Android |
 |---|---|
 | `name` | The Java class's fully qualified name. Set it for a class Java creates by name: an activity or service the manifest lists, a fragment Android restores. Without it the runtime names the class after where it is defined. |
-| `android.interfaces` | Java interfaces the class implements besides what it extends. Deprecated, but still read when this option is absent, with a warning: a `static interfaces` array, and the prototype `interfaces` that `@Interfaces` sets. With this option set, those are ignored, also with a warning. |
+| `android.interfaces` | Java interfaces the class implements besides what it extends. Deprecated, but still read when this option is absent, with a warning: a `static interfaces` array, and the prototype `interfaces` that `@Interfaces` sets. With this option set, those are ignored, also with a warning. Changing a class's interfaces after it is defined is undefined behavior. |
 | `eager` | Registers the class when it is defined rather than on first use. |
 | `id` | Reserved for tooling; checked to be a string. |
 
 The Java class of an ES class that extends another ES class extends that
-class's Java class. A class may not define `init`, the constructor hook
-`extend()` classes use.
+class's Java class. Extending another ES class is supported on a best-effort
+basis only, and that support may be dropped at any time; the static binding
+generator does not prebuild such a class. A class may not define `init`, the
+constructor hook `extend()` classes use.
 
 The static binding generator prebuilds a decorated class into the APK when it
 can read it from the compiled script: the base a Java type it can name, the

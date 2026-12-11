@@ -259,6 +259,8 @@ MetadataNode::ESClassData* MetadataNode::RegisterESClass(Isolate* isolate, Local
         return nullptr;
     }
     auto parent = parentValue.As<Function>();
+    // Before the base registers: its warnings run JS, which can read this class.
+    RegistrationInProgress registering(isolate, context, ctor, state->registering.Get(isolate));
 
     // The Java class this one extends, and the metadata node of the Java type at the root
     // of the hierarchy, which its instances are described by.
@@ -305,7 +307,6 @@ MetadataNode::ESClassData* MetadataNode::RegisterESClass(Isolate* isolate, Local
     }
 
     string displayName = ClassDisplayName(isolate, ctor);
-    RegistrationInProgress registering(isolate, context, ctor, state->registering.Get(isolate));
     // Emitted once the class is registered, so a console.warn that uses it gets the class.
     vector<string> warnings;
 

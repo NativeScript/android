@@ -317,24 +317,117 @@ describe("NativeClass ES classes", function () {
             expect(String(fromJava.get(0))).toBe("<x>");
         });
 
+        it("initializes an instance once when a construction nested in its constructor calls its override", function () {
+            var Legacy = java.util.ArrayList.extend({});
+            var outer = null;
+            var runs = 0;
+            var Inner = NativeClass()(class extends java.util.ArrayList {
+                constructor(options) {
+                    super(options);
+                    if (outer !== null) {
+                        java.util.Collections.addAll(outer, ["x"]);
+                    }
+                }
+            });
+            var Outer = NativeClass()(class extends Legacy {
+                constructor(options) {
+                    super(options);
+                    runs++;
+                    outer = this;
+                    try {
+                        Inner.class.newInstance();
+                    } finally {
+                        outer = null;
+                    }
+                }
+                add(value) {
+                    return super.add("<" + value + ">");
+                }
+            });
+
+            var fromJava = Outer.class.newInstance();
+            expect(runs).toBe(1);
+            expect(fromJava.size()).toBe(1);
+            expect(String(fromJava.get(0))).toBe("<x>");
+        });
+
+        it("initializes an instance once when its constructor calls an override only it defines over another NativeClass", function () {
+            var runs = 0;
+            // Computed, so both classes are generated at runtime rather than prebuilt.
+            var Base = NativeClass({ name: "com.tns.tests.esclasses." + "OverrideInCtorBase" })(class extends java.util.ArrayList {});
+            var Derived = NativeClass({ name: "com.tns.tests.esclasses." + "OverrideInCtorDerived" })(class extends Base {
+                constructor(options) {
+                    super(options);
+                    runs++;
+                    java.util.Collections.addAll(this, ["x"]);
+                }
+                add(value) {
+                    return super.add("<" + value + ">");
+                }
+            });
+
+            var fromJava = Derived.class.newInstance();
+            expect(runs).toBe(1);
+            expect(fromJava.size()).toBe(1);
+            expect(String(fromJava.get(0))).toBe("<x>");
+
+            var fromJs = new Derived();
+            expect(runs).toBe(2);
+            expect(fromJs.size()).toBe(1);
+        });
+
+        it("registers a class once when the warning for its undecorated base reads it", function () {
+            var reads = 0;
+            class UndecoratedBase extends java.util.ArrayList {}
+            var Child = NativeClass()(class Child extends UndecoratedBase {
+                static get interfaces() {
+                    if (reads++ > 0) {
+                        throw new Error("interfaces read twice");
+                    }
+                    return undefined;
+                }
+            });
+            var originalWarn = console.warn;
+            console.warn = function () {
+                try {
+                    Child.class;
+                } catch (e) {
+                    // Child is being registered.
+                }
+            };
+            var instance;
+            try {
+                instance = new Child();
+            } finally {
+                console.warn = originalWarn;
+            }
+            expect(instance instanceof Child).toBe(true);
+            expect(reads).toBe(1);
+        });
+
         it("runs the constructor when Java creates a class generated at runtime over a prebuilt Service", function () {
             var PrebuiltService = android.app.Service.extend("com.tns.tests.esclasses.PrebuiltService", {
                 onBind: function () {
                     return null;
                 }
             });
-            var runs = 0;
+            var instances = [];
             // Computed, so the class is generated at runtime rather than prebuilt.
             var Modern = NativeClass({ name: "com.tns.tests.esclasses." + "RuntimeService" })(class extends PrebuiltService {
                 constructor(options) {
                     super(options);
-                    runs++;
+                    instances.push(this);
                 }
             });
             expect(Modern.class.getSuperclass().getName()).toBe("com.tns.tests.esclasses.PrebuiltService");
             var fromJava = Modern.class.newInstance();
-            expect(runs).toBe(1);
+            expect(instances.length).toBe(1);
             expect(fromJava instanceof Modern).toBe(true);
+
+            // As Android calls it, virtually: the prebuilt onCreate initializes the instance too.
+            android.app.Service.class.getMethod("onCreate", []).invoke(fromJava, []);
+            expect(instances.length).toBe(1);
+            expect(java.util.Collections.singletonList(fromJava).get(0)).toBe(fromJava);
         });
 
         it("runs the constructor once over a Service class generated at runtime", function () {
@@ -631,6 +724,61 @@ describe("NativeClass ES classes", function () {
                 run() {}
             });
             expect(java.lang.Runnable.class.isAssignableFrom(new RunnableList().getClass())).toBe(true);
+        });
+
+        it("reads the length of android.interfaces once", function () {
+            var coercions = 0;
+            var length = {
+                valueOf: function () {
+                    return coercions++ === 0 ? 2 : 0;
+                }
+            };
+            var interfaces = new Proxy([java.lang.Runnable, java.util.concurrent.Callable], {
+                get: function (target, key) {
+                    return key === "length" ? length : target[key];
+                }
+            });
+            var Both = NativeClass({ android: { interfaces: interfaces } })(class extends java.util.ArrayList {
+                run() {}
+                call() {
+                    return null;
+                }
+            });
+            var javaClass = new Both().getClass();
+            expect(coercions).toBe(1);
+            expect(java.lang.Runnable.class.isAssignableFrom(javaClass)).toBe(true);
+            expect(java.util.concurrent.Callable.class.isAssignableFrom(javaClass)).toBe(true);
+        });
+
+        it("keeps android.interfaces though Array.prototype has an index setter while it is read", function () {
+            var RunnableList;
+            Object.defineProperty(Array.prototype, 0, {
+                configurable: true,
+                get: function () {
+                    return undefined;
+                },
+                set: function () {}
+            });
+            try {
+                RunnableList = NativeClass({ android: { interfaces: [java.lang.Runnable] } })(class extends java.util.ArrayList {
+                    run() {}
+                });
+            } finally {
+                delete Array.prototype[0];
+            }
+            expect(java.lang.Runnable.class.isAssignableFrom(new RunnableList().getClass())).toBe(true);
+        });
+
+        it("reads each option once", function () {
+            var reads = 0;
+            var options = {
+                get name() {
+                    return reads++ === 0 ? "com.tns.tests.esclasses." + "NameReadOnce" : 42;
+                }
+            };
+            var Named = NativeClass(options)(class extends java.util.ArrayList {});
+            expect(String(Named.class.getName())).toBe("com.tns.tests.esclasses.NameReadOnce");
+            expect(reads).toBe(1);
         });
 
         it("reads the legacy interfaces the array held when reading began", function () {

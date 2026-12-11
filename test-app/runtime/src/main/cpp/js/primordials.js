@@ -57,6 +57,7 @@ const intrinsics = {
   ArrayIsArray: Array.isArray,
   decodeURIComponent,
   JSONStringify: JSON.stringify,
+  MathFloor: Math.floor,
   NumberIsFinite: Number.isFinite,
   NumberIsInteger: Number.isInteger,
   NumberIsNaN: Number.isNaN,
