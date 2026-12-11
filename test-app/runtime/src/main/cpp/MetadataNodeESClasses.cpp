@@ -839,11 +839,15 @@ void MetadataNode::ESRegisterInstanceCallback(const FunctionCallbackInfo<Value>&
 
 bool MetadataNode::IsESClassForJava(Isolate* isolate, const string& jniName) {
     auto cache = GetMetadataNodeCache(isolate);
+    // Every JS `new` of a Java class asks: free until the app marks an ES class.
+    if (cache->ESClasses == nullptr) {
+        return false;
+    }
     auto found = cache->ExtendedCtorFuncCache.find(jniName);
     if (found != cache->ExtendedCtorFuncCache.end()) {
         return found->second.isESClass;
     }
-    return cache->ESClasses && cache->ESClasses->namedClasses.count(jniName) > 0;
+    return cache->ESClasses->namedClasses.count(jniName) > 0;
 }
 
 bool MetadataNode::TryConstructESInstanceFromJava(Isolate* isolate, JNIEnv* env, const string& jniName,
