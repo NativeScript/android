@@ -422,9 +422,15 @@ While Java constructs an instance, the first construction of that class to reach
 `super()` without Java's options takes Java's instance, so a constructor that
 creates another instance of its own class does so after `super()`.
 
-However an instance is created, by JS or by Java, the class's constructor runs
-for it exactly once, and the one JS object for its Java object is the instance
-that constructor built.
+However an instance is created, by JS or by Java, the class's constructor
+completes for it once, and the one JS object for its Java object is the instance
+that constructor built. A constructor that throws before `super()` can run
+again for the same instance: a prebuilt `Service` whose constructor threw is
+constructed again at its next `onCreate`, so what a constructor does before
+`super()` must be safe to repeat. Under the canary wrapper lifetime
+(`"wrapperLifetime": { "mode": "canary" }`), when Java keeps an instance whose
+JS object was collected, a later lookup rebuilds that JS object, with the same
+class and state, without running the constructor again.
 
 *Platform note (Android):* once a class registers, its Java name is the class
 itself, as on iOS: `org.example.MyView === MyView`, so `instanceof`, statics and
@@ -434,8 +440,9 @@ class. `new` through it still creates an instance of the class, as Java would:
 it runs the Java constructor those arguments resolve to, then the class's
 constructor with `[initializer.native]` for that Java constructor, and returns
 the instance. A class generated at runtime, whose name is computed, has no Java
-name JS can reach, and a `ns:` package import binds the member it found when it
-was imported.
+name JS can reach. A member of an `ns:native/android/<package>` namespace is
+fixed at its first read: read once the class has registered, it is the class;
+read before, it stays the Java class.
 
 *Platform note (Android):* an instance Java creates has no JS object until its
 constructor reaches `super()`. JS can still get hold of the Java instance
@@ -445,7 +452,9 @@ Reaching it then throws a `TypeError`: "The JavaScript object of
 `org.example.MyClass` is not available until its constructor calls super()".
 If the constructor throws before `super()`, or returns without calling it, an
 `error` listener for that error that reaches the instance gets an instance of
-the class whose methods work, but which its constructor did not initialize.
+the class that its constructor did not initialize: its methods are there, but
+those that depend on what the constructor sets up, such as its private fields,
+can throw.
 When the error reaches Java instead, that object is released, and a later call
 that initializes the instance constructs it again.
 
@@ -458,10 +467,13 @@ signature and no arguments. An `Application` initializes when the runtime
 starts. A worker initializes in its constructor, on the main thread, without the
 constructor's arguments. A prebuilt `Service` initializes in its constructor,
 with that constructor's signature and arguments, when the runtime is already
-running on its thread, as it is once the app's `Application` has started it.
-Created before that, it initializes in `onCreate`, or earlier at an override
-Android calls before it, such as `attachBaseContext`, with a `null` signature
-and no arguments.
+running on its thread, as it is once the app's `Application` has started it,
+unless its Java superclass constructor first calls a method the class
+overrides, which initializes it at that call as above. Created before that, it
+initializes in `onCreate`, or earlier at an override Android calls before it,
+such as `attachBaseContext`, with a `null` signature and no arguments.
+Initializing at an override needs the runtime running on that thread: without
+one, the call throws ("Cannot find runtime for ...").
 
 A class whose Java base has a constructor with no parameters passes the options
 on; one whose base has none passes them on only when Java created the instance:
