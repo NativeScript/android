@@ -185,6 +185,33 @@ void SetDefaultOverrides(Runtime* runtime, JNIEnv* env, jobject instance, jclass
         env->SetLongField(instance, field, static_cast<jlong>(defaultOverrides));
     }
 }
+
+// The JNI arguments of a call, boxed into an Object[] by their parameter types.
+jobjectArray BoxJavaArgs(JEnv &env, const vector<string> &parameterTypes, const jvalue *args) {
+    auto count = static_cast<jsize>(parameterTypes.size());
+    jobjectArray boxed = env.NewObjectArray(count, env.FindClass("java/lang/Object"), nullptr);
+    for (jsize i = 0; i < count; i++) {
+        const jvalue &arg = args[i];
+        jobject value;
+        bool isLocal = true;
+        switch (parameterTypes[i][0]) {
+            case 'Z': value = JType::NewBoolean(env, arg.z); break;
+            case 'B': value = JType::NewByte(env, arg.b); break;
+            case 'C': value = JType::NewChar(env, arg.c); break;
+            case 'S': value = JType::NewShort(env, arg.s); break;
+            case 'I': value = JType::NewInt(env, arg.i); break;
+            case 'J': value = JType::NewLong(env, arg.j); break;
+            case 'F': value = JType::NewFloat(env, arg.f); break;
+            case 'D': value = JType::NewDouble(env, arg.d); break;
+            default: value = arg.l; isLocal = false; break;
+        }
+        env.SetObjectArrayElement(boxed, i, value);
+        if (isLocal) {
+            env.DeleteLocalRef(value);
+        }
+    }
+    return boxed;
+}
 }  // namespace
 
 bool CallbackHandlers::HasImplementedInterfaces(Isolate *isolate, const Local<Object> &implementationObject) {
@@ -332,28 +359,23 @@ Local<Object> CallbackHandlers::ConstructESClassByJavaName(Isolate *isolate, con
     // constructor, as for an instance Java creates, rather than take an enclosing JS
     // construction's id.
     ConstructionScope construction(runtime, -1, clazz);
-    jobject instance;
-    {
-        JsArgConverter argConverter(argWrapper.args, mi.parsedSig);
-        instance = env.NewObjectA(clazz, mi.mid, argConverter.ToArgs());
-    }
-    JniLocalRef localInstance(instance);
+    JsArgConverter argConverter(argWrapper.args, mi.parsedSig);
+    jvalue *javaArgs = argConverter.ToArgs();
+    JniLocalRef localInstance(env.NewObjectA(clazz, mi.mid, javaArgs));
     if (localInstance.IsNull()) {
         throw NativeScriptException("Failed to create the Java instance of " + className);
     }
+    jobject instance = localInstance;
 
     int javaObjectID = objectManager->FindObjectId(instance);
     if (javaObjectID == -1) {
         // Its constructor does not initialize it (an Application binding): initialized here
-        // with the constructor JS picked and its arguments.
-        JsArgToArrayConverter argsArray(argWrapper.args, false);
-        if (!argsArray.IsValid()) {
-            throw NativeScriptException("Failed to convert the arguments of " + className +
-                                        "'s constructor: " + argsArray.GetError().msg);
-        }
+        // with the constructor JS picked and the values that constructor received, boxed as
+        // Java boxes them for a binding's own initInstance.
         JniLocalRef signature(env.NewStringUTF(mi.signature.c_str()));
+        JniLocalRef boxedArgs(BoxJavaArgs(env, mi.parsedSig, javaArgs));
         env.CallStaticVoidMethod(RUNTIME_CLASS, INIT_INSTANCE_METHOD_ID, instance, (jstring) signature,
-                                 argsArray.ToJavaArray());
+                                 (jobjectArray) boxedArgs);
         javaObjectID = objectManager->FindObjectId(instance);
     }
     if (javaObjectID == -1) {

@@ -1302,6 +1302,24 @@ describe("NativeClass ES classes", function () {
                 expect(second).not.toBe(first);
             });
 
+            it("by new on its Java name for an Application, with the values its Java constructor received", function () {
+                var natives = [];
+                // Read before the class registers: the Java class, not the class itself.
+                var ByJavaName = com.tns.tests.esclasses.DoubleArgApplication;
+                var DoubleArgApplication = NativeClass({ name: "com.tns.tests.esclasses.DoubleArgApplication" })(class extends com.tns.tests.CallbackApplication {
+                    constructor(...args) {
+                        super(...args);
+                        natives.push(args[0] && args[0][NATIVE]);
+                    }
+                });
+                DoubleArgApplication.class;
+                var instance = new ByJavaName(0.1);
+                expect(instance instanceof DoubleArgApplication).toBe(true);
+                expect(natives.length).toBe(1);
+                expect(natives[0].signature).toBe("(D)V");
+                expect(natives[0].args).toEqual([0.1]);
+            });
+
             it("by new on its Java name for an Application, inside the construction of another instance of its class", function () {
                 var log = [];
                 var inner = null;

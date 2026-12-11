@@ -9,6 +9,10 @@ public class CallbackApplication extends android.app.Application {
         }
     }
 
+    public CallbackApplication(double value) {
+        super();
+    }
+
     public void constructed() {
     }
 }
