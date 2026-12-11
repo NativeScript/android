@@ -1051,13 +1051,13 @@ var es5_visitors = (function() {
             result.problem = "NativeClass options that are not an object literal";
             return result;
         }
-        var properties = _lastProperties(options.node);
+        var properties = _lastProperties(options.node, options.scope);
         if (!properties) {
             result.problem = "NativeClass options built with a spread, a method or a computed key";
             return result;
         }
         if (properties.name) {
-            var name = _staticStringValue(properties.name.value, options.scope);
+            var name = _staticStringValue(properties.name.value, properties.name.scope);
             if (name === null) {
                 result.problem = "a NativeClass name that is not a string literal";
                 return result;
@@ -1074,34 +1074,47 @@ var es5_visitors = (function() {
                 "pass it as { android: { interfaces } }";
             return result;
         }
-        if (properties.android && !_isNullish(properties.android.value, options.scope)) {
-            var android = _staticObject(properties.android.value, options.scope);
-            var androidProperties = android ? _lastProperties(android.node) : null;
+        if (properties.android && !_isNullish(properties.android.value, properties.android.scope)) {
+            var android = _staticObject(properties.android.value, properties.android.scope);
+            var androidProperties = android ? _lastProperties(android.node, android.scope) : null;
             if (!androidProperties) {
                 result.problem = android ? "NativeClass android options built with a spread, a method or a computed key" :
                     "NativeClass android options that are not an object literal";
                 return result;
             }
             var interfaces = androidProperties.interfaces;
-            if (interfaces && !_isNullish(interfaces.value, android.scope)) {
+            if (interfaces && !_isNullish(interfaces.value, interfaces.scope)) {
                 result.hasInterfaces = true;
-                result.interfaces = _resolveInterfaceList(interfaces.value, android.scope);
+                result.interfaces = _resolveInterfaceList(interfaces.value, interfaces.scope);
             }
         }
         return result;
     }
 
-    // The property that defines each key of an object literal: the last one with that key.
-    // Null when the object has a spread, a method or a computed key.
-    function _lastProperties(objectNode) {
+    // The value that defines each key of an object literal, the last one with that key, and the
+    // scope to read it in. A spread of an object the parser can read contributes its keys. Null
+    // when the object has any other spread, a method or a computed key.
+    function _lastProperties(objectNode, scope, depth) {
+        depth = depth || 0;
         var result = Object.create(null);
         var properties = objectNode.properties;
         for (var i = 0; i < properties.length; i++) {
+            if (types.isSpreadElement(properties[i])) {
+                var spread = depth < MAX_ALIAS_DEPTH ? _staticObject(properties[i].argument, scope) : null;
+                var spreadProperties = spread ? _lastProperties(spread.node, spread.scope, depth + 1) : null;
+                if (!spreadProperties) {
+                    return null;
+                }
+                for (var spreadKey in spreadProperties) {
+                    result[spreadKey] = spreadProperties[spreadKey];
+                }
+                continue;
+            }
             var key = types.isObjectProperty(properties[i]) ? _staticKey(properties[i]) : null;
             if (key === null) {
                 return null;
             }
-            result[key] = properties[i];
+            result[key] = { value: properties[i].value, scope: scope };
         }
         return result;
     }
@@ -1635,9 +1648,9 @@ var es5_visitors = (function() {
     }
 
     /*
-     *	The Java names in an interfaces list (`@Interfaces([...])` or extend's `interfaces: [...]`).
-     *	`unresolved` lists the entries that could not be named statically: a class built from the
-     *	rest would not implement them.
+     *	The Java names in an interfaces list (`@Interfaces([...])` or extend's `interfaces: [...]`),
+     *	each once. A spread contributes the list it spreads. `unresolved` lists the entries that
+     *	could not be named statically: a class built from the rest would not implement them.
      */
     function _resolveInterfaceList(node, scope, depth) {
         depth = depth || 0;
@@ -1645,19 +1658,28 @@ var es5_visitors = (function() {
 
         if (types.isArrayExpression(node)) {
             node.elements.forEach(function (element) {
-                var nsType = types.isSpreadElement(element) ? null : _nsBase(element, scope, currentConfig);
+                if (types.isSpreadElement(element)) {
+                    var spread = depth < MAX_ALIAS_DEPTH ? _resolveInterfaceList(element.argument, scope, depth + 1) :
+                        { names: [], unresolved: [_describeNode(element.argument)] };
+                    spread.names.forEach(function (name) {
+                        _pushUnique(result.names, name);
+                    });
+                    result.unresolved = result.unresolved.concat(spread.unresolved);
+                    return;
+                }
+                var nsType = _nsBase(element, scope, currentConfig);
                 if (nsType) {
                     if (nsType.status === "type") {
-                        result.names.push(nsType.name);
+                        _pushUnique(result.names, nsType.name);
                     } else {
                         result.unresolved.push({ fromNsNative: true });
                     }
                     return;
                 }
-                var name = types.isSpreadElement(element) ? null : _resolveJavaTypeName(element, scope);
+                var name = _resolveJavaTypeName(element, scope);
                 // A Java interface always has a package; a bare name is an unknown global.
                 if (name && name.indexOf(".") > 0) {
-                    result.names.push(name);
+                    _pushUnique(result.names, name);
                 } else {
                     result.unresolved.push(_describeNode(element));
                 }

@@ -17,4 +17,8 @@ public class View {
     public interface OnLongClickListener {
         boolean onLongClick(View view);
     }
+
+    public interface OnHoverListener {
+        boolean onHover(View view, Object event);
+    }
 }

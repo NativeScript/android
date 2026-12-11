@@ -1771,6 +1771,23 @@ describe("NativeClass ES classes", function () {
             }
         });
 
+        it("prebuilds a class whose interfaces spread lists the file defines", function () {
+            const FIRST = [java.lang.Runnable, java.io.Closeable];
+            const SECOND = [java.io.Closeable, java.io.Flushable];
+            var SpreadInterfaces = NativeClass({ android: { interfaces: [...FIRST, ...SECOND] } })(class extends java.lang.Object {
+                run() {}
+                close() {}
+                flush() {}
+                spreadInterfacesMarker() {}
+            });
+            var instance = new SpreadInterfaces();
+
+            expect(generatedAtRuntime(instance.getClass())).toBe(false);
+            expect(java.lang.Runnable.class.isAssignableFrom(instance.getClass())).toBe(true);
+            expect(java.io.Closeable.class.isAssignableFrom(instance.getClass())).toBe(true);
+            expect(java.io.Flushable.class.isAssignableFrom(instance.getClass())).toBe(true);
+        });
+
         it("keeps a named prebuilt class that implements an interface the class dropped before it registered, and warns", function () {
             var NamedExtra = NativeClass({ name: "com.tns.tests.esclasses.NamedExtraInterface" })(class extends java.util.ArrayList {
                 static interfaces = [java.lang.Runnable];

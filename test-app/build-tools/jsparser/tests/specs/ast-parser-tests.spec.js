@@ -535,6 +535,48 @@ describe("parser/js_parser tests", function () {
             expect(warnings.filter(warning => warning.indexOf("option_sources.js:") > -1 &&
                 warning.indexOf("instead of prebuilt") > -1)).toEqual([]);
         });
+
+        it("prebuilds with the lists and options a spread takes from the same file, each interface once", function () {
+            const click = "android.view.View.OnClickListener";
+            const longClick = "android.view.View.OnLongClickListener";
+            const hover = "android.view.View.OnHoverListener";
+            const expected = {
+                spreadListsDraw: ["com.example.SpreadLists", [click, longClick, hover].join(",")],
+                nestedSpreadDraw: ["com.example.NestedSpread", [click, longClick, hover].join(",")],
+                staticSpreadDraw: ["com.example.StaticSpread", [longClick, hover].join(",")],
+                legacySpreadDraw: ["com.example.LegacySpread", [click, longClick].join(",")],
+                anonymousSpreadDraw: ["", [longClick, hover].join(",")],
+                spreadOptionsDraw: ["com.example.SpreadOptions", [click, longClick].join(",")],
+                overriddenSpreadDraw: ["com.example.OverriddenSpread", [longClick, hover].join(",")],
+                overridingSpreadDraw: ["com.example.FromSpread", ""],
+            };
+            Object.keys(expected).forEach(method => {
+                const found = rowsWithMethod(method);
+                expect(found.length).withContext(method).toBe(1);
+                const row = found[0] || [];
+                expect([row[6], row[8]]).withContext(method).toEqual(expected[method]);
+            });
+        });
+
+        it("does not prebuild a class whose spread it cannot follow in the same file", function () {
+            ["importedSpreadDraw", "reassignedSpreadDraw", "calledSpreadDraw", "mixedSpreadDraw",
+                "importedOptionsDraw", "methodOptionsDraw"].forEach(method => {
+                expect(rowsWithMethod(method).length).withContext(method).toBe(0);
+            });
+            const expected = {
+                "spreads.js:40:125": "it has android.interfaces the static binding generator cannot name (external.INTERFACES)",
+                "spreads.js:45:120": "it has android.interfaces the static binding generator cannot name (reassigned)",
+                "spreads.js:48:123": "it has android.interfaces the static binding generator cannot name (<CallExpression>)",
+                "spreads.js:52:105": "it has android.interfaces the static binding generator cannot name (external.Listener)",
+                "spreads.js:55:97": "it has NativeClass options built with a spread, a method or a computed key",
+                "spreads.js:59:56": "it has NativeClass options built with a spread, a method or a computed key",
+            };
+            Object.keys(expected).forEach(site => {
+                const found = warningAt(site);
+                expect(found.length).withContext(site).toBe(1);
+                expect(found[0] || "").withContext(site).toContain(expected[site]);
+            });
+        });
     });
 
     describe("es5-visitors tests", function () {

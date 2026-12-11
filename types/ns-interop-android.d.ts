@@ -15,8 +15,9 @@ declare module "ns:interop" {
        * `[android.view.View.OnClickListener]`. The static binding generator
        * prebuilds the class only when this is an array literal, or a constant
        * holding one, of types it can name, such as `java.lang.Runnable` or one
-       * read from `ns:native`. The runtime generates the class instead when the
-       * list holds other types by the time the class registers. A named class that implements more
+       * read from `ns:native`; it may spread such constants of the same file.
+       * The runtime generates the class instead when the list holds other types
+       * by the time the class registers. A named class that implements more
        * interfaces than the list holds is kept, with a warning.
        */
       readonly interfaces?: readonly (abstract new (...args: any[]) => any)[];
