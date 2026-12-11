@@ -1091,11 +1091,29 @@ var es5_visitors = (function() {
         return result;
     }
 
+    // Read once per object literal: constants can spread one another many times over.
+    var lastPropertiesByObject = new WeakMap();
+    var IN_PROGRESS = {};
+
     // The value that defines each key of an object literal, the last one with that key, and the
     // scope to read it in. A spread of an object the parser can read contributes its keys. Null
-    // when the object has any other spread, a method or a computed key.
+    // when the object has any other spread, a method or a computed key. Callers must not change
+    // the result, which is shared.
     function _lastProperties(objectNode, scope, depth) {
-        depth = depth || 0;
+        var cached = lastPropertiesByObject.get(objectNode);
+        if (cached === IN_PROGRESS) {
+            return null;
+        }
+        if (cached !== undefined) {
+            return cached;
+        }
+        lastPropertiesByObject.set(objectNode, IN_PROGRESS);
+        var result = _readLastProperties(objectNode, scope, depth || 0);
+        lastPropertiesByObject.set(objectNode, result);
+        return result;
+    }
+
+    function _readLastProperties(objectNode, scope, depth) {
         var result = Object.create(null);
         var properties = objectNode.properties;
         for (var i = 0; i < properties.length; i++) {
@@ -1654,39 +1672,21 @@ var es5_visitors = (function() {
      */
     function _resolveInterfaceList(node, scope, depth) {
         depth = depth || 0;
-        var result = { names: [], unresolved: [] };
 
         if (types.isArrayExpression(node)) {
-            node.elements.forEach(function (element) {
-                if (types.isSpreadElement(element)) {
-                    var spread = depth < MAX_ALIAS_DEPTH ? _resolveInterfaceList(element.argument, scope, depth + 1) :
-                        { names: [], unresolved: [_describeNode(element.argument)] };
-                    spread.names.forEach(function (name) {
-                        _pushUnique(result.names, name);
-                    });
-                    result.unresolved = result.unresolved.concat(spread.unresolved);
-                    return;
-                }
-                var nsType = _nsBase(element, scope, currentConfig);
-                if (nsType) {
-                    if (nsType.status === "type") {
-                        _pushUnique(result.names, nsType.name);
-                    } else {
-                        result.unresolved.push({ fromNsNative: true });
-                    }
-                    return;
-                }
-                var name = _resolveJavaTypeName(element, scope);
-                // A Java interface always has a package; a bare name is an unknown global.
-                if (name && name.indexOf(".") > 0) {
-                    _pushUnique(result.names, name);
-                } else {
-                    result.unresolved.push(_describeNode(element));
-                }
-            });
-            return result;
+            var cached = interfaceListsByArray.get(node);
+            if (cached === IN_PROGRESS) {
+                return { names: [], unresolved: [_describeNode(node)] };
+            }
+            if (cached === undefined) {
+                interfaceListsByArray.set(node, IN_PROGRESS);
+                cached = _readInterfaceList(node, scope, depth);
+                interfaceListsByArray.set(node, cached);
+            }
+            return { names: cached.names.slice(), unresolved: cached.unresolved.slice() };
         }
 
+        var result = { names: [], unresolved: [] };
         if (types.isIdentifier(node) && depth < MAX_ALIAS_DEPTH) {
             var binding = scope && scope.getBinding(node.name);
             var value = _constantValue(binding, node.name);
@@ -1696,6 +1696,40 @@ var es5_visitors = (function() {
         }
 
         result.unresolved.push(_describeNode(node));
+        return result;
+    }
+
+    // Read once per array literal: constants can spread one another many times over.
+    var interfaceListsByArray = new WeakMap();
+
+    function _readInterfaceList(node, scope, depth) {
+        var result = { names: [], unresolved: [] };
+        node.elements.forEach(function (element) {
+            if (types.isSpreadElement(element)) {
+                var spread = _resolveInterfaceList(element.argument, scope, depth);
+                spread.names.forEach(function (name) {
+                    _pushUnique(result.names, name);
+                });
+                result.unresolved = result.unresolved.concat(spread.unresolved);
+                return;
+            }
+            var nsType = _nsBase(element, scope, currentConfig);
+            if (nsType) {
+                if (nsType.status === "type") {
+                    _pushUnique(result.names, nsType.name);
+                } else {
+                    result.unresolved.push({ fromNsNative: true });
+                }
+                return;
+            }
+            var name = _resolveJavaTypeName(element, scope);
+            // A Java interface always has a package; a bare name is an unknown global.
+            if (name && name.indexOf(".") > 0) {
+                _pushUnique(result.names, name);
+            } else {
+                result.unresolved.push(_describeNode(element));
+            }
+        });
         return result;
     }
 

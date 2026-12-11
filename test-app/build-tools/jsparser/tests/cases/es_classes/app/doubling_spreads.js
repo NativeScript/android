@@ -1,0 +1,60 @@
+var NativeClass = require("ns:interop").NativeClass;
+// Each constant spreads the one before it twice.
+const doubled0 = { name: "com.example.Doubled" };
+const doubled1 = { ...doubled0, ...doubled0 };
+const doubled2 = { ...doubled1, ...doubled1 };
+const doubled3 = { ...doubled2, ...doubled2 };
+const doubled4 = { ...doubled3, ...doubled3 };
+const doubled5 = { ...doubled4, ...doubled4 };
+const doubled6 = { ...doubled5, ...doubled5 };
+const doubled7 = { ...doubled6, ...doubled6 };
+const doubled8 = { ...doubled7, ...doubled7 };
+const doubled9 = { ...doubled8, ...doubled8 };
+const doubled10 = { ...doubled9, ...doubled9 };
+const doubled11 = { ...doubled10, ...doubled10 };
+const doubled12 = { ...doubled11, ...doubled11 };
+const doubled13 = { ...doubled12, ...doubled12 };
+const doubled14 = { ...doubled13, ...doubled13 };
+const doubled15 = { ...doubled14, ...doubled14 };
+const doubled16 = { ...doubled15, ...doubled15 };
+const doubled17 = { ...doubled16, ...doubled16 };
+const doubled18 = { ...doubled17, ...doubled17 };
+const doubled19 = { ...doubled18, ...doubled18 };
+const doubled20 = { ...doubled19, ...doubled19 };
+const doubled21 = { ...doubled20, ...doubled20 };
+const doubled22 = { ...doubled21, ...doubled21 };
+const doubled23 = { ...doubled22, ...doubled22 };
+const doubled24 = { ...doubled23, ...doubled23 };
+const doubled25 = { ...doubled24, ...doubled24 };
+var Doubled = NativeClass(doubled25)(class extends android.view.View {
+    doubledDraw() { }
+});
+const doubledList0 = [android.view.View.OnClickListener];
+const doubledList1 = [...doubledList0, ...doubledList0];
+const doubledList2 = [...doubledList1, ...doubledList1];
+const doubledList3 = [...doubledList2, ...doubledList2];
+const doubledList4 = [...doubledList3, ...doubledList3];
+const doubledList5 = [...doubledList4, ...doubledList4];
+const doubledList6 = [...doubledList5, ...doubledList5];
+const doubledList7 = [...doubledList6, ...doubledList6];
+const doubledList8 = [...doubledList7, ...doubledList7];
+const doubledList9 = [...doubledList8, ...doubledList8];
+const doubledList10 = [...doubledList9, ...doubledList9];
+const doubledList11 = [...doubledList10, ...doubledList10];
+const doubledList12 = [...doubledList11, ...doubledList11];
+const doubledList13 = [...doubledList12, ...doubledList12];
+const doubledList14 = [...doubledList13, ...doubledList13];
+const doubledList15 = [...doubledList14, ...doubledList14];
+const doubledList16 = [...doubledList15, ...doubledList15];
+const doubledList17 = [...doubledList16, ...doubledList16];
+const doubledList18 = [...doubledList17, ...doubledList17];
+const doubledList19 = [...doubledList18, ...doubledList18];
+const doubledList20 = [...doubledList19, ...doubledList19];
+const doubledList21 = [...doubledList20, ...doubledList20];
+const doubledList22 = [...doubledList21, ...doubledList21];
+const doubledList23 = [...doubledList22, ...doubledList22];
+const doubledList24 = [...doubledList23, ...doubledList23];
+const doubledList25 = [...doubledList24, ...doubledList24];
+var DoubledList = NativeClass({ name: "com.example.DoubledList", android: { interfaces: doubledList25 } })(class extends android.view.View {
+    doubledListDraw() { }
+});

@@ -558,6 +558,12 @@ describe("parser/js_parser tests", function () {
             });
         });
 
+        it("reads a constant spread many times over once", function () {
+            expect([rowsWithMethod("doubledDraw").length, (rowsWithMethod("doubledDraw")[0] || [])[6]]).toEqual([1, "com.example.Doubled"]);
+            const list = rowsWithMethod("doubledListDraw")[0] || [];
+            expect([list[6], list[8]]).toEqual(["com.example.DoubledList", "android.view.View.OnClickListener"]);
+        });
+
         it("does not prebuild a class whose spread it cannot follow in the same file", function () {
             ["importedSpreadDraw", "reassignedSpreadDraw", "calledSpreadDraw", "mixedSpreadDraw",
                 "importedOptionsDraw", "methodOptionsDraw"].forEach(method => {
