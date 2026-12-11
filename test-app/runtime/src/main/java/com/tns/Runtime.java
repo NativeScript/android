@@ -50,7 +50,10 @@ public class Runtime {
 
     private native Object callJSMethodNative(int runtimeId, Object javaObject, int javaObjectID, String methodName, int methodNameId, int retType, boolean isConstructor, int argCount, long[] argValues, Object[] argRefs, long[] primitiveResult) throws NativeScriptException;
 
-    private native void createJSInstanceNative(int runtimeId, Object javaObject, int javaObjectID, String canonicalName, String constructorSignature, int argCount, long[] argValues, Object[] argRefs);
+    // argCount ARGS_NOT_PACKAGED: returns true, with nothing done, when the class takes the
+    // constructor's arguments, to be called again with them packaged.
+    private native boolean createJSInstanceNative(int runtimeId, Object javaObject, int javaObjectID, String canonicalName, String constructorSignature, int argCount, long[] argValues, Object[] argRefs);
+    private static final int ARGS_NOT_PACKAGED = -1;
 
     // Dynamic JNI lookup for @CriticalNative / @FastNative is unimplemented on Android 8-10
     // and buggy on Android 11; it works reliably only on Android 12+ (API 31).
@@ -1133,14 +1136,19 @@ public class Runtime {
 
         String className = clazz.getName();
 
-        PackagedArgs packagedArgs = packageArgs(constructorArgs);
-        if (packagedArgs == null) {
-            // No id can be had for an argument (the runtime is shutting down): the
-            // constructor that ran is then unknown to JS.
-            packagedArgs = NO_ARGS;
-            constructorSignature = null;
+        // Only an ES class's constructor reads the arguments; packaging registers each object.
+        boolean withArgs = constructorArgs == null || constructorArgs.length == 0
+                || createJSInstanceNative(getRuntimeId(), instance, javaObjectID, className, constructorSignature, ARGS_NOT_PACKAGED, null, null);
+        if (withArgs) {
+            PackagedArgs packagedArgs = packageArgs(constructorArgs);
+            if (packagedArgs == null) {
+                // No id can be had for an argument (the runtime is shutting down): the
+                // constructor that ran is then unknown to JS.
+                packagedArgs = NO_ARGS;
+                constructorSignature = null;
+            }
+            createJSInstanceNative(getRuntimeId(), instance, javaObjectID, className, constructorSignature, packagedArgs.count, packagedArgs.values, packagedArgs.refs);
         }
-        createJSInstanceNative(getRuntimeId(), instance, javaObjectID, className, constructorSignature, packagedArgs.count, packagedArgs.values, packagedArgs.refs);
 
         if (logger.isEnabled()) {
             logger.write("JSInstance for " + instance.getClass().toString() + " created with overrides");

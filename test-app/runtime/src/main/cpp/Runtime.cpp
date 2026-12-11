@@ -627,7 +627,7 @@ jobject Runtime::CallJSMethodNative(JNIEnv* _env, jobject obj,
   return javaResult;
 }
 
-void Runtime::CreateJSInstanceNative(JNIEnv* _env, jobject obj,
+bool Runtime::CreateJSInstanceNative(JNIEnv* _env, jobject obj,
                                      jobject javaObject, jint javaObjectID,
                                      jstring className,
                                      jstring constructorSignature,
@@ -640,22 +640,28 @@ void Runtime::CreateJSInstanceNative(JNIEnv* _env, jobject obj,
 
   JEnv env(_env);
 
-  m_objectManager->FlushFinalizedBatchIfPending();
-  constructorArgs.releasesAtStart = m_objectManager->ReleaseCount();
-  m_objectManager->RegisterStrong(javaObject, javaObjectID);
-
   // Java passes javaObject.getClass().getName(), the name
   // ObjectManager::GetClassName(javaObject) would read back through JNI.
   string jniName = Util::ConvertFromCanonicalToJniName(
       ArgConverter::jstringToString(className));
+  bool argsPackaged = constructorArgs.count >= 0;
+  if (!argsPackaged && MetadataNode::IsESClassForJava(isolate, jniName)) {
+    return true;
+  }
+
+  m_objectManager->FlushFinalizedBatchIfPending();
+  constructorArgs.releasesAtStart = m_objectManager->ReleaseCount();
+  m_objectManager->RegisterStrong(javaObject, javaObjectID);
+
   Local<Object> jsInstance;
   Local<Object> implementationObject;
 
   DEBUG_WRITE("createJSInstanceNative class %s", jniName.c_str());
-  if (MetadataNode::TryConstructESInstanceFromJava(isolate, _env, jniName, javaObjectID,
-                                                   env.FindClass(jniName), constructorSignature,
-                                                   constructorArgs)) {
-    return;
+  jclass clazz = env.FindClass(jniName);
+  if (argsPackaged &&
+      MetadataNode::TryConstructESInstanceFromJava(isolate, _env, jniName, javaObjectID, clazz,
+                                                   constructorSignature, constructorArgs)) {
+    return false;
   }
 
   const Persistent<ObjectTemplate>* instanceTemplate = nullptr;
@@ -678,10 +684,10 @@ void Runtime::CreateJSInstanceNative(JNIEnv* _env, jobject obj,
   DEBUG_WRITE("createJSInstanceNative: implementationObject :%d",
               implementationObject->GetIdentityHash());
 
-  jclass clazz = env.FindClass(jniName);
   m_objectManager->Link(jsInstance, javaObjectID, clazz,
                         ObjectManager::LinkKind::kExtended, instanceTemplate,
                         dispatchOverrides);
+  return false;
 }
 
 jint Runtime::GenerateNewObjectId(JNIEnv* env, jobject obj) {

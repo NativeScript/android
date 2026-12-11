@@ -425,7 +425,7 @@ Local<Object> ObjectManager::JsObjectFor(ObjectWeakCallbackState* state) {
 }
 
 void ObjectManager::ReleaseUnwrappedArgs(const JavaCallArgs& args) {
-  if (args.converted || args.count == 0) {
+  if (args.converted || args.count <= 0) {
     return;
   }
   JEnv env;

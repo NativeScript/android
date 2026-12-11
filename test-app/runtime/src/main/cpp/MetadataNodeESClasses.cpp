@@ -213,9 +213,17 @@ void MetadataNode::MarkNativeClassCallback(const FunctionCallbackInfo<Value>& in
     if (cls->SetPrivate(context, state->decorated.Get(isolate), True(isolate)).IsNothing()) {
         return;
     }
-    if (info.Length() > 1 && info[1]->IsString() &&
-        cls->SetPrivate(context, state->javaName.Get(isolate), info[1]).IsNothing()) {
-        return;
+    if (info.Length() > 1 && info[1]->IsString()) {
+        if (cls->SetPrivate(context, state->javaName.Get(isolate), info[1]).IsNothing()) {
+            return;
+        }
+        // Android creates some classes before any JS uses them, e.g. a manifest's activities.
+        auto jniName = Util::ConvertFromCanonicalToJniName(ArgConverter::ConvertToString(info[1].As<String>()));
+        auto& named = state->namedClasses[jniName];
+        if (!named.IsEmpty() && !named.Get(isolate)->StrictEquals(cls)) {
+            GetMetadataNodeCache(isolate)->SharedExtendedClasses.emplace(jniName, false);
+        }
+        named.Reset(isolate, cls);
     }
     if (info.Length() > 2 && info[2]->IsArray()) {
         (void) cls->SetPrivate(context, state->interfaces.Get(isolate), info[2]);
@@ -521,11 +529,14 @@ MetadataNode::ESClassData* MetadataNode::RegisterESClass(Isolate* isolate, Local
 
 namespace {
 
-// The instance super() returns: `this` in the ES constructor.
+// The instance super() returns: `this` in the ES constructor. Empty if it cannot be made.
 Local<Object> NewESInstance(Isolate* isolate, Local<Context> context, const Local<ObjectTemplate>& instanceTemplate,
-                           Local<Value> prototype) {
-    auto instance = instanceTemplate->NewInstance(context).ToLocalChecked();
-    instance->SetPrototype(context, prototype).Check();
+                           Local<Object> prototype) {
+    Local<Object> instance;
+    if (!instanceTemplate->NewInstance(context).ToLocal(&instance) ||
+        !instance->SetPrototype(context, prototype).FromMaybe(false)) {
+        return Local<Object>();
+    }
     instance->SetInternalField(static_cast<int>(ObjectManager::MetadataNodeKeys::CallSuper), True(isolate));
     return instance;
 }
@@ -677,15 +688,22 @@ bool MetadataNode::TryConstructESInstance(const FunctionCallbackInfo<Value>& inf
     }
 
     auto instanceTemplate = Local<ObjectTemplate>::New(isolate, data->ext->instanceTemplate);
-    Local<Value> prototype;
-    if (!newTarget->Get(context, V8StringConstants::GetPrototype(isolate)).ToLocal(&prototype)) {
+    Local<Value> prototypeValue;
+    if (!newTarget->Get(context, V8StringConstants::GetPrototype(isolate)).ToLocal(&prototypeValue)) {
         return true;
     }
+    // As GetPrototypeFromConstructor: a new.target whose prototype is not an object gets the
+    // class's own prototype.
+    auto prototype = prototypeValue->IsObject() ? prototypeValue.As<Object>()
+                                                : Local<Object>::New(isolate, *data->ext->implementationObject);
 
     if (pending != nullptr) {
         // Linked before any JS runs (the warning below), which could otherwise construct
         // this class again and claim the pending construction first.
         auto instance = NewESInstance(isolate, context, instanceTemplate, prototype);
+        if (instance.IsEmpty()) {
+            throw TypeError(isolate, "Cannot create the instance of \"" + displayName + "\"");
+        }
         SetInstanceMetadata(isolate, instance, data->ext->node);
         V8SetPrivateValue(isolate, instance, V8StringConstants::GetImplementationObjectPrivate(isolate),
                           Local<Object>::New(isolate, *data->ext->implementationObject));
@@ -717,6 +735,9 @@ bool MetadataNode::TryConstructESInstance(const FunctionCallbackInfo<Value>& inf
     }
 
     auto instance = NewESInstance(isolate, context, instanceTemplate, prototype);
+    if (instance.IsEmpty()) {
+        throw TypeError(isolate, "Cannot create the instance of \"" + displayName + "\"");
+    }
     SetInstanceMetadata(isolate, instance, data->ext->node);
     V8SetPrivateValue(isolate, instance, V8StringConstants::GetImplementationObjectPrivate(isolate),
                       Local<Object>::New(isolate, *data->ext->implementationObject));
@@ -814,16 +835,33 @@ void MetadataNode::ESRegisterInstanceCallback(const FunctionCallbackInfo<Value>&
     }
 }
 
+bool MetadataNode::IsESClassForJava(Isolate* isolate, const string& jniName) {
+    auto cache = GetMetadataNodeCache(isolate);
+    auto found = cache->ExtendedCtorFuncCache.find(jniName);
+    if (found != cache->ExtendedCtorFuncCache.end()) {
+        return found->second.isESClass;
+    }
+    return cache->ESClasses && cache->ESClasses->namedClasses.count(jniName) > 0;
+}
+
 bool MetadataNode::TryConstructESInstanceFromJava(Isolate* isolate, JNIEnv* env, const string& jniName,
                                                   jint javaObjectID, jclass clazz, jstring constructorSignature,
                                                   const JavaCallArgs& constructorArgs) {
+    auto context = isolate->GetCurrentContext();
+    auto state = GetESClassState(isolate);
     auto cacheData = GetCachedExtendedClassData(isolate, jniName);
+    if (cacheData.node == nullptr) {
+        auto named = state->namedClasses.find(jniName);
+        if (named == state->namedClasses.end()) {
+            return false;
+        }
+        GetOrRegisterESClass(isolate, named->second.Get(isolate));
+        cacheData = GetCachedExtendedClassData(isolate, jniName);
+    }
     if (cacheData.node == nullptr || !cacheData.isESClass) {
         return false;
     }
-
-    auto context = isolate->GetCurrentContext();
-    auto state = GetESClassState(isolate);
+    WarnIfSharedExtendedClass(isolate, jniName, cacheData);
     auto ctor = Local<Function>::New(isolate, *cacheData.extendedCtorFunction);
     auto registered = GetOwnPrivate(context, ctor, state->classData.Get(isolate));
     if (registered.IsEmpty() || !registered->IsExternal()) {
@@ -865,6 +903,15 @@ bool MetadataNode::TryConstructESInstanceFromJava(Isolate* isolate, JNIEnv* env,
         if (!NativeScriptException::ContainUncaughtCallbackException(isolate, tc)) {
             throw NativeScriptException(tc, "The constructor of " + DottedName(jniName) +
                                             " failed for an instance Java created");
+        }
+    } else if (constructed && !pending.consumed) {
+        // Reported as an error the constructor threw, under the same policy.
+        string message = "The constructor of " + DottedName(jniName) +
+                         " finished without calling super(...) for an instance Java created";
+        TryCatch reportTc(isolate);
+        isolate->ThrowException(Exception::Error(V8String(isolate, message)));
+        if (!NativeScriptException::ContainUncaughtCallbackException(isolate, reportTc)) {
+            throw NativeScriptException(reportTc, message);
         }
     }
 

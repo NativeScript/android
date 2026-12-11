@@ -205,16 +205,7 @@ Local<Object> MetadataNode::CreateExtendedJSWrapper(Isolate* isolate, ObjectMana
 
     auto cacheData = GetCachedExtendedClassData(isolate, proxyClassName);
     if (cacheData.node != nullptr) {
-        auto cache = GetMetadataNodeCache(isolate);
-        if (!cache->SharedExtendedClasses.empty()) {
-            auto shared = cache->SharedExtendedClasses.find(proxyClassName);
-            if (shared != cache->SharedExtendedClasses.end() && !shared->second) {
-                shared->second = true;
-                __android_log_print(ANDROID_LOG_WARN, "JS",
-                                    "Java created an instance of %s by its class name, but more than one extend() call shares that class; using the implementation of the first one. Give the class a unique name, e.g. with @JavaProxy.",
-                                    DottedClassName(proxyClassName).c_str());
-            }
-        }
+        WarnIfSharedExtendedClass(isolate, proxyClassName, cacheData);
 
         // Starts on the extended class's initial map, with its prototype, and without
         // running its constructor callback.
@@ -2142,6 +2133,31 @@ MetadataNode::ExtendedClassCacheData MetadataNode::GetCachedExtendedClassData(Is
     }
 
     return cacheData;
+}
+
+void MetadataNode::WarnIfSharedExtendedClass(Isolate* isolate, const string& className,
+                                             const ExtendedClassCacheData& cacheData) {
+    auto cache = GetMetadataNodeCache(isolate);
+    if (cache->SharedExtendedClasses.empty()) {
+        return;
+    }
+    auto shared = cache->SharedExtendedClasses.find(className);
+    if (shared == cache->SharedExtendedClasses.end() || shared->second) {
+        return;
+    }
+    shared->second = true;
+    string served;
+    if (cacheData.isESClass) {
+        auto name = Local<Function>::New(isolate, *cacheData.extendedCtorFunction)->GetName().As<String>();
+        if (name->Length() > 0) {
+            served = ", \"" + ArgConverter::ConvertToString(name) + "\"";
+        }
+    }
+    __android_log_print(ANDROID_LOG_WARN, "JS",
+                        "Java created an instance of %s by its class name, which more than one JS class uses "
+                        "(NativeClass classes given that `name`, or extend() calls with the same members); its "
+                        "instances get the first one registered%s. Give each class its own name.",
+                        DottedClassName(className).c_str(), served.c_str());
 }
 
 string MetadataNode::CreateFullClassName(const std::string& className, const std::string& extendNameAndLocation = "") {

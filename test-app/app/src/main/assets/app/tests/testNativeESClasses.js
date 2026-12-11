@@ -1,5 +1,7 @@
 // Native subclasses written as ES classes (the ns:interop NativeClass contract).
 // Plain JS: decorators are applied with the call form, NativeClass(options)(class ...).
+const { raisesGlobalErrors } = require("../Infrastructure/Jasmine/globalErrorSpy");
+
 describe("NativeClass ES classes", function () {
     var nsInterop = require("ns:interop");
     var NativeClass = nsInterop.NativeClass;
@@ -185,6 +187,21 @@ describe("NativeClass ES classes", function () {
             });
             var list = new List({ [ARGS]: args });
             expect(list.size()).toBe(0);
+        });
+
+        it("gives an instance its class's prototype when new.target's prototype is not an object", function () {
+            var List = NativeClass()(class extends java.util.ArrayList {});
+            function Target() {}
+            Object.setPrototypeOf(Target, List);
+            Target.prototype = Object.create(List.prototype);
+            var registered = Reflect.construct(List, [], Target);
+            expect(registered instanceof Target).toBe(true);
+
+            Target.prototype = 42;
+            var instance = Reflect.construct(List, [], Target);
+            expect(instance instanceof List).toBe(true);
+            instance.add("x");
+            expect(instance.size()).toBe(1);
         });
     });
 
@@ -1050,6 +1067,77 @@ describe("NativeClass ES classes", function () {
             expect(messageOf(function () { new PrebuiltEarly(); })).toContain("Cannot find object id");
             expect(afterSuper).toBe(0);
             expect(hooks).toBe(0);
+        });
+
+        it("registers a named class on the first instance Java creates, before JS uses it", function () {
+            var runs = 0;
+            var LazyNamed = NativeClass({ name: "com.tns.tests.esclasses.LazyNamed" })(class LazyNamed extends java.util.ArrayList {
+                constructor(options) {
+                    super(options);
+                    runs++;
+                }
+            });
+            var javaClass = java.lang.Class.forName("com.tns.tests.esclasses.LazyNamed", true, com.tns.Runtime.class.getClassLoader());
+            var instance = javaClass.newInstance();
+            expect(runs).toBe(1);
+            expect(instance instanceof LazyNamed).toBe(true);
+            expect(LazyNamed.class.equals(javaClass)).toBe(true);
+        });
+
+        it("reports a constructor that finishes without super() for an instance Java created", raisesGlobalErrors(function (done) {
+            var Skipping = NativeClass()(class extends java.util.ArrayList {
+                constructor(options) {
+                    if (options && options[NATIVE]) {
+                        return {};
+                    }
+                    super(options);
+                }
+            });
+            var reported = null;
+            function onError(e) {
+                if (String(e.error && e.error.message).indexOf("without calling super") !== -1) {
+                    reported = e.error;
+                }
+            }
+            global.addEventListener("error", onError);
+            var JavaCreated = com.tns.tests.JavaCreated;
+            JavaCreated.newInstanceLater(Skipping.class);
+            var turns = 0;
+            (function poll() {
+                if (JavaCreated.created === null && turns++ < 50) {
+                    setTimeout(poll, 10);
+                    return;
+                }
+                global.removeEventListener("error", onError);
+                var created = JavaCreated.created;
+                JavaCreated.created = null;
+                expect(reported).not.toBeNull();
+                expect(created instanceof Skipping).toBe(true);
+                expect(created.size()).toBe(0);
+                done();
+            })();
+        }));
+
+        it("warns, naming the class Java gets, when Java creates a class that two classes share by name", function () {
+            var name = "com.tns.tests.esclasses." + "SharedByName";
+            var runs = [];
+            var First = NativeClass({ name: name })(class FirstSharing extends java.util.ArrayList {
+                constructor(options) {
+                    super(options);
+                    runs.push("first");
+                }
+            });
+            var Second = NativeClass({ name: name })(class SecondSharing extends java.util.ArrayList {
+                constructor(options) {
+                    super(options);
+                    runs.push("second");
+                }
+            });
+            expect(First.class.equals(Second.class)).toBe(true);
+            Second.class.newInstance();
+            Second.class.newInstance();
+            expect(runs).toEqual(["first", "first"]);
+            expect(com.tns.tests.LogcatUtil.countJsWarnings(name, '"FirstSharing"')).toBe(1);
         });
 
         it("releases the instance Java created when its constructor throws before super() to JS", function () {

@@ -397,13 +397,13 @@ extern "C" JNIEXPORT jobject Java_com_tns_Runtime_callJSMethodNative(JNIEnv* _en
     return result;
 }
 
-extern "C" JNIEXPORT void Java_com_tns_Runtime_createJSInstanceNative(JNIEnv* _env, jobject obj, jint runtimeId, jobject javaObject, jint javaObjectID, jstring className, jstring constructorSignature, jint argCount, jlongArray argValues, jobjectArray argRefs) {
+extern "C" JNIEXPORT jboolean Java_com_tns_Runtime_createJSInstanceNative(JNIEnv* _env, jobject obj, jint runtimeId, jobject javaObject, jint javaObjectID, jstring className, jstring constructorSignature, jint argCount, jlongArray argValues, jobjectArray argRefs) {
     JEnv::EntryScope envScope(_env);
     RuntimeEntry entry(runtimeId, true);
     auto runtime = entry.Get();
     if (runtime == nullptr) {
         LogDropped(runtimeId, "the JS instance of a " + ArgConverter::jstringToString(className));
-        return;
+        return JNI_FALSE;
     }
 
     auto isolate = runtime->GetIsolate();
@@ -414,8 +414,9 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_createJSInstanceNative(JNIEnv* _e
 
     JavaCallArgs constructorArgs{argCount, argValues, argRefs};
     bool failed = true;
+    bool wantsArgs = false;
     try {
-        runtime->CreateJSInstanceNative(_env, obj, javaObject, javaObjectID, className, constructorSignature, constructorArgs);
+        wantsArgs = runtime->CreateJSInstanceNative(_env, obj, javaObject, javaObjectID, className, constructorSignature, constructorArgs);
         failed = false;
     } catch (NativeScriptException& e) {
         e.ReThrowToJava();
@@ -435,6 +436,7 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_createJSInstanceNative(JNIEnv* _e
     if (failed) {
         objectManager->ReleaseIfUnlinked(javaObjectID);
     }
+    return wantsArgs ? JNI_TRUE : JNI_FALSE;
 }
 
 // @CriticalNative ABI: no JNIEnv* / jclass.

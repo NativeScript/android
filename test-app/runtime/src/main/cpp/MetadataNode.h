@@ -30,6 +30,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -172,6 +173,10 @@ class MetadataNode {
                                                    jint javaObjectID, jclass clazz, jstring constructorSignature,
                                                    const JavaCallArgs& constructorArgs);
 
+        // Whether TryConstructESInstanceFromJava would construct an instance of jniName,
+        // without registering anything.
+        static bool IsESClassForJava(v8::Isolate* isolate, const std::string& jniName);
+
         // The file part of a class name derived from where a class is defined.
         static std::string ExtendLocationFile(const std::string& scriptName);
     private:
@@ -299,6 +304,10 @@ class MetadataNode {
         static bool IsValidExtendName(const v8::Local<v8::String>& name);
         static bool GetExtendLocation(v8::Isolate* isolate, std::string& extendLocation, bool isTypeScriptExtend);
         static ExtendedClassCacheData GetCachedExtendedClassData(v8::Isolate* isolate, const std::string& proxyClassName);
+        // Java created an instance of className, which cacheData serves: warns once per
+        // class name when more than one JS class uses it.
+        static void WarnIfSharedExtendedClass(v8::Isolate* isolate, const std::string& className,
+                                              const ExtendedClassCacheData& cacheData);
 
         // What a package's class or interface member carries however it is
         // reached. Idempotent.
@@ -514,6 +523,9 @@ class MetadataNode {
             ESClassData* currentData = nullptr;
             std::vector<PendingNativeInit*> pending;
             uint32_t nextSerial = 1;
+            // JNI class name -> the class NativeClass last gave that `name`, registered
+            // when Java creates the first instance if JS has not used it by then.
+            std::unordered_map<std::string, v8::Global<v8::Function>> namedClasses;
         };
 
         /*
