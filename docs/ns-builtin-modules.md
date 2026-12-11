@@ -438,12 +438,13 @@ name JS can reach, and a `ns:` package import binds the member it found when it
 was imported.
 
 *Platform note (Android):* an instance Java creates has no JS object until its
-constructor reaches `super()`. JS that gets hold of the Java instance before
-then gets a plain Java object, not an instance of the class, and later lookups
-return that same plain object. JS can get hold of it through a Java field that
-the base constructor set, read by a static getter during the class's
-registration, by the constructor before `super()`, or by an `error` listener
-for that constructor. This is unsupported.
+constructor reaches `super()`. JS can still get hold of the Java instance
+before then, through a Java field the base constructor set, read by a static
+getter during the class's registration or by the constructor before `super()`.
+Reaching it then throws a `TypeError`: "The JavaScript object of
+`org.example.MyClass` is not available until its constructor calls super()".
+An `error` listener for that constructor that reaches the instance gets a plain
+Java object, not an instance of the class. This is unsupported.
 
 *Platform note (Android):* a Java constructor that calls a method the class
 overrides runs the class's constructor at that call, before the Java

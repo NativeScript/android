@@ -1400,6 +1400,39 @@ describe("NativeClass ES classes", function () {
             })();
         }));
 
+        it("throws a TypeError for JS that reaches an instance Java creates before its constructor calls super()", function () {
+            var Base = com.tns.tests.SelfPublishingBase;
+            Base.last = null;
+            var caught = [];
+            function readLast(where) {
+                try {
+                    Base.last;
+                } catch (e) {
+                    caught.push(where + ": " + (e instanceof TypeError) + " " + e.message);
+                }
+            }
+            var Early = NativeClass({ name: "com.tns.tests.esclasses.EarlyRead" })(class extends com.tns.tests.SelfPublishingBase {
+                static get interfaces() {
+                    readLast("registration");
+                    return [];
+                }
+                constructor(options) {
+                    if (options && options[NATIVE]) {
+                        readLast("constructor");
+                    }
+                    super(options);
+                    this.prop = "set";
+                }
+            });
+            var javaClass = java.lang.Class.forName("com.tns.tests.esclasses.EarlyRead", true, com.tns.Runtime.class.getClassLoader());
+            var instance = javaClass.newInstance();
+            var message = "true The JavaScript object of com.tns.tests.esclasses.EarlyRead is not available until its constructor calls super()";
+            expect(caught).toEqual(["registration: " + message, "constructor: " + message]);
+            expect(Base.last).toBe(instance);
+            expect(instance instanceof Early).toBe(true);
+            expect(instance.prop).toBe("set");
+        });
+
         it("warns, naming the class Java gets, when Java creates a class that two classes share by name", function () {
             var name = "com.tns.tests.esclasses." + "SharedByName";
             var runs = [];

@@ -855,6 +855,9 @@ bool MetadataNode::TryConstructESInstanceFromJava(Isolate* isolate, JNIEnv* env,
                                                   const JavaCallArgs& constructorArgs) {
     auto context = isolate->GetCurrentContext();
     auto state = GetESClassState(isolate);
+    auto objectManager = Runtime::GetObjectManager(isolate);
+    // From before a lazy class registers, which runs its static getters.
+    ObjectManager::NativeConstructionScope constructing(objectManager, javaObjectID);
     auto cacheData = GetCachedExtendedClassData(isolate, jniName);
     if (cacheData.node == nullptr) {
         auto named = state->namedClasses.find(jniName);
@@ -904,6 +907,7 @@ bool MetadataNode::TryConstructESInstanceFromJava(Isolate* isolate, JNIEnv* env,
     Local<Object> instance;
     bool constructed = ctor->NewInstance(context, 1, &argument).ToLocal(&instance);
     state->pending.pop_back();
+    constructing.End();
 
     if (!constructed && tc.HasCaught()) {
         if (!NativeScriptException::ContainUncaughtCallbackException(isolate, tc)) {
@@ -930,7 +934,6 @@ bool MetadataNode::TryConstructESInstanceFromJava(Isolate* isolate, JNIEnv* env,
                             DottedName(jniName).c_str());
         const Persistent<ObjectTemplate>* instanceTemplate = nullptr;
         DispatchOverrides* dispatchOverrides = nullptr;
-        auto objectManager = Runtime::GetObjectManager(isolate);
         auto wrapper = CreateExtendedJSWrapper(isolate, objectManager, jniName, &instanceTemplate, &dispatchOverrides);
         if (wrapper.IsEmpty()) {
             throw NativeScriptException("Failed to create JavaScript extend wrapper for class '" + jniName + "'");

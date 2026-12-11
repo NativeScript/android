@@ -589,6 +589,17 @@ Local<Object> ObjectManager::CreateJSWrapperHelper(jint javaObjectID,
                                                    MetadataNode* node) {
   auto isolate = m_isolate;
 
+  if (!m_nativeConstructions.empty() &&
+      std::find(m_nativeConstructions.begin(), m_nativeConstructions.end(), javaObjectID) !=
+          m_nativeConstructions.end()) {
+    string name = className;
+    std::replace(name.begin(), name.end(), '/', '.');
+    string message = "The JavaScript object of " + name +
+                     " is not available until its constructor calls super()";
+    throw NativeScriptException(
+        isolate, Exception::TypeError(ArgConverter::ConvertToV8String(isolate, message)), message);
+  }
+
   // Nothing from here to the link runs JS or settles canaries, so the record
   // stays valid.
   CanaryRecord* record = FindCanaryRecord(javaObjectID);
