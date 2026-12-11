@@ -13,8 +13,10 @@ declare module "ns:interop" {
       /**
        * Java interfaces the class implements besides what it extends, e.g.
        * `[android.view.View.OnClickListener]`. The static binding generator
-       * prebuilds the class only when this is an array literal of types it can
-       * name, such as `java.lang.Runnable` or one read from `ns:native`.
+       * prebuilds the class only when this is an array literal, or a constant
+       * holding one, of types it can name, such as `java.lang.Runnable` or one
+       * read from `ns:native`. The runtime generates the class instead when the
+       * list holds other types by the time the class registers.
        */
       readonly interfaces?: readonly (abstract new (...args: any[]) => any)[];
     };

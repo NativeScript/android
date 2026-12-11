@@ -539,7 +539,9 @@ constructor hook `extend()` classes use.
 
 The static binding generator prebuilds a decorated class into the APK when it
 can read it from the compiled script: the base a Java type it can name, the
-options literals, the methods plainly named. It warns about each native
+options as object and array literals (in place or held by constants), the
+methods plainly named. The runtime checks the prebuilt class when the class
+registers and generates the class instead if it differs. It warns about each native
 subclass it does not prebuild and why; the runtime generates those classes
 when they are first used, which a class Java creates by name before any script
 runs cannot wait for. Classes extending another ES class are always generated

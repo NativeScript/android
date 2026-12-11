@@ -414,20 +414,18 @@ describe("parser/js_parser tests", function () {
         });
 
         it("does not prebuild a class whose Java class it cannot tell from the source", function () {
-            ["reassignedFirstDraw", "reassignedSecondDraw", "staticOutsideDraw", "digitNameDraw", "keywordNameDraw",
-                "spaceNameDraw", "dollarNameDraw", "mutatedListDraw", "shadowedGlobalThisDraw", "initAccessorDraw",
+            ["reassignedFirstDraw", "reassignedSecondDraw", "digitNameDraw", "keywordNameDraw",
+                "spaceNameDraw", "dollarNameDraw", "shadowedGlobalThisDraw", "initAccessorDraw",
                 "replacedByCallDraw", "replacedByDecorateDraw"].forEach(method => {
                 expect(rowsWithMethod(method).length).withContext(method).toBe(0);
             });
             const expected = {
                 "options_and_members.js:2:18": "it is assigned to a variable that holds another value too",
                 "options_and_members.js:5:14": "it is assigned to a variable that holds another value too",
-                "options_and_members.js:14:1": "it has a static interfaces assigned in more than one place",
                 "options_and_members.js:29:62": "a NativeClass name the static binding generator cannot generate a Java class under (com.example.1Widget)",
                 "options_and_members.js:32:62": "a NativeClass name the static binding generator cannot generate a Java class under (com.example.class)",
                 "options_and_members.js:35:63": "which the runtime rejects",
                 "options_and_members.js:38:69": "a NativeClass name the static binding generator cannot generate a Java class under (com.example.Dollar$Widget)",
-                "options_and_members.js:54:106": "it has android.interfaces the static binding generator cannot name (mutatedList)",
                 "options_and_members.js:99:34": "it has an init() method",
                 "options_and_members.js:112:22": "it is assigned to a variable that holds another value too",
                 "options_and_members.js:125:26": "it is assigned to a variable that holds another value too",
@@ -499,34 +497,43 @@ describe("parser/js_parser tests", function () {
             });
         });
 
-        it("does not prebuild a class whose interfaces or options may change before the runtime reads them", function () {
-            const eager = "it registers eagerly, and the static binding generator cannot tell whether its interfaces are set before that";
+        it("prebuilds from the options and interfaces the source states, which the runtime checks as the class registers", function () {
+            const listener = "android.view.View.OnClickListener";
+            const longListener = "android.view.View.OnLongClickListener";
             const expected = {
-                protoAndroidDraw: ["option_sources.js:2:147", "NativeClass android options that set their prototype with __proto__"],
-                protoOptionsDraw: ["option_sources.js:5:87", "NativeClass options that set their prototype with __proto__"],
-                mutatedAndroidDraw: ["option_sources.js:13:99", "NativeClass android options in a variable used for more than NativeClass options"],
-                mutatedOptionsDraw: ["option_sources.js:18:50", "NativeClass options in a variable used for more than NativeClass options"],
-                heldAndroidDraw: ["option_sources.js:24:90", "NativeClass android options in a variable used for more than NativeClass options"],
-                eagerAfterDraw: ["option_sources.js:35:1", eager],
-                eagerPrototypeAfterDraw: ["option_sources.js:50:1", eager],
-                eagerUnknownDraw: ["option_sources.js:55:1", eager],
-                eagerOuterInterfacesDraw: ["option_sources.js:62:1", eager],
-                eagerListOrderDraw: ["option_sources.js:76:22", eager],
-                protoTwiceDraw: ["option_sources.js:90:18", "an interfaces on its prototype assigned in more than one place"],
-                decoratedThenAssignedDraw: ["option_sources.js:96:1", "an interfaces on its prototype assigned in more than one place"],
-                heldListDraw: ["option_sources.js:105:97", "android.interfaces the static binding generator cannot name (heldList)"],
-                assignedListDraw: ["option_sources.js:118:109", "android.interfaces the static binding generator cannot name (assignedList)"],
-                fieldListDraw: ["option_sources.js:126:100", "android.interfaces the static binding generator cannot name (fieldList)"],
-                otherHeldDraw: ["option_sources.js:134:1", "interfaces the static binding generator cannot name (otherHeldList)"],
-                helperListDraw: ["option_sources.js:158:103", "android.interfaces the static binding generator cannot name (helperList)"],
-                decoratorListDraw: ["option_sources.js:166:112", "android.interfaces the static binding generator cannot name (decoratorList)"],
+                // The prototype of an options object is not read.
+                protoAndroidDraw: ["com.example.ProtoAndroid", ""],
+                protoOptionsDraw: ["", ""],
+                // Options and lists held by constants are read as initialized.
+                mutatedAndroidDraw: ["com.example.MutatedAndroid", listener],
+                mutatedOptionsDraw: ["com.example.MutatedOptions", ""],
+                heldAndroidDraw: ["com.example.HeldAndroid", listener],
+                heldListDraw: ["com.example.HeldList", listener],
+                assignedListDraw: ["com.example.AssignedList", listener],
+                fieldListDraw: ["com.example.FieldList", listener],
+                otherHeldDraw: ["com.example.OtherHeld", listener],
+                helperListDraw: ["com.example.HelperList", listener],
+                decoratorListDraw: ["com.example.DecoratorList", listener],
+                mutatedListDraw: ["com.example.MutatedList", listener],
+                // A legacy interfaces is read wherever the source sets it, however the class registers.
+                eagerAfterDraw: ["com.example.EagerAfter", listener],
+                eagerPrototypeAfterDraw: ["com.example.EagerPrototypeAfter", listener],
+                eagerUnknownDraw: ["com.example.EagerUnknown", listener],
+                eagerOuterInterfacesDraw: ["com.example.EagerOuterInterfaces", listener],
+                eagerListOrderDraw: ["com.example.EagerListOrder", listener],
+                // Set more than once: the last in the source, the static one over the prototype's.
+                protoTwiceDraw: ["com.example.ProtoTwice", longListener],
+                decoratedThenAssignedDraw: ["com.example.DecoratedThenAssigned", longListener],
+                staticOutsideDraw: ["", longListener],
             };
             Object.keys(expected).forEach(method => {
-                const [site, reason] = expected[method];
-                expect(rowsWithMethod(method).length).withContext(method).toBe(0);
-                expect(warningAt(site).filter(warning => warning.indexOf("prebuilt: it has " + reason) > -1 ||
-                    warning.indexOf("prebuilt: " + reason) > -1).length).withContext(method + " " + site).toBe(1);
+                const found = rowsWithMethod(method);
+                expect(found.length).withContext(method).toBe(1);
+                const row = found[0] || [];
+                expect([row[6], row[8]]).withContext(method).toEqual(expected[method]);
             });
+            expect(warnings.filter(warning => warning.indexOf("option_sources.js:") > -1 &&
+                warning.indexOf("instead of prebuilt") > -1)).toEqual([]);
         });
     });
 
