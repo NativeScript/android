@@ -154,6 +154,38 @@ describe("NativeClass ES classes", function () {
             expect(messageOf(function () { new Task(1); })).toContain("an interface has no constructor");
             expect(messageOf(function () { new Task({ [ARGS]: [1] }); })).toContain("an interface has no constructor");
         });
+
+        it("passes positional arguments past setters on Array.prototype", function () {
+            var List = NativeClass()(class extends java.util.ArrayList {});
+            var source = new java.util.ArrayList();
+            source.add("a");
+            var copied;
+            Object.defineProperty(Array.prototype, 0, { configurable: true, set: function () {} });
+            try {
+                copied = new List(source);
+            } finally {
+                delete Array.prototype[0];
+            }
+            expect(copied instanceof List).toBe(true);
+            expect(copied.size()).toBe(1);
+        });
+
+        it("takes the [initializer.args] the array held when reading began", function () {
+            var List = NativeClass()(class extends java.util.ArrayList {});
+            var args = [];
+            Object.defineProperty(args, 0, {
+                enumerable: true,
+                configurable: true,
+                get: function () {
+                    if (args.length === 1) {
+                        args.push("appended");
+                    }
+                    return 5;
+                }
+            });
+            var list = new List({ [ARGS]: args });
+            expect(list.size()).toBe(0);
+        });
     });
 
     describe("options on a Java class", function () {
@@ -213,6 +245,31 @@ describe("NativeClass ES classes", function () {
             expect(runs).toEqual(["base", "derived/java"]);
             expect(fromJava instanceof Derived).toBe(true);
             expect(fromJs.getClass().equals(fromJava.getClass())).toBe(true);
+        });
+
+        it("initializes an instance once when Java calls an override only a subclass defines", function () {
+            var runs = 0;
+            var Base = NativeClass()(class extends java.util.ArrayList {
+                constructor(options) {
+                    super(options);
+                    runs++;
+                }
+            });
+            var Derived = NativeClass()(class extends Base {
+                add(value) {
+                    return super.add("<" + value + ">");
+                }
+            });
+
+            var fromJs = new Derived();
+            java.util.Collections.addAll(fromJs, ["js"]);
+            expect(runs).toBe(1);
+            expect(String(fromJs.get(0))).toBe("<js>");
+
+            var fromJava = Derived.class.newInstance();
+            java.util.Collections.addAll(fromJava, ["java"]);
+            expect(runs).toBe(2);
+            expect(String(fromJava.get(0))).toBe("<java>");
         });
 
         it("extends a class made with extend()", function () {
@@ -288,6 +345,69 @@ describe("NativeClass ES classes", function () {
             expect(java.util.ArrayList.class.isAssignableFrom(Eager.class)).toBe(true);
             expect(messageOf(function () { NativeClass({ eager: true })(class Plain {}); }))
                 .toContain("does not extend a Java class or interface");
+        });
+
+        it("serves instances Java creates of a compatible stale prebuilt class of its name", function () {
+            var runs = 0;
+            // Computed, so the static binding generator does not prebuild a class of this name.
+            var Named = NativeClass({ name: "com.tns.tests." + "StaleNamedPrebuilt" })(class extends java.util.ArrayList {
+                constructor(options) {
+                    super(options);
+                    runs++;
+                }
+                staleMarker() {
+                    return "js";
+                }
+            });
+            var own = new Named();
+            expect(String(own.getClass().getName())).not.toBe("com.tns.tests.StaleNamedPrebuilt");
+
+            var fromJava = com.tns.tests.StaleNamedPrebuilt.class.newInstance();
+            expect(fromJava instanceof Named).toBe(true);
+            expect(fromJava.staleMarker()).toBe("js");
+            expect(runs).toBe(2);
+        });
+
+        it("rejects a use of the class from code that runs while it registers", function () {
+            var nested = null;
+            var instance;
+            var Reentrant = NativeClass()(class Reentrant extends java.util.ArrayList {
+                static get interfaces() {
+                    if (nested === null) {
+                        nested = messageOf(function () { return Reentrant.class; }) || "";
+                        return [java.lang.Runnable];
+                    }
+                    return [];
+                }
+                run() {}
+            });
+            var originalWarn = console.warn;
+            console.warn = function () {};
+            try {
+                instance = new Reentrant();
+            } finally {
+                console.warn = originalWarn;
+            }
+            expect(nested).toContain('class "Reentrant" was used by code that runs while it is being registered');
+            expect(java.lang.Runnable.class.isAssignableFrom(instance.getClass())).toBe(true);
+            expect(instance.getClass().equals(Reentrant.class)).toBe(true);
+        });
+
+        it("lets a warning handler use the class it warns about", function () {
+            var seen = [];
+            class WarnReentrant extends java.util.ArrayList {}
+            var originalWarn = console.warn;
+            console.warn = function () {
+                seen.push(String(WarnReentrant.class.getName()));
+            };
+            var instance;
+            try {
+                instance = new WarnReentrant();
+            } finally {
+                console.warn = originalWarn;
+            }
+            expect(seen.length).toBe(1);
+            expect(seen[0]).toBe(String(instance.getClass().getName()));
         });
     });
 
@@ -370,6 +490,63 @@ describe("NativeClass ES classes", function () {
             expect(java.util.concurrent.Callable.class.isAssignableFrom(instance.getClass())).toBe(false);
             expect(warnings).toContain('class "BothInterfaces" has a static interfaces, which is ignored');
         });
+
+        it("never reads a legacy interfaces that android.interfaces overrides", function () {
+            var reads = 0;
+            var instance;
+            var warnings = warningsWhile(function () {
+                instance = new (NativeClass({ android: { interfaces: [] } })(class GetterInterfaces extends java.util.ArrayList {
+                    static get interfaces() {
+                        reads++;
+                        throw new Error("read");
+                    }
+                }))();
+            });
+            expect(reads).toBe(0);
+            expect(instance.size()).toBe(0);
+            expect(warnings).toContain('class "GetterInterfaces" has a static interfaces, which is ignored');
+        });
+
+        it("keeps a copy of android.interfaces that the caller's array cannot hand out", function () {
+            var captured;
+            var interfaces = [java.lang.Runnable];
+            interfaces.constructor = {};
+            interfaces.constructor[Symbol.species] = function () {
+                return (captured = []);
+            };
+            var RunnableList = NativeClass({ android: { interfaces: interfaces } })(class extends java.util.ArrayList {
+                run() {}
+            });
+            expect(captured).toBeUndefined();
+            if (captured) {
+                captured.length = 0;
+            }
+            expect(java.lang.Runnable.class.isAssignableFrom(new RunnableList().getClass())).toBe(true);
+        });
+
+        it("reads the legacy interfaces the array held when reading began", function () {
+            var growing = [];
+            Object.defineProperty(growing, 0, {
+                enumerable: true,
+                configurable: true,
+                get: function () {
+                    if (growing.length === 1) {
+                        growing.push(java.util.concurrent.Callable);
+                    }
+                    return java.lang.Runnable;
+                }
+            });
+            var instance;
+            warningsWhile(function () {
+                instance = new (NativeClass()(class GrowingInterfaces extends java.util.ArrayList {
+                    static interfaces = growing;
+                    run() {}
+                    call() {}
+                }))();
+            });
+            expect(java.lang.Runnable.class.isAssignableFrom(instance.getClass())).toBe(true);
+            expect(java.util.concurrent.Callable.class.isAssignableFrom(instance.getClass())).toBe(false);
+        });
     });
 
     describe("construction from Java", function () {
@@ -386,8 +563,9 @@ describe("NativeClass ES classes", function () {
             expect(seen.length).toBe(1);
             var nativeInit = seen[0][NATIVE];
             expect(Object.isFrozen(nativeInit)).toBe(true);
-            expect(nativeInit.signature).toBeNull();
+            expect(nativeInit.signature).toBe("()V");
             expect(nativeInit.args).toEqual([]);
+            expect(seen[0][ARGS]).toBe(nativeInit.args);
             expect(instance.size()).toBe(1);
             expect(instance instanceof List).toBe(true);
         });
@@ -443,6 +621,33 @@ describe("NativeClass ES classes", function () {
             expect(warnings.join("\n")).toContain('super(...) in Selected');
         });
 
+        it("links the instance Java created before the ignored-arguments warning runs", function () {
+            var inner = null;
+            var Positional = NativeClass()(class extends java.util.ArrayList {
+                constructor(options) {
+                    super(10);
+                }
+            });
+            var originalWarn = console.warn;
+            console.warn = function () {
+                if (inner === null) {
+                    inner = new Positional();
+                }
+            };
+            var instance;
+            try {
+                instance = Positional.class.newInstance();
+            } finally {
+                console.warn = originalWarn;
+            }
+            expect(instance instanceof Positional).toBe(true);
+            expect(inner instanceof Positional).toBe(true);
+            expect(instance).not.toBe(inner);
+            instance.add("outer");
+            expect(instance.size()).toBe(1);
+            expect(inner.size()).toBe(0);
+        });
+
         it("takes the arguments Java constructed with without a warning", function () {
             var List = NativeClass()(class extends java.util.ArrayList {
                 constructor(options) {
@@ -455,6 +660,82 @@ describe("NativeClass ES classes", function () {
             });
             expect(instance instanceof List).toBe(true);
             expect(warnings).toEqual([]);
+        });
+
+        it("passes the Java constructor that ran and its arguments", function () {
+            var seen = [];
+            var Reader = NativeClass()(class extends java.io.StringReader {
+                constructor(options) {
+                    super(...options[ARGS]);
+                    seen.push(options);
+                }
+            });
+            var instance;
+            var warnings = warningsDuring(function () {
+                instance = Reader.class.getConstructor([java.lang.String.class]).newInstance(["xyz"]);
+            });
+            expect(seen.length).toBe(1);
+            var nativeInit = seen[0][NATIVE];
+            expect(nativeInit.signature).toBe("(Ljava/lang/String;)V");
+            expect(nativeInit.args).toEqual(["xyz"]);
+            expect(Object.isFrozen(nativeInit.args)).toBe(true);
+            expect(seen[0][ARGS]).toBe(nativeInit.args);
+            expect(warnings).toEqual([]);
+            expect(instance instanceof Reader).toBe(true);
+            expect(instance.read()).toBe("x".charCodeAt(0));
+        });
+
+        it("passes the Java constructor that ran to a class generated at runtime", function () {
+            var seen = [];
+            // Computed, so the class is generated at runtime rather than prebuilt.
+            var Reader = NativeClass({ name: "com.tns.tests.esclasses." + "RuntimeReader" })(class extends java.io.StringReader {
+                constructor(options) {
+                    super(options);
+                    seen.push(options[NATIVE]);
+                }
+            });
+            var instance = Reader.class.getConstructor([java.lang.String.class]).newInstance(["xyz"]);
+            expect(seen.length).toBe(1);
+            expect(seen[0].signature).toBe("(Ljava/lang/String;)V");
+            expect(seen[0].args).toEqual(["xyz"]);
+            expect(instance.read()).toBe("x".charCodeAt(0));
+
+            var List = NativeClass({ name: "com.tns.tests.esclasses." + "RuntimeList" })(class extends java.util.ArrayList {
+                constructor(options) {
+                    super(options);
+                    seen.push(options[NATIVE]);
+                }
+            });
+            List.class.newInstance();
+            expect(seen[1].signature).toBe("()V");
+            expect(seen[1].args).toEqual([]);
+        });
+
+        it("runs the constructor at the base constructor's first call into an override, before the base sets its fields", function () {
+            var log = [];
+            var nativeInit;
+            // Computed, so the class is generated at runtime rather than prebuilt.
+            var Early = NativeClass({ name: "com.tns.tests.esclasses." + "EarlyOverride" })(class extends com.tns.tests.EarlyOverrideBase {
+                constructor(options) {
+                    super(options);
+                    nativeInit = options && options[NATIVE];
+                    log.push("ctor:" + this.field);
+                }
+                hook() {
+                    log.push("hook:" + this.field);
+                }
+            });
+
+            var fromJava = Early.class.newInstance();
+            expect(log).toEqual(["ctor:null", "hook:null"]);
+            expect(fromJava.field).toBe("set");
+            expect(nativeInit.signature).toBeNull();
+            expect(nativeInit.args).toEqual([]);
+
+            log.length = 0;
+            var fromJs = new Early();
+            expect(log).toEqual(["hook:null", "ctor:set"]);
+            expect(fromJs.field).toBe("set");
         });
 
         it("passes the options on over a base with a no-argument constructor, wherever the construction starts", function () {

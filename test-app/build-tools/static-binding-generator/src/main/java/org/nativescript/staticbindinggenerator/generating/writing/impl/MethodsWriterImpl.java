@@ -118,7 +118,7 @@ public class MethodsWriterImpl implements MethodsWriter {
         writer.write(END_OF_STATEMENT_LITERAL);
 
         if (!isForApplicationClass && !isForServiceClass && !isForAndroidWorkerClass) {
-            writer.write(RUNTIME_INIT_INSTANCE_METHOD_CALL_STATEMENT);
+            writeInitInstanceWithConstructorArguments(method);
         } else if (isForAndroidWorkerClass) {
             writer.write(RUNTIME_INIT_INSTANCE_FROM_POSSIBLE_NON_MAIN_THREAD_METHOD_CALL_STATEMENT);
         }
@@ -135,6 +135,21 @@ public class MethodsWriterImpl implements MethodsWriter {
         }
 
         writer.write(CLOSING_CURLY_BRACKET_LITERAL);
+    }
+
+    // Hands Runtime.initInstance the superclass constructor that ran, which an ES class's
+    // constructor receives.
+    private void writeInitInstanceWithConstructorArguments(ReifiedJavaMethod method) {
+        writer.write("com.tns.Runtime.initInstance(this, \"" + method.getSignature() + "\", ");
+        if (method.getArgumentTypes().length == 0) {
+            writer.write("null");
+        } else {
+            writer.write("new java.lang.Object[] { ");
+            writeMethodArgumentsPass(method);
+            writer.write(" }");
+        }
+        writer.write(CLOSING_ROUND_BRACKET_LITERAL);
+        writer.write(END_OF_STATEMENT_LITERAL);
     }
 
     private String getThrowsDeclaration(ReifiedJavaMethod method) {

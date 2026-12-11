@@ -165,9 +165,12 @@ class MetadataNode {
          * Java created the instance javaObjectID of the class jniName: when that is an ES
          * class, runs its JS constructor with [initializer.native] and links the instance
          * super() returns to the Java object. False, with nothing done, for other classes.
+         * constructorSignature (null when unknown) and constructorArgs describe the
+         * superclass constructor that ran.
          */
-        static bool TryConstructESInstanceFromJava(v8::Isolate* isolate, const std::string& jniName,
-                                                   jint javaObjectID, jclass clazz);
+        static bool TryConstructESInstanceFromJava(v8::Isolate* isolate, JNIEnv* env, const std::string& jniName,
+                                                   jint javaObjectID, jclass clazz, jstring constructorSignature,
+                                                   const JavaCallArgs& constructorArgs);
 
         // The file part of a class name derived from where a class is defined.
         static std::string ExtendLocationFile(const std::string& scriptName);
@@ -499,6 +502,8 @@ class MetadataNode {
             v8::Global<v8::Private> interfaces;
             // On a NativeInit: the serial of its PendingNativeInit.
             v8::Global<v8::Private> nativeInitSerial;
+            // On an ES class while RegisterESClass runs JS for it.
+            v8::Global<v8::Private> registering;
             v8::Global<v8::Symbol> argsSymbol;
             v8::Global<v8::Symbol> nativeSymbol;
             v8::Global<v8::Object> initializer;

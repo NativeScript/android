@@ -642,8 +642,13 @@ public class Dump {
 
         // A generated base's constructor already initialized the instance, as the class Java
         // created: a second initInstance would give the Java object a second JS instance.
-        if (!isApplicationClass(classTo) && !isBindingClass(classTo)) {
-            generateInitializedBlock(mv, thisRegister, classSignature, tnsClassSignature);
+        // This class's own flag is still set, or its methods would initialize it again.
+        if (!isApplicationClass(classTo)) {
+            if (isBindingClass(classTo)) {
+                generateMarkInitialized(mv, thisRegister, tnsClassSignature);
+            } else {
+                generateCtorInitializedBlock(mv, thisRegister, ctor, classSignature, tnsClassSignature);
+            }
         }
 
         if (hasOverridenCtor) {
@@ -674,6 +679,33 @@ public class Dump {
         mv.visitFieldInsn(org.ow2.asmdex.Opcodes.INSN_IPUT_BOOLEAN, tnsClassSignature, "__initialized", "Z", thisRegister - 1, thisRegister);  //set field to the value of 2
         mv.visitMethodInsn(org.ow2.asmdex.Opcodes.INSN_INVOKE_STATIC, LCOM_TNS_RUNTIME, "initInstance", "VLjava/lang/Object;", new int[] { thisRegister }); //call init instance passing this as arugment
         mv.visitLabel(label);
+    }
+
+    // As generateInitializedBlock, handing initInstance the superclass constructor that ran.
+    private void generateCtorInitializedBlock(MethodVisitor mv, int thisRegister, MethodDescriptor ctor, String classSignature, String tnsClassSignature) {
+        mv.visitFieldInsn(org.ow2.asmdex.Opcodes.INSN_IGET_BOOLEAN, tnsClassSignature, "__initialized", "Z", thisRegister - 2, thisRegister);
+        Label label = new Label();
+        mv.visitJumpInsn(org.ow2.asmdex.Opcodes.INSN_IF_NEZ, label, thisRegister - 2, 0);
+        mv.visitVarInsn(org.ow2.asmdex.Opcodes.INSN_CONST_4, thisRegister - 1, 1);
+        mv.visitFieldInsn(org.ow2.asmdex.Opcodes.INSN_IPUT_BOOLEAN, tnsClassSignature, "__initialized", "Z", thisRegister - 1, thisRegister);
+        // The arguments array (or null for none) in register 0; registers 1 and 2 are scratch.
+        generateArrayForCallJsArguments(mv, ctor.getParameterTypes(), thisRegister, classSignature, tnsClassSignature);
+        mv.visitStringInsn(org.ow2.asmdex.Opcodes.INSN_CONST_STRING, 1, getJniConstructorSignature(ctor));
+        mv.visitMethodInsn(org.ow2.asmdex.Opcodes.INSN_INVOKE_STATIC, LCOM_TNS_RUNTIME, "initInstance", "VLjava/lang/Object;Ljava/lang/String;[Ljava/lang/Object;", new int[] { thisRegister, 1, 0 });
+        mv.visitLabel(label);
+    }
+
+    private static String getJniConstructorSignature(MethodDescriptor ctor) {
+        StringBuffer signature = new StringBuffer("(");
+        for (ClassDescriptor parameter : ctor.getParameterTypes()) {
+            getAsmDescriptor(signature, parameter);
+        }
+        return signature.append(")V").toString();
+    }
+
+    private void generateMarkInitialized(MethodVisitor mv, int thisRegister, String tnsClassSignature) {
+        mv.visitVarInsn(org.ow2.asmdex.Opcodes.INSN_CONST_4, thisRegister - 1, 1);
+        mv.visitFieldInsn(org.ow2.asmdex.Opcodes.INSN_IPUT_BOOLEAN, tnsClassSignature, "__initialized", "Z", thisRegister - 1, thisRegister);
     }
 
     private void generateMethods(ClassVisitor cv, ClassDescriptor classTo, MethodDescriptor[] methods, String classSignature, String tnsClassSignature) {

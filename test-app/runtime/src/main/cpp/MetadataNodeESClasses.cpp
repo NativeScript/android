@@ -27,6 +27,7 @@
 #include "NativeScriptException.h"
 #include "NumericCasts.h"
 #include "Runtime.h"
+#include "Util.h"
 #include "V8GlobalHelpers.h"
 #include "V8StringConstants.h"
 #include "WrapperLifetimeCanary.h"
@@ -108,6 +109,35 @@ void ValidateJavaClassName(Isolate* isolate, const string& name, const string& c
     ValidateDottedExtendName(name);
 }
 
+/*
+ * Marks a class while it registers. Registration runs JS (static getters, accessors on the
+ * prototype); a use of the class from there would otherwise register it a second time,
+ * under another Java class.
+ */
+class RegistrationInProgress {
+public:
+    RegistrationInProgress(Isolate* isolate, Local<Context> context, Local<Function> ctor, Local<Private> key)
+        : m_context(context), m_ctor(ctor), m_key(key) {
+        auto marked = GetOwnPrivate(context, ctor, key);
+        if (!marked.IsEmpty() && marked->IsTrue()) {
+            throw TypeError(isolate, "NativeClass: class \"" + ClassDisplayName(isolate, ctor) +
+                                     "\" was used by code that runs while it is being registered (a static "
+                                     "getter, or an accessor on its prototype)");
+        }
+        (void) ctor->SetPrivate(context, key, True(isolate));
+    }
+    ~RegistrationInProgress() {
+        (void) m_ctor->DeletePrivate(m_context, m_key);
+    }
+    RegistrationInProgress(const RegistrationInProgress&) = delete;
+    RegistrationInProgress& operator=(const RegistrationInProgress&) = delete;
+
+private:
+    Local<Context> m_context;
+    Local<Function> m_ctor;
+    Local<Private> m_key;
+};
+
 }  // namespace
 
 MetadataNode::ESClassState* MetadataNode::GetESClassState(Isolate* isolate) {
@@ -123,6 +153,7 @@ MetadataNode::ESClassState* MetadataNode::GetESClassState(Isolate* isolate) {
     state->javaName.Reset(isolate, Private::New(isolate, V8String(isolate, "nsNativeClassName")));
     state->interfaces.Reset(isolate, Private::New(isolate, V8String(isolate, "nsNativeClassInterfaces")));
     state->nativeInitSerial.Reset(isolate, Private::New(isolate, V8String(isolate, "nsNativeInit")));
+    state->registering.Reset(isolate, Private::New(isolate, V8String(isolate, "nsNativeClassRegistering")));
 
     auto args = Symbol::New(isolate, V8String(isolate, "interop.initializer.args"));
     auto native = Symbol::New(isolate, V8String(isolate, "interop.initializer.native"));
@@ -274,6 +305,9 @@ MetadataNode::ESClassData* MetadataNode::RegisterESClass(Isolate* isolate, Local
     }
 
     string displayName = ClassDisplayName(isolate, ctor);
+    RegistrationInProgress registering(isolate, context, ctor, state->registering.Get(isolate));
+    // Emitted once the class is registered, so a console.warn that uses it gets the class.
+    vector<string> warnings;
 
     Local<Value> prototypeValue;
     if (!ctor->Get(context, V8StringConstants::GetPrototype(isolate)).ToLocal(&prototypeValue) ||
@@ -292,10 +326,10 @@ MetadataNode::ESClassData* MetadataNode::RegisterESClass(Isolate* isolate, Local
 
     if (GetOwnPrivate(context, ctor, state->decorated.Get(isolate)).IsEmpty() ||
         !GetOwnPrivate(context, ctor, state->decorated.Get(isolate))->IsTrue()) {
-        WarnClass(isolate, context, "NativeClass: class \"" + displayName +
-                                    "\" extends a native class but is not decorated with NativeClass. Every native "
-                                    "subclass must be: add @NativeClass, imported from \"ns:interop\", to its "
-                                    "declaration.");
+        warnings.push_back("NativeClass: class \"" + displayName +
+                           "\" extends a native class but is not decorated with NativeClass. Every native "
+                           "subclass must be: add @NativeClass, imported from \"ns:interop\", to its "
+                           "declaration.");
     }
     string explicitName;
     auto javaName = GetOwnPrivate(context, ctor, state->javaName.Get(isolate));
@@ -316,10 +350,26 @@ MetadataNode::ESClassData* MetadataNode::RegisterESClass(Isolate* isolate, Local
         if (!holder->HasOwnProperty(context, interfacesKey).FromMaybe(false)) {
             continue;
         }
-        if (!holder->Get(context, interfacesKey).ToLocal(&legacyInterfaces)) {
-            throw NativeScriptException("Cannot read the interfaces of \"" + displayName + "\"");
+        bool isLegacy;
+        if (fromOptions) {
+            // Ignored, so never read: an accessor counts without being called.
+            Local<Value> descriptor;
+            Local<Value> value;
+            if (!holder->GetOwnPropertyDescriptor(context, interfacesKey).ToLocal(&descriptor) ||
+                !descriptor->IsObject()) {
+                throw NativeScriptException("Cannot read the interfaces of \"" + displayName + "\"");
+            }
+            auto descriptorObject = descriptor.As<Object>();
+            auto valueKey = V8String(isolate, "value");
+            isLegacy = !descriptorObject->HasOwnProperty(context, valueKey).FromMaybe(false) ||
+                       (descriptorObject->Get(context, valueKey).ToLocal(&value) && value->IsArray());
+        } else {
+            if (!holder->Get(context, interfacesKey).ToLocal(&legacyInterfaces)) {
+                throw NativeScriptException("Cannot read the interfaces of \"" + displayName + "\"");
+            }
+            isLegacy = legacyInterfaces->IsArray();
         }
-        if (legacyInterfaces->IsArray()) {
+        if (isLegacy) {
             legacyForm = holder == prototype ? "an interfaces on its prototype (what @Interfaces sets)"
                                              : "a static interfaces";
             break;
@@ -327,13 +377,13 @@ MetadataNode::ESClassData* MetadataNode::RegisterESClass(Isolate* isolate, Local
     }
     if (legacyForm != nullptr) {
         if (fromOptions) {
-            WarnClass(isolate, context, "NativeClass: class \"" + displayName + "\" has " + legacyForm +
-                                        ", which is ignored because NativeClass({ android: { interfaces } }) sets "
-                                        "its interfaces. Remove it.");
+            warnings.push_back("NativeClass: class \"" + displayName + "\" has " + legacyForm +
+                               ", which is ignored because NativeClass({ android: { interfaces } }) sets "
+                               "its interfaces. Remove it.");
         } else {
-            WarnClass(isolate, context, "NativeClass: class \"" + displayName + "\" declares its interfaces as " +
-                                        legacyForm + ", which is deprecated. Pass them as NativeClass({ android: { "
-                                        "interfaces: [...] } }) instead.");
+            warnings.push_back("NativeClass: class \"" + displayName + "\" declares its interfaces as " +
+                               legacyForm + ", which is deprecated. Pass them as NativeClass({ android: { "
+                               "interfaces: [...] } }) instead.");
             interfaces = legacyInterfaces;
         }
     }
@@ -342,7 +392,9 @@ MetadataNode::ESClassData* MetadataNode::RegisterESClass(Isolate* isolate, Local
     vector<string> interfaceNames;
     if (!interfaces.IsEmpty() && interfaces->IsArray()) {
         auto array = interfaces.As<Array>();
-        for (uint32_t i = 0; i < array->Length(); i++) {
+        // Element getters can append; the list is what it held when reading began.
+        uint32_t length = array->Length();
+        for (uint32_t i = 0; i < length; i++) {
             Local<Value> element;
             if (!array->Get(context, i).ToLocal(&element)) {
                 throw NativeScriptException("Cannot read the NativeClass interfaces of \"" + displayName + "\"");
@@ -444,6 +496,24 @@ MetadataNode::ESClassData* MetadataNode::RegisterESClass(Isolate* isolate, Local
     } else if (!isInterface) {
         cache->SharedExtendedClasses.emplace(fullExtendedName, false);
     }
+    // A named class whose prebuilt class does not match gets a generated class of another
+    // name, but Android still creates instances of the prebuilt class by `name`. Those take
+    // this class only when they are receivers of every method it calls on its base.
+    if (hasExplicitName) {
+        string requestedName = Util::ConvertFromCanonicalToJniName(explicitName);
+        if (requestedName != fullExtendedName &&
+            cache->ExtendedCtorFuncCache.find(requestedName) == cache->ExtendedCtorFuncCache.end() &&
+            CallbackHandlers::HasCompatiblePrebuiltClass(clazz)) {
+            ExtendedClassCacheData requestedData(ctor, instanceTemplate, fullExtendedName, node);
+            requestedData.dispatchOverrides = ext->dispatchOverrides;
+            requestedData.isESClass = true;
+            cache->ExtendedCtorFuncCache.emplace(requestedName, requestedData);
+        }
+    }
+
+    for (const auto& warning : warnings) {
+        WarnClass(isolate, context, warning);
+    }
 
     return data;
 }
@@ -484,7 +554,9 @@ vector<Local<Value>> SelectionArguments(Isolate* isolate, Local<Context> context
     }
     auto array = selection.As<Array>();
     vector<Local<Value>> arguments;
-    for (uint32_t i = 0; i < array->Length(); i++) {
+    // Element getters can append; the arguments are what the array held when reading began.
+    uint32_t length = array->Length();
+    for (uint32_t i = 0; i < length; i++) {
         Local<Value> element;
         if (!array->Get(context, i).ToLocal(&element)) {
             throw NativeScriptException("Cannot read [interop.initializer.args]");
@@ -561,11 +633,13 @@ bool MetadataNode::TryConstructESInstance(const FunctionCallbackInfo<Value>& inf
     if (info.Length() == 1 && IsOptionsObject(isolate, state->objectPrototype.Get(isolate), info[0])) {
         options = info[0].As<Object>();
     } else if (info.Length() > 0 && !(info.Length() == 1 && info[0]->IsUndefined())) {
-        auto positional = Array::New(isolate, info.Length());
+        // Own elements, made without Set: Set would reach setters on Array.prototype.
+        vector<Local<Value>> positional;
+        positional.reserve(info.Length());
         for (int i = 0; i < info.Length(); i++) {
-            positional->Set(context, i, info[i]).Check();
+            positional.push_back(info[i]);
         }
-        selection = positional;
+        selection = Array::New(isolate, positional.data(), positional.size());
     }
 
     if (!options.IsEmpty()) {
@@ -606,6 +680,18 @@ bool MetadataNode::TryConstructESInstance(const FunctionCallbackInfo<Value>& inf
     }
 
     if (pending != nullptr) {
+        // Linked before any JS runs (the warning below), which could otherwise construct
+        // this class again and claim the pending construction first.
+        auto instance = NewESInstance(isolate, context, instanceTemplate, prototype);
+        SetInstanceMetadata(isolate, instance, data->ext->node);
+        V8SetPrivateValue(isolate, instance, V8StringConstants::GetImplementationObjectPrivate(isolate),
+                          Local<Object>::New(isolate, *data->ext->implementationObject));
+        Runtime::GetObjectManager(isolate)->Link(instance, pending->javaObjectID, pending->clazz,
+                                                 ObjectManager::LinkKind::kExtended, &data->ext->instanceTemplate,
+                                                 data->ext->dispatchOverrides);
+        pending->consumed = true;
+        info.GetReturnValue().Set(instance);
+
         // Java already ran the constructor it chose, with its own arguments: any others are ignored.
         if (hasSelection && !data->warnedIgnoredArguments &&
             !SameArguments(isolate, context, selection, pending->prefilledArgs.Get(isolate))) {
@@ -615,16 +701,6 @@ bool MetadataNode::TryConstructESInstance(const FunctionCallbackInfo<Value>& inf
                                                 "this instance and has already run its constructor. When the "
                                                 "options carry [interop.initializer.native], pass them on to super().");
         }
-        pending->consumed = true;
-
-        auto instance = NewESInstance(isolate, context, instanceTemplate, prototype);
-        SetInstanceMetadata(isolate, instance, data->ext->node);
-        V8SetPrivateValue(isolate, instance, V8StringConstants::GetImplementationObjectPrivate(isolate),
-                          Local<Object>::New(isolate, *data->ext->implementationObject));
-        Runtime::GetObjectManager(isolate)->Link(instance, pending->javaObjectID, pending->clazz,
-                                                 ObjectManager::LinkKind::kExtended, &data->ext->instanceTemplate,
-                                                 data->ext->dispatchOverrides);
-        info.GetReturnValue().Set(instance);
         return true;
     }
 
@@ -735,8 +811,9 @@ void MetadataNode::ESRegisterInstanceCallback(const FunctionCallbackInfo<Value>&
     }
 }
 
-bool MetadataNode::TryConstructESInstanceFromJava(Isolate* isolate, const string& jniName, jint javaObjectID,
-                                                  jclass clazz) {
+bool MetadataNode::TryConstructESInstanceFromJava(Isolate* isolate, JNIEnv* env, const string& jniName,
+                                                  jint javaObjectID, jclass clazz, jstring constructorSignature,
+                                                  const JavaCallArgs& constructorArgs) {
     auto cacheData = GetCachedExtendedClassData(isolate, jniName);
     if (cacheData.node == nullptr || !cacheData.isESClass) {
         return false;
@@ -754,13 +831,17 @@ bool MetadataNode::TryConstructESInstanceFromJava(Isolate* isolate, const string
     PendingNativeInit pending{state->nextSerial++, javaObjectID, clazz, data};
     pending.newTarget.Reset(isolate, ctor);
 
-    // The arguments of the Java constructor that ran are not passed down from Java yet.
-    auto args = Array::New(isolate, 0);
+    vector<Local<Value>> javaArgs(constructorArgs.count);
+    ArgConverter::ConvertJavaArgsToJsArgs(isolate, env, constructorArgs, constructorArgs.count, javaArgs.data());
+    auto args = javaArgs.empty() ? Array::New(isolate, 0) : Array::New(isolate, javaArgs.data(), javaArgs.size());
     args->SetIntegrityLevel(context, IntegrityLevel::kFrozen).Check();
     pending.prefilledArgs.Reset(isolate, args);
+    Local<Value> signature = constructorSignature != nullptr
+                                     ? ArgConverter::jstringToV8String(isolate, constructorSignature)
+                                     : Null(isolate).As<Value>();
 
     auto nativeInit = Object::New(isolate);
-    nativeInit->CreateDataProperty(context, V8String(isolate, "signature"), Null(isolate)).Check();
+    nativeInit->CreateDataProperty(context, V8String(isolate, "signature"), signature).Check();
     nativeInit->CreateDataProperty(context, V8String(isolate, "args"), args).Check();
     nativeInit->SetPrivate(context, state->nativeInitSerial.Get(isolate), Integer::NewFromUnsigned(isolate, pending.serial))
             .Check();

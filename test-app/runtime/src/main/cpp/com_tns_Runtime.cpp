@@ -397,7 +397,7 @@ extern "C" JNIEXPORT jobject Java_com_tns_Runtime_callJSMethodNative(JNIEnv* _en
     return result;
 }
 
-extern "C" JNIEXPORT void Java_com_tns_Runtime_createJSInstanceNative(JNIEnv* _env, jobject obj, jint runtimeId, jobject javaObject, jint javaObjectID, jstring className) {
+extern "C" JNIEXPORT void Java_com_tns_Runtime_createJSInstanceNative(JNIEnv* _env, jobject obj, jint runtimeId, jobject javaObject, jint javaObjectID, jstring className, jstring constructorSignature, jint argCount, jlongArray argValues, jobjectArray argRefs) {
     JEnv::EntryScope envScope(_env);
     RuntimeEntry entry(runtimeId, true);
     auto runtime = entry.Get();
@@ -412,8 +412,9 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_createJSInstanceNative(JNIEnv* _e
     auto context = runtime->GetContext();
     v8::Context::Scope context_scope(context);
 
+    JavaCallArgs constructorArgs{argCount, argValues, argRefs};
     try {
-        runtime->CreateJSInstanceNative(_env, obj, javaObject, javaObjectID, className);
+        runtime->CreateJSInstanceNative(_env, obj, javaObject, javaObjectID, className, constructorSignature, constructorArgs);
     } catch (NativeScriptException& e) {
         e.ReThrowToJava();
     } catch (std::exception e) {
@@ -425,6 +426,8 @@ extern "C" JNIEXPORT void Java_com_tns_Runtime_createJSInstanceNative(JNIEnv* _e
         NativeScriptException nsEx(std::string("Error: c++ exception!"));
         nsEx.ReThrowToJava();
     }
+    // Objects Java registered for arguments no JS value was made of would stay strong.
+    runtime->GetObjectManager()->ReleaseUnwrappedArgs(constructorArgs);
 }
 
 // @CriticalNative ABI: no JNIEnv* / jclass.

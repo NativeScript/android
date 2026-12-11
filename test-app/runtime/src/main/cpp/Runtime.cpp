@@ -629,7 +629,9 @@ jobject Runtime::CallJSMethodNative(JNIEnv* _env, jobject obj,
 
 void Runtime::CreateJSInstanceNative(JNIEnv* _env, jobject obj,
                                      jobject javaObject, jint javaObjectID,
-                                     jstring className) {
+                                     jstring className,
+                                     jstring constructorSignature,
+                                     const JavaCallArgs& constructorArgs) {
   SET_PROFILER_FRAME();
 
   DEBUG_WRITE("createJSInstanceNative called");
@@ -639,6 +641,7 @@ void Runtime::CreateJSInstanceNative(JNIEnv* _env, jobject obj,
   JEnv env(_env);
 
   m_objectManager->FlushFinalizedBatchIfPending();
+  constructorArgs.releasesAtStart = m_objectManager->ReleaseCount();
   m_objectManager->RegisterStrong(javaObject, javaObjectID);
 
   // Java passes javaObject.getClass().getName(), the name
@@ -649,8 +652,9 @@ void Runtime::CreateJSInstanceNative(JNIEnv* _env, jobject obj,
   Local<Object> implementationObject;
 
   DEBUG_WRITE("createJSInstanceNative class %s", jniName.c_str());
-  if (MetadataNode::TryConstructESInstanceFromJava(isolate, jniName, javaObjectID,
-                                                   env.FindClass(jniName))) {
+  if (MetadataNode::TryConstructESInstanceFromJava(isolate, _env, jniName, javaObjectID,
+                                                   env.FindClass(jniName), constructorSignature,
+                                                   constructorArgs)) {
     return;
   }
 

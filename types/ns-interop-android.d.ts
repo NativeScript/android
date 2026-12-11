@@ -28,7 +28,8 @@ declare module "ns:interop" {
    * What the classes `android.interfaces` lists require: the `implementation`
    * object each interface's typings accept, which lists its abstract methods as
    * required and its default methods as optional, so a declared one is still
-   * checked. Only literal lists name their interfaces.
+   * checked. A list whose element type is a union of interfaces, such as an
+   * array literal, requires all of them.
    */
   type InterfaceMembers<L> = L extends readonly (infer C)[] ? UnionToIntersection<Implementation<C>> : unknown;
 

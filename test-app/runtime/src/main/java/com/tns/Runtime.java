@@ -50,7 +50,7 @@ public class Runtime {
 
     private native Object callJSMethodNative(int runtimeId, Object javaObject, int javaObjectID, String methodName, int methodNameId, int retType, boolean isConstructor, int argCount, long[] argValues, Object[] argRefs, long[] primitiveResult) throws NativeScriptException;
 
-    private native void createJSInstanceNative(int runtimeId, Object javaObject, int javaObjectID, String canonicalName);
+    private native void createJSInstanceNative(int runtimeId, Object javaObject, int javaObjectID, String canonicalName, String constructorSignature, int argCount, long[] argValues, Object[] argRefs);
 
     // Dynamic JNI lookup for @CriticalNative / @FastNative is unimplemented on Android 8-10
     // and buggy on Android 11; it works reliably only on Android 12+ (API 31).
@@ -1068,6 +1068,17 @@ public class Runtime {
     }
 
     public static void initInstance(Object instance) {
+        initInstance(instance, null, null);
+    }
+
+    /**
+     * Called by a generated constructor once the superclass constructor returns.
+     *
+     * @param constructorSignature the JNI signature of the superclass constructor that ran,
+     *                             e.g. "(Landroid/content/Context;)V"; null when unknown
+     * @param constructorArgs      its arguments, primitives boxed; null for none
+     */
+    public static void initInstance(Object instance, String constructorSignature, Object[] constructorArgs) {
         ManualInstrumentation.Frame frame = ManualInstrumentation.start("Runtime.initInstance");
         try {
             Runtime runtime = Runtime.getCurrentRuntime();
@@ -1084,7 +1095,7 @@ public class Runtime {
                 runtime.currentObjectId = -1;
                 runtime.makeInstanceStrong(instance, objectId);
             } else {
-                objectId = runtime.createJSInstance(instance);
+                objectId = runtime.createJSInstance(instance, constructorSignature, constructorArgs);
             }
 
             recordOwningRuntime(instance, runtime.getRuntimeId(), objectId);
@@ -1093,7 +1104,7 @@ public class Runtime {
         }
     }
 
-    private int createJSInstance(Object instance) {
+    private int createJSInstance(Object instance, String constructorSignature, Object[] constructorArgs) {
         // Registered by createJSInstanceNative, which holds the isolate lock.
         int javaObjectID = generateNewObjectId(getRuntimeId());
 
@@ -1112,7 +1123,14 @@ public class Runtime {
 
         String className = clazz.getName();
 
-        createJSInstanceNative(getRuntimeId(), instance, javaObjectID, className);
+        PackagedArgs packagedArgs = packageArgs(constructorArgs);
+        if (packagedArgs == null) {
+            // No id can be had for an argument (the runtime is shutting down): the
+            // constructor that ran is then unknown to JS.
+            packagedArgs = NO_ARGS;
+            constructorSignature = null;
+        }
+        createJSInstanceNative(getRuntimeId(), instance, javaObjectID, className, constructorSignature, packagedArgs.count, packagedArgs.values, packagedArgs.refs);
 
         if (logger.isEnabled()) {
             logger.write("JSInstance for " + instance.getClass().toString() + " created with overrides");

@@ -386,7 +386,10 @@ iOS exports here (`Pointer`, `Reference`, `sizeof`, …).
 An ES class extending a Java class or interface (`class MyView extends
 android.view.View {}`) is a native subclass (NativeScript/rfcs#56). Every one
 must be decorated with `NativeClass`; the runtime still registers an
-undecorated one, with a warning naming it.
+undecorated one, with a warning naming it. The runtime registers a class the
+first time it is used, reading its options, static members and prototype; code
+that runs during that read (a static getter, an accessor on the prototype) and
+uses the class throws a `TypeError`.
 
 A class without a constructor of its own is created as its Java class is:
 `new MyView(context)` runs the Java constructor those arguments resolve to.
@@ -402,9 +405,11 @@ arguments:
   options then hold nothing else besides `[initializer.args]`, the arguments
   Java constructed with; a constructor typed `Args<T>` sees that key as
   `undefined`, so one that reads them declares their types as `Args<T, I>`.
-  `[initializer.native]` is a frozen `{ signature, args }`. Java has already
-  run its constructor, so `super(...)` attaches to that instance whatever it is
-  given; arguments other than Java's are ignored, with a warning once per class.
+  `[initializer.native]` is a frozen `{ signature, args }`: the JNI signature of
+  the Java constructor that ran, such as `(Landroid/content/Context;)V`, and the
+  same array as `[initializer.args]`. Java has already run its constructor, so
+  `super(...)` attaches to that instance whatever it is given; arguments other
+  than Java's are ignored, with a warning once per class.
 - When JS starts the construction, `super(...)` takes the Java constructor's
   arguments positionally, or the options themselves, which run the constructor
   with no parameters. Any object literal is options (`long(...)` and the other
@@ -412,6 +417,11 @@ arguments:
   constructor's arguments instead: `super({ [initializer.args]: [context] })` is
   `super(context)`. A Java class takes the same object:
   `new android.view.View({ [initializer.args]: [context] })`.
+
+*Platform note (Android):* a Java constructor that calls a method the class
+overrides runs the class's constructor at that call, before the Java
+constructor returns, so it can see Java fields not yet set. Those options carry
+a `null` signature and no arguments: the Java constructor is still running.
 
 A class whose Java base has a constructor with no parameters passes the options
 on; one whose base has none passes them on only when Java created the instance:

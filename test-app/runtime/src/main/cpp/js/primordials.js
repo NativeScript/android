@@ -75,6 +75,7 @@ const intrinsics = {
   PromiseResolve: Promise.resolve.bind(Promise),
 
   // Instance methods, uncurried.
+  ArrayPrototypeConcat: uncurryThis(Array.prototype.concat),
   ArrayPrototypeForEach: uncurryThis(Array.prototype.forEach),
   ArrayPrototypeIndexOf: uncurryThis(Array.prototype.indexOf),
   ArrayPrototypePush: uncurryThis(Array.prototype.push),

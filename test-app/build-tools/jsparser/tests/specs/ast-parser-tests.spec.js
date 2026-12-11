@@ -465,7 +465,7 @@ describe("parser/js_parser tests", function () {
             expect(bare.length).toBe(1);
             const source = bare.length ? fs.readFileSync(bare[0], "utf-8") : "";
             expect(source).toContain("extends android.view.View");
-            expect(source).toContain("com.tns.Runtime.initInstance(this);");
+            expect(source).toContain("com.tns.Runtime.initInstance(this, \"");
             const named = generated(/com\/example\/LegacyNamed\.java$/);
             expect(named.length ? fs.readFileSync(named[0], "utf-8") : "").toContain("android.view.View.OnClickListener");
         });
