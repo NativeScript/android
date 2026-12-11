@@ -27,4 +27,5 @@ NativeScriptApplication.java
 app/src/main/java/com/tns/tests/defaults/
 app/src/main/java/com/tns/tests/extras/
 app/src/main/java/com/tns/tests/esclasses/
+app/src/main/java/com/tns/tests/nested/PathOuter.java
 **/com/tns/gen

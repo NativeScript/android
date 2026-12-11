@@ -1327,6 +1327,17 @@ describe("NativeClass ES classes", function () {
                 expect(outer.prop).toBe("set");
             });
 
+            it("as the class its Java name names, for a nested path", function () {
+                var nsNative = require("ns:native");
+                var inner = {};
+                var Outer = NativeClass({ name: "com.tns.tests.nested.PathOuter" })(class extends java.lang.Object {
+                    static Inner = inner;
+                });
+                Outer.class;
+                expect(com.tns.tests.nested.PathOuter).toBe(Outer);
+                expect(nsNative.resolve("ns:native/android/com.tns.tests.nested/PathOuter.Inner")).toBe(inner);
+            });
+
             it("as the class its Java name names, once registered", function () {
                 var Named = NativeClass({ name: "com.tns.tests.esclasses.PackageMemberNamed" })(class extends com.tns.tests.ArgsConstructedBase {});
                 Named.class;

@@ -2998,12 +2998,11 @@ MetadataNode::PackageMemberLookup MetadataNode::ResolvePackageMember(Isolate* is
     if (childNode->GetConstructorFunctionTemplate(isolate, child.treeNode).IsEmpty()) {
         return PackageMemberLookup::kMissingAtRuntime;
     }
-    Local<Value> value = childNode->GetConstructorFunction(isolate);
-    if (path.size() == 1) {
-        auto esClass = RegisteredESClass(isolate, childNode->m_name);
-        if (!esClass.IsEmpty()) {
-            value = esClass;
-        }
+    // The class the package object's member is, so a nested path reads what the property
+    // chain from that member reads.
+    Local<Value> value = RegisteredESClass(isolate, childNode->m_name);
+    if (value.IsEmpty()) {
+        value = childNode->GetConstructorFunction(isolate);
     }
     InitPackageMember(isolate, package, child, value);
 
