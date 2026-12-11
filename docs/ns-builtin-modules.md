@@ -418,10 +418,16 @@ arguments:
   `super(context)`. A Java class takes the same object:
   `new android.view.View({ [initializer.args]: [context] })`.
 
+While Java constructs an instance, the first construction of that class to reach
+`super()` without Java's options takes Java's instance, so a constructor that
+creates another instance of its own class does so after `super()`.
+
 *Platform note (Android):* a Java constructor that calls a method the class
 overrides runs the class's constructor at that call, before the Java
 constructor returns, so it can see Java fields not yet set. Those options carry
 a `null` signature and no arguments: the Java constructor is still running.
+A class the static binding generator prebuilt does not support that call yet:
+it throws, and the Java construction fails.
 
 A class whose Java base has a constructor with no parameters passes the options
 on; one whose base has none passes them on only when Java created the instance:

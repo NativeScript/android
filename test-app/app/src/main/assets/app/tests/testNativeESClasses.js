@@ -347,6 +347,36 @@ describe("NativeClass ES classes", function () {
                 .toContain("does not extend a Java class or interface");
         });
 
+        it("registers eagerly the class it decorated when an outer decorator replaces it", function () {
+            // What a TC39 class decorator is handed: (value, context).
+            var initializers = [];
+            var context = {
+                kind: "class",
+                addInitializer: function (fn) {
+                    initializers.push(fn);
+                }
+            };
+            class EagerOriginal extends java.util.ArrayList {}
+            var decorated = NativeClass({ eager: true })(EagerOriginal, context);
+            class EagerReplacement extends decorated {}
+
+            var warnings = [];
+            var originalWarn = console.warn;
+            console.warn = function (message) {
+                warnings.push(String(message));
+            };
+            try {
+                initializers.forEach(function (fn) {
+                    fn.call(EagerReplacement);
+                });
+            } finally {
+                console.warn = originalWarn;
+            }
+            expect(initializers.length).toBe(1);
+            expect(warnings.join("\n")).not.toContain('class "EagerReplacement"');
+            expect(java.util.ArrayList.class.isAssignableFrom(EagerOriginal.class)).toBe(true);
+        });
+
         it("serves instances Java creates of a compatible stale prebuilt class of its name", function () {
             var runs = 0;
             // Computed, so the static binding generator does not prebuild a class of this name.
@@ -736,6 +766,25 @@ describe("NativeClass ES classes", function () {
             var fromJs = new Early();
             expect(log).toEqual(["hook:null", "ctor:set"]);
             expect(fromJs.field).toBe("set");
+        });
+
+        it("cannot construct a prebuilt class whose Java base constructor calls an override", function () {
+            var afterSuper = 0;
+            var hooks = 0;
+            var PrebuiltEarly = NativeClass({ name: "com.tns.tests.esclasses.PrebuiltEarlyOverride" })(
+                class extends com.tns.tests.EarlyOverrideBase {
+                    constructor(options) {
+                        super(options);
+                        afterSuper++;
+                    }
+                    hook() {
+                        hooks++;
+                    }
+                });
+            expect(messageOf(function () { PrebuiltEarly.class.newInstance(); })).toContain("Cannot find object id");
+            expect(messageOf(function () { new PrebuiltEarly(); })).toContain("Cannot find object id");
+            expect(afterSuper).toBe(0);
+            expect(hooks).toBe(0);
         });
 
         it("passes the options on over a base with a no-argument constructor, wherever the construction starts", function () {

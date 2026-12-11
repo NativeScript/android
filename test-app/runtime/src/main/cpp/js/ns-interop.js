@@ -53,10 +53,11 @@ function applyNativeClass(target, context, options) {
   if (options.eager) {
     // Standard decorators run before static field initializers; addInitializer
     // defers to after the class is fully defined. Legacy decorators and plain
-    // calls already run late.
+    // calls already run late. The initializer's `this` is the final class, which
+    // an outer decorator may have replaced: register the class marked above.
     if (context && typeof context.addInitializer === "function") {
       context.addInitializer(function () {
-        registerNativeClass(this);
+        registerNativeClass(target);
       });
     } else {
       registerNativeClass(target);
