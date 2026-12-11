@@ -138,4 +138,49 @@ describe("Interfaces of prebuilt classes", function () {
 
         expectRejectedPrebuilt(instance, "LateInterface", "does not implement java.lang.Runnable");
     });
+
+    it("generates a class in place of a prebuilt one that overrides a method deleted before the class is used, and warns", function () {
+        var RemovedMember = (function (_super) {
+            __extends(RemovedMember, _super);
+            function RemovedMember() {
+                var _this = _super.call(this) || this;
+                return global.__native(_this);
+            }
+            RemovedMember.prototype.run = function () {
+            };
+            RemovedMember.prototype.toString = function () {
+                return "removed member";
+            };
+            return RemovedMember;
+        }(java.lang.Object));
+        delete RemovedMember.prototype.toString;
+        var instance = new RemovedMember();
+
+        var declared = instance.getClass().getDeclaredMethods();
+        for (var i = 0; i < declared.length; i++) {
+            expect(String(declared[i].getName())).not.toBe("toString");
+        }
+        expectRejectedPrebuilt(instance, "RemovedMember", "overrides toString, which its JavaScript class does not define");
+    });
+
+    it("generates a class in place of a prebuilt one that implements an interface dropped before the class is used, and warns", function () {
+        var ExtraInterface = (function (_super) {
+            __extends(ExtraInterface, _super);
+            function ExtraInterface() {
+                var _this = _super.call(this) || this;
+                return global.__native(_this);
+            }
+            ExtraInterface.prototype.run = function () {
+            };
+            ExtraInterface = __decorate([
+                Interfaces([java.lang.Runnable])
+            ], ExtraInterface);
+            return ExtraInterface;
+        }(java.lang.Object));
+        ExtraInterface.prototype.interfaces = [];
+        var instance = new ExtraInterface();
+
+        expect(java.lang.Runnable.class.isAssignableFrom(instance.getClass())).toBe(false);
+        expectRejectedPrebuilt(instance, "ExtraInterface", "implements java.lang.Runnable, which its JavaScript class does not list");
+    });
 });

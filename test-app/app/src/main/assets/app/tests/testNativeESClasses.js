@@ -1683,6 +1683,108 @@ describe("NativeClass ES classes", function () {
             expect(String(instance.getClass().getName())).toBe("com.tns.tests.esclasses.PrebuiltNamed");
             expect(generatedAtRuntime(instance.getClass())).toBe(false);
         });
+
+        // With -PuseContentBindings the class asks for a name of its content, which no
+        // prebuilt class of other content answers.
+        var contentKeyed = (function () {
+            try {
+                java.lang.Class.forName("com.tns.gen.ContentKeyedBindings", false, com.tns.Runtime.class.getClassLoader());
+                return true;
+            } catch (e) {
+                return false;
+            }
+        }());
+
+        function withoutWarnings(fn) {
+            var originalWarn = console.warn;
+            console.warn = function () {};
+            try {
+                return fn();
+            } finally {
+                console.warn = originalWarn;
+            }
+        }
+
+        function expectRejectedPrebuilt(instance, prebuiltName, reason) {
+            var name = String(instance.getClass().getName());
+            expect(generatedAtRuntime(instance.getClass())).toBe(true);
+            expect(name).toMatch(/_runtime$/);
+            expect(com.tns.tests.LogcatUtil.countJsWarnings(prebuiltName, reason)).toBe(1);
+        }
+
+        function declaresMethod(cls, name) {
+            var methods = cls.getDeclaredMethods();
+            for (var i = 0; i < methods.length; i++) {
+                if (String(methods[i].getName()) === name) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        it("generates a class in place of a prebuilt one that overrides a method the class lost before it registered", function () {
+            var RemovedMethod = NativeClass()(class RemovedMethod extends java.util.ArrayList {
+                toString() {
+                    return "removed";
+                }
+                removedMethodMarker() {}
+            });
+            delete RemovedMethod.prototype.toString;
+            var instance = new RemovedMethod();
+
+            expect(declaresMethod(instance.getClass(), "toString")).toBe(false);
+            if (!contentKeyed) {
+                var name = String(instance.getClass().getName());
+                expectRejectedPrebuilt(instance, "com.tns.gen." + name.replace(/_runtime$/, ""), "overrides toString, which its JavaScript class does not define");
+            }
+        });
+
+        it("generates a class in place of a prebuilt one that overrides a method its base implements for an interface", function () {
+            var RemovedClear = NativeClass()(class RemovedClear extends java.util.ArrayList {
+                clear() {}
+                removedClearMarker() {}
+            });
+            delete RemovedClear.prototype.clear;
+            var instance = new RemovedClear();
+
+            expect(declaresMethod(instance.getClass(), "clear")).toBe(false);
+            if (!contentKeyed) {
+                var name = String(instance.getClass().getName());
+                expectRejectedPrebuilt(instance, "com.tns.gen." + name.replace(/_runtime$/, ""), "overrides clear, which its JavaScript class does not define");
+            }
+        });
+
+        it("generates a class in place of a prebuilt one that implements an interface the class dropped before it registered", function () {
+            var ExtraInterface = NativeClass()(class ExtraInterface extends java.util.ArrayList {
+                static interfaces = [java.lang.Runnable];
+                run() {}
+            });
+            ExtraInterface.interfaces.length = 0;
+            var instance = withoutWarnings(function () {
+                return new ExtraInterface();
+            });
+
+            expect(java.lang.Runnable.class.isAssignableFrom(instance.getClass())).toBe(false);
+            if (!contentKeyed) {
+                var name = String(instance.getClass().getName());
+                expectRejectedPrebuilt(instance, "com.tns.gen." + name.replace(/_runtime$/, ""), "implements java.lang.Runnable, which its JavaScript class does not list");
+            }
+        });
+
+        it("generates a class in place of a named prebuilt one that implements an interface the class dropped before it registered", function () {
+            var NamedExtra = NativeClass({ name: "com.tns.tests.esclasses.NamedExtraInterface" })(class extends java.util.ArrayList {
+                static interfaces = [java.lang.Runnable];
+                run() {}
+            });
+            NamedExtra.interfaces.length = 0;
+            var instance = withoutWarnings(function () {
+                return new NamedExtra();
+            });
+
+            expect(java.lang.Runnable.class.isAssignableFrom(instance.getClass())).toBe(false);
+            expect(String(instance.getClass().getName())).not.toBe("com.tns.tests.esclasses.NamedExtraInterface");
+            expectRejectedPrebuilt(instance, "com.tns.tests.esclasses.NamedExtraInterface", "implements java.lang.Runnable, which its JavaScript class does not list");
+        });
     });
 
     describe("missing decorator", function () {
