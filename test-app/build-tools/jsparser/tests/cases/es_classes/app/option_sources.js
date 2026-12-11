@@ -148,3 +148,13 @@ class OwnPrototypeList extends android.view.View {
 }
 OwnPrototypeList.prototype.interfaces = ownPrototypeList;
 NativeClass({ name: "com.example.OwnPrototypeList" })(OwnPrototypeList);
+const helperList = [android.view.View.OnClickListener];
+const helper = {
+    extend(implementation) {
+        implementation.interfaces.length = 0;
+    }
+};
+helper.extend({ interfaces: helperList });
+var HelperList = NativeClass({ name: "com.example.HelperList", android: { interfaces: helperList } })(class extends android.view.View {
+    helperListDraw() { }
+});

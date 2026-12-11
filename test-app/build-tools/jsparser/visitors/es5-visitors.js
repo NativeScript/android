@@ -1848,14 +1848,16 @@ var es5_visitors = (function() {
     }
 
     // Whether an object literal is one whose `interfaces` is read as a class's interfaces:
-    // NativeClass options, their `android`, or the implementation object passed to extend().
+    // NativeClass options, their `android`, or the implementation object passed to the
+    // extend() of a Java type. Any other `extend` may change it.
     function _interfacesOwner(objectPath) {
         var parent = objectPath.parentPath;
         if (parent.isObjectProperty() && parent.node.value === objectPath.node && _staticKey(parent.node) === "android") {
             return _handedToNativeClass(parent.parentPath, 0);
         }
         if (parent.isCallExpression() && types.isMemberExpression(parent.node.callee) && !parent.node.callee.computed &&
-            types.isIdentifier(parent.node.callee.property, { name: "extend" })) {
+            types.isIdentifier(parent.node.callee.property, { name: "extend" }) &&
+            !!_classBase(parent.node.callee.object, parent.scope, currentConfig).name) {
             var args = parent.node.arguments;
             return args.length > 0 && args.length <= 2 && args[args.length - 1] === objectPath.node;
         }

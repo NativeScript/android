@@ -514,6 +514,7 @@ describe("parser/js_parser tests", function () {
                 assignedListDraw: ["option_sources.js:118:109", "android.interfaces the static binding generator cannot name (assignedList)"],
                 fieldListDraw: ["option_sources.js:126:100", "android.interfaces the static binding generator cannot name (fieldList)"],
                 otherHeldDraw: ["option_sources.js:134:1", "interfaces the static binding generator cannot name (otherHeldList)"],
+                helperListDraw: ["option_sources.js:158:103", "android.interfaces the static binding generator cannot name (helperList)"],
             };
             Object.keys(expected).forEach(method => {
                 const [site, reason] = expected[method];
