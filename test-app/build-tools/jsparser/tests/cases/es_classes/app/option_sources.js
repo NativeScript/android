@@ -158,3 +158,23 @@ helper.extend({ interfaces: helperList });
 var HelperList = NativeClass({ name: "com.example.HelperList", android: { interfaces: helperList } })(class extends android.view.View {
     helperListDraw() { }
 });
+const decoratorList = [android.view.View.OnClickListener];
+class DecoratorHolder {
+}
+Interfaces(decoratorList)(DecoratorHolder);
+DecoratorHolder.prototype.interfaces.length = 0;
+var DecoratorList = NativeClass({ name: "com.example.DecoratorList", android: { interfaces: decoratorList } })(class extends android.view.View {
+    decoratorListDraw() { }
+});
+const ownDecoratedList = [android.view.View.OnClickListener];
+class OwnDecorated extends android.view.View {
+    ownDecoratedDraw() { }
+}
+Interfaces(ownDecoratedList)(OwnDecorated);
+NativeClass({ name: "com.example.OwnDecorated" })(OwnDecorated);
+const syntaxDecoratedList = [android.view.View.OnLongClickListener];
+@NativeClass({ name: "com.example.SyntaxDecorated" })
+@Interfaces(syntaxDecoratedList)
+class SyntaxDecorated extends android.view.View {
+    syntaxDecoratedDraw() { }
+}

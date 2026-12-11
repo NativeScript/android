@@ -1838,8 +1838,8 @@ var es5_visitors = (function() {
     /*
      *	Whether every use of a list variable only hands it to an interfaces slot, so nothing can
      *	change the array before the runtime reads it: `const` stops reassignment, not mutation.
-     *	A field or an assignment exposes the list through its owner, so the only one allowed is
-     *	`legacyDeclaration`, the decorated class's own.
+     *	A field, an assignment or @Interfaces exposes the list through its owner, so the only one
+     *	allowed is `legacyDeclaration`, the decorated class's own.
      */
     function _onlyReadAsInterfaces(binding, legacyDeclaration) {
         var declaration = binding.path.parentPath;
@@ -1855,8 +1855,8 @@ var es5_visitors = (function() {
                 (types.isAssignmentExpression(parent, { operator: "=" }) && parent.right === reference.node)) {
                 return reference.node === legacyDeclaration;
             }
-            return types.isCallExpression(parent) && parent.arguments[0] === reference.node && types.isIdentifier(parent.callee) &&
-                !!currentConfig && parent.callee.name === currentConfig.interfacesDecoratorName;
+            return reference.node === legacyDeclaration && types.isCallExpression(parent) && parent.arguments[0] === reference.node &&
+                types.isIdentifier(parent.callee) && !!currentConfig && parent.callee.name === currentConfig.interfacesDecoratorName;
         });
     }
 

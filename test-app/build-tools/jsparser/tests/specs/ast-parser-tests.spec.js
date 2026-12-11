@@ -488,6 +488,8 @@ describe("parser/js_parser tests", function () {
                 deepSharedDraw: ["com.example.DeepShared", "android.view.View.OnClickListener"],
                 ownListDraw: ["com.example.OwnList", "android.view.View.OnClickListener"],
                 ownPrototypeListDraw: ["com.example.OwnPrototypeList", "android.view.View.OnLongClickListener"],
+                ownDecoratedDraw: ["com.example.OwnDecorated", "android.view.View.OnClickListener"],
+                syntaxDecoratedDraw: ["com.example.SyntaxDecorated", "android.view.View.OnLongClickListener"],
             };
             Object.keys(expected).forEach(method => {
                 const found = rowsWithMethod(method);
@@ -517,6 +519,7 @@ describe("parser/js_parser tests", function () {
                 fieldListDraw: ["option_sources.js:126:100", "android.interfaces the static binding generator cannot name (fieldList)"],
                 otherHeldDraw: ["option_sources.js:134:1", "interfaces the static binding generator cannot name (otherHeldList)"],
                 helperListDraw: ["option_sources.js:158:103", "android.interfaces the static binding generator cannot name (helperList)"],
+                decoratorListDraw: ["option_sources.js:166:112", "android.interfaces the static binding generator cannot name (decoratorList)"],
             };
             Object.keys(expected).forEach(method => {
                 const [site, reason] = expected[method];
