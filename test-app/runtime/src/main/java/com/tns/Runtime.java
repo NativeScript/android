@@ -1404,9 +1404,9 @@ public class Runtime {
     @RuntimeCallable
     private long registerConstructedInstance(Object instance, int objectId) {
         makeInstanceStrong(instance, objectId);
-        // A binding whose constructor does not initialize it (a prebuilt Service) is linked to
-        // its JS object only here: without the tag, its onCreate would construct a second one.
-        // A proxy's handler fixed its owner already.
+        // A binding whose constructor does not initialize it (a prebuilt Application) is linked
+        // to its JS object only here: without the tag, a later initInstance would construct a
+        // second one. A proxy's handler fixed its owner already.
         if (!(instance instanceof java.lang.reflect.Proxy)) {
             recordOwningRuntime(instance, getRuntimeId(), objectId);
         }
