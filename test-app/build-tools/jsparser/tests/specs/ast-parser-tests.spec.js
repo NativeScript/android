@@ -397,6 +397,7 @@ describe("parser/js_parser tests", function () {
                 voidAndroidDraw: ["android.view.View", "", "", "", "", "com.example.VoidAndroid", "options_and_members.js", ""],
                 computedAccessorDraw: ["android.view.View", "options_and_members", "103", "38", "", "", "", ""],
                 listenerInitDraw: ["android.view.View.OnClickListener", "", "", "", "", "com.example.ListenerWithInit", "options_and_members.js", ""],
+                selfAppliedDraw: ["android.view.View", "", "", "", "", "com.example.SelfApplied", "options_and_members.js", ""],
                 // Named after the `class` keyword, past the export modifiers.
                 exportedDraw: ["android.view.View", "exported", "2", "8", "ExportedView", "", "", ""],
                 exportedDefaultDraw: ["android.view.View", "exported", "6", "16", "ExportedDefault", "", "", ""],
@@ -413,7 +414,8 @@ describe("parser/js_parser tests", function () {
 
         it("does not prebuild a class whose Java class it cannot tell from the source", function () {
             ["reassignedFirstDraw", "reassignedSecondDraw", "staticOutsideDraw", "digitNameDraw", "keywordNameDraw",
-                "spaceNameDraw", "dollarNameDraw", "mutatedListDraw", "shadowedGlobalThisDraw", "initAccessorDraw"].forEach(method => {
+                "spaceNameDraw", "dollarNameDraw", "mutatedListDraw", "shadowedGlobalThisDraw", "initAccessorDraw",
+                "replacedByCallDraw"].forEach(method => {
                 expect(rowsWithMethod(method).length).withContext(method).toBe(0);
             });
             const expected = {
@@ -426,6 +428,7 @@ describe("parser/js_parser tests", function () {
                 "options_and_members.js:38:69": "a NativeClass name the static binding generator cannot generate a Java class under (com.example.Dollar$Widget)",
                 "options_and_members.js:54:106": "it has android.interfaces the static binding generator cannot name (mutatedList)",
                 "options_and_members.js:99:34": "it has an init() method",
+                "options_and_members.js:112:22": "it is assigned to a variable that holds another value too",
             };
             Object.keys(expected).forEach(site => {
                 expect(warningAt(site).filter(warning => warning.indexOf(expected[site]) > -1).length).withContext(site).toBe(1);

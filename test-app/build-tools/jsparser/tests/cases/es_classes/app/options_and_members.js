@@ -104,3 +104,17 @@ var ComputedAccessor = NativeClass()(class extends android.view.View {
     get [Symbol.toStringTag]() { return "ComputedAccessor"; }
     computedAccessorDraw() { }
 });
+function replaceClass(_) {
+    return class extends android.view.View {
+        replacementDraw() { }
+    };
+}
+let ReplacedByCall = class extends android.view.View {
+    replacedByCallDraw() { }
+};
+ReplacedByCall = replaceClass(ReplacedByCall);
+NativeClass({ name: "com.example.ReplacedByCall" })(ReplacedByCall);
+let SelfApplied = class extends android.view.View {
+    selfAppliedDraw() { }
+};
+SelfApplied = NativeClass({ name: "com.example.SelfApplied" })(SelfApplied);

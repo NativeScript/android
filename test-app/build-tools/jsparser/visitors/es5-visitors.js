@@ -803,13 +803,30 @@ var es5_visitors = (function() {
     }
 
     // Whether a variable holds no class but this one: besides the class, it is only assigned
-    // what a call it is passed to returns, as in `X = __decorate([...], X)`.
+    // what applying decorators to it returns, `X = __decorate([...], X)` or
+    // `X = NativeClass(...)(X)`. Any other call may return another class.
     function _holdsOnlyClass(binding, classNode) {
         function isClass(value) {
             while (types.isParenthesizedExpression(value)) {
                 value = value.expression;
             }
             return value === classNode;
+        }
+        function isBinding(argument, scope) {
+            return types.isIdentifier(argument, { name: binding.identifier.name }) && scope.getBinding(argument.name) === binding;
+        }
+        function decorates(value, scope) {
+            while (types.isParenthesizedExpression(value)) {
+                value = value.expression;
+            }
+            if (!types.isCallExpression(value)) {
+                return false;
+            }
+            var args = value.arguments;
+            if (args.length >= 2 && isBinding(args[args.length - 1], scope) && DECORATE_HELPER.test(_helperName(value.callee) || "")) {
+                return true;
+            }
+            return args.length > 0 && isBinding(args[0], scope) && !!_nativeClassApplication(value.callee, scope, currentConfig);
         }
         var declaration = binding.path;
         var declared = declaration.isClassDeclaration() ? declaration.node === classNode :
@@ -822,10 +839,7 @@ var es5_visitors = (function() {
                 return false;
             }
             var value = getRightExpression(violation.node);
-            return isClass(value) || (types.isCallExpression(value) && value.arguments.some(function (argument) {
-                return types.isIdentifier(argument, { name: binding.identifier.name }) &&
-                    violation.scope.getBinding(argument.name) === binding;
-            }));
+            return isClass(value) || decorates(value, violation.scope);
         });
     }
 
