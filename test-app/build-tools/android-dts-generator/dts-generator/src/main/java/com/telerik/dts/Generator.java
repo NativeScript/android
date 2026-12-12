@@ -1,0 +1,237 @@
+package com.telerik.dts;
+
+import com.telerik.InputParameters;
+import com.telerik.Main;
+
+import org.apache.bcel.classfile.JavaClass;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.URL;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Enumeration;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
+import java.util.zip.ZipInputStream;
+
+/**
+ * Created by plamen5kov on 6/17/16.
+ */
+public class Generator {
+
+    private static File inputGenericsFile;
+    private FileHelper fileHelper;
+    private DtsApi dtsApi;
+    private boolean allGenericImplements;
+    private boolean skipDeclarations;
+    private boolean classMode;
+    private String outFileName;
+    private String declarationsFileName;
+    private boolean nsNativeModules;
+
+    public void start(InputParameters inputParameters) throws Exception {
+        Generator.inputGenericsFile = inputParameters.getInputGenerics();
+        this.allGenericImplements = inputParameters.isAllGenericImplementsEnabled();
+        this.skipDeclarations = inputParameters.getSkipDeclarations();
+        this.classMode = inputParameters.getClassMode();
+        this.fileHelper = new FileHelper(inputParameters.getOutputDir());
+        this.dtsApi = new DtsApi(allGenericImplements, inputParameters);
+        this.outFileName = FileHelper.DEFAULT_DTS_FILE_NAME;
+        this.declarationsFileName = FileHelper.DEFAULT_DECLARATIONS_FILE_NAME;
+        this.nsNativeModules = inputParameters.getNsNativeModules();
+
+        loadJavaClasses(inputParameters.getInputJars());
+        loadSuperClasses(inputParameters.getSuperJars());
+        ClassRepo.sortCachedProviders();
+
+        if (nsNativeModules) {
+            generateModules();
+        } else {
+            generateDts();
+        }
+    }
+
+    private static void loadGenerics() throws Exception {
+        if(inputGenericsFile == null) {
+            InputStream stream = Main.class.getClassLoader().getResourceAsStream("generics.txt");
+            DtsApi.loadGenericsFromStream(stream);
+        }
+        if(inputGenericsFile != null){
+            DtsApi.loadGenerics(inputGenericsFile);
+        }
+        DtsApi.loadGenericsFromClasses(ClassRepo.superClasses());
+    }
+
+    private void generateModules() throws Exception {
+        loadGenerics();
+
+        while (ClassRepo.hasNext()) {
+            this.dtsApi.generateDtsContent(ClassRepo.getNextClassGroup());
+        }
+
+        Map<String, StringBuilder2> bodies = this.dtsApi.getPackageBodies();
+        Set<String> packages = new TreeSet<>(bodies.keySet());
+        Set<String> knownPackages = ClassRepo.knownPackages();
+        knownPackages.addAll(packages);
+
+        for (String pkg : packages) {
+            String body = DtsApi.replaceGenericsInText(bodies.get(pkg).toString());
+            this.fileHelper.writeToFile(NsNativeModules.moduleFile(pkg, body, knownPackages, packages, !this.skipDeclarations),
+                    NsNativeModules.moduleFileName(pkg), false);
+
+            List<NsNativeModules.Declaration> declarations = this.dtsApi.getPackageDeclarations().get(pkg);
+            this.fileHelper.writeToFile(NsNativeModules.globalFile(pkg, declarations, knownPackages),
+                    NsNativeModules.globalFileName(pkg), false);
+        }
+
+        String serializedGenerics = DtsApi.serializeGenerics();
+        this.fileHelper.writeToFile(NsNativeModules.indexFile(packages, serializedGenerics), "index.d.ts", false);
+        this.fileHelper.writeToFile(NsNativeModules.globalsFile(packages), "globals.d.ts", false);
+
+        if (!this.skipDeclarations) {
+            writeDeclarations();
+        }
+    }
+
+    private void generateDts() throws Exception {
+        loadGenerics();
+
+        // Generated overloads and namespace merges trip lint rules no one can act on in this file.
+        this.fileHelper.writeToFile("/* eslint-disable */\n", this.outFileName, false);
+        if(!this.skipDeclarations) {
+            this.fileHelper.writeToFile(String.format("/// <reference path=\"%s\"/>\n", this.declarationsFileName), this.outFileName, true);
+        }
+
+        while (ClassRepo.hasNext()) {
+            List<JavaClass> classFiles = ClassRepo.getNextClassGroup();
+            String generatedContent = this.dtsApi.generateDtsContent(classFiles);
+            if (generatedContent.length() > 0) {
+                this.fileHelper.writeToFile(generatedContent, this.outFileName, true);
+            }
+        }
+
+        String content = this.fileHelper.readFileContent(this.outFileName);
+        if(content != null) {
+            String replacedContent = DtsApi.replaceGenericsInText(content);
+            if(!content.equals(replacedContent)) {
+                this.fileHelper.writeToFile(replacedContent, this.outFileName, false);
+            }
+
+            String serializedGenerics = DtsApi.serializeGenerics();
+            if(!serializedGenerics.equals("")) {
+                this.fileHelper.writeToFile(serializedGenerics, this.outFileName, true);
+            }
+        }
+
+        if(!this.skipDeclarations) {
+            this.writeDeclarations();
+        }
+    }
+
+    private void writeDeclarations() {
+        // Every output writes its own copy, and a program can include several (the platform's and each
+        // library's), so these merge with each other and, for ns:native modules, with the runtime's
+        // full ns:interop typings. An index signature declared twice does not merge; one inherited
+        // from Record does.
+        String[] declarations;
+        if (nsNativeModules) {
+            // A string-keyed optional brand keeps each options type weak, so an ordinary argument does
+            // not match it, and unlike a unique symbol it can be declared in every copy of this file.
+            String optionsDeclaration = "declare module \"ns:interop\" {\n"
+                    + "\t/** The options a native subclass passes on to super() of a class with a no-argument constructor. The runtime's ns:interop typings add its keys. */\n"
+                    + "\tinterface ClassOptions { readonly \"ns:interop.ClassOptions\"?: never }\n"
+                    + "\t/** The options a native subclass passes on to super() of a class without a no-argument constructor: only the ones Java passes when it creates the instance. The runtime's ns:interop typings add its keys. */\n"
+                    + "\tinterface NativeOptions { readonly \"ns:interop.NativeOptions\"?: never }\n"
+                    + "}\n";
+            // A heritage clause cannot name an import type, so the deprecated alias is declared from
+            // inside the module, and it merges with the `class` and `interface` forms earlier
+            // generators wrote.
+            String arrayDeclaration = "declare module \"ns:interop/android\" {\n"
+                    + "\t/** A Java array: `ns:interop/android`'s `newJavaArray` creates one, and Java methods take and return them. */\n"
+                    + "\tinterface JavaArray<T> extends Record<number, T> { length: number; }\n"
+                    + "\tglobal {\n"
+                    + "\t\tnamespace androidNative {\n"
+                    + "\t\t\t/** @deprecated Use `JavaArray` from `ns:interop/android`. */\n"
+                    + "\t\t\tinterface Array<T> extends JavaArray<T> {}\n"
+                    + "\t\t}\n"
+                    + "\t}\n"
+                    + "}\n";
+            declarations = new String[] { optionsDeclaration, arrayDeclaration };
+        } else {
+            declarations = new String[] { "declare namespace androidNative {\tinterface Array<T> extends Record<number, T> { length: number; } }\n" };
+        }
+
+        for (String declaration : declarations) {
+            String existingContent = this.fileHelper.readFileContent(this.declarationsFileName);
+            if (existingContent == null || !existingContent.contains(declaration)) {
+                this.fileHelper.writeToFile(declaration, this.declarationsFileName, true);
+            }
+        }
+    }
+
+    private void loadJavaClasses(List<File> jars) throws IOException {
+        for (File file : jars) {
+            if (file.exists()) {
+                if (file.isFile() && file.getName().endsWith(".aar")) {
+                    try {
+                        ZipFile zipFile = new ZipFile(file);
+
+                        Enumeration<? extends ZipEntry> entries = zipFile.entries();
+                        while(entries.hasMoreElements()){
+                            ZipEntry entry = entries.nextElement();
+                            if (entry.getName().equals("classes.jar")) {
+                                JarFile jar = JarFile.readJarInputStream(file.getAbsolutePath(), zipFile.getInputStream(entry));
+                                ClassRepo.cacheJarFile(jar);
+                                break;
+                            }
+                        }
+                    } catch (Exception e) {
+                        e.printStackTrace();
+                    }
+                }
+                if (file.isFile() && file.getName().endsWith(".jar")) {
+                    JarFile jar = JarFile.readJar(file.getAbsolutePath());
+                    ClassRepo.cacheJarFile(jar);
+                } else if (file.isDirectory()) {
+                    if(this.classMode) {
+                        ClassDirectrory dir = ClassDirectrory.readDirectory(file.getAbsolutePath());
+                        ClassRepo.cacheJarFile(dir);
+                    } else {
+                        loadJavaClasses(Arrays.asList(file.listFiles()));
+                    }
+                }
+            } else {
+                throw new IOException(String.format("File %s does not exist", file.getName()));
+            }
+        }
+    }
+
+    private void loadSuperClasses(List<File> jars) throws IOException {
+        for (File file : jars) {
+            if (file.exists()) {
+                if (file.isFile() && file.getName().endsWith(".jar")) {
+                    JarFile jar = JarFile.readJar(file.getAbsolutePath());
+                    ClassRepo.cacheSuperJarFile(jar);
+                } else if (file.isDirectory()) {
+                    if(this.classMode) {
+                        ClassDirectrory dir = ClassDirectrory.readDirectory(file.getAbsolutePath());
+                        ClassRepo.cacheSuperJarFile(dir);
+                    } else {
+                        loadSuperClasses(Arrays.asList(file.listFiles()));
+                    }
+                }
+            } else {
+                throw new IOException(String.format("File %s does not exist", file.getName()));
+            }
+        }
+    }
+}
