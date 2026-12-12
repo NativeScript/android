@@ -13,6 +13,7 @@
 #include "Timers.h"
 #include "EventLoop.h"
 #include "AdmissionGate.h"
+#include "HeapGrowth.h"
 #include "ns/IsolateStateBag.h"
 #include "ns/LoaderConfig.h"
 #include <atomic>
@@ -173,6 +174,8 @@ class Runtime {
             bool appSchemeOrigins;
             // LoaderConfig::appRootAliases.
             std::vector<std::pair<std::string, std::string>> appRootAliases;
+            // Applied to the main runtime only.
+            tns::heap_growth::Settings heapGrowth;
         };
 
         static void Init(JNIEnv* _env, jobject obj, int runtimeId, jstring filesPath, jstring nativeLibsDir, jboolean verboseLoggingEnabled, jboolean isDebuggable, jstring packageName, const StartupOptions& options, int maxLogcatObjectSize,
@@ -465,6 +468,7 @@ class Runtime {
 
         UncaughtErrorPolicy m_uncaughtErrorPolicy = UncaughtErrorPolicy::Report;
         bool m_discardUncaughtJsExceptions = false;
+        tns::heap_growth::Settings m_heapGrowth;
         int m_javaCallDepth = 0;
 
         int64_t m_lastUsedMemory;

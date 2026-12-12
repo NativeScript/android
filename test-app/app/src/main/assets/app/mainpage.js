@@ -164,6 +164,7 @@ require('./tests/testFileModuleLoad');
 // Node-API addon surface
 require('./tests/NapiTests');
 require('./tests/NapiCoverageTests');
+require('./tests/testHeapGrowth');
 require("./tests/testConcurrentAccess");
 require("./tests/testNativeESClasses");
 // Checks the runtime generation report, so it goes after every spec that implements an interface

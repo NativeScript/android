@@ -196,8 +196,8 @@ else ()
     set(DEBUG_TOOL_SOURCES)
 endif ()
 
-# The Node-API test addons back the NapiTests/NapiCoverageTests specs of the
-# test app. Local Debug builds only — exactly the variant runtests installs —
+# The Node-API test addons back the NapiTests/NapiCoverageTests/testHeapGrowth
+# specs of the test app. Local Debug builds only — exactly the variant runtests installs —
 # so no published .aar ever carries them.
 if (CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT OPTIMIZED_BUILD AND NOT OPTIMIZED_WITH_INSPECTOR_BUILD)
     set(
@@ -205,6 +205,7 @@ if (CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT OPTIMIZED_BUILD AND NOT OPTIMIZED_
 
         src/main/cpp/napi/tests/NapiTestModule.cpp
         src/main/cpp/napi/tests/NapiCoverageModule.cpp
+        src/main/cpp/napi/tests/HeapGrowthTestModule.cpp
     )
 else ()
     set(NAPI_TEST_SOURCES)
@@ -245,6 +246,7 @@ add_library(
         src/main/cpp/FrameCallbacks.cpp
         src/main/cpp/FieldAccessor.cpp
         src/main/cpp/File.cpp
+        src/main/cpp/HeapGrowth.cpp
         src/main/cpp/Interop.cpp
         src/main/cpp/IsolateTracked.cpp
         src/main/cpp/JEnv.cpp

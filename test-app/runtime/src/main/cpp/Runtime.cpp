@@ -244,6 +244,7 @@ void Runtime::Init(JNIEnv* env, jstring filesPath, jstring nativeLibDir,
   InitLoaderConfig(filesRoot + "/app", options.codeCacheDir, options.enforceImportAttributes,
                    options.appSchemeOrigins, options.appRootAliases);
   m_discardUncaughtJsExceptions = options.discardUncaughtJsExceptions;
+  m_heapGrowth = options.heapGrowth;
   // AppConfig validates and warns about unknown values; anything that is not
   // "throw" behaves as the default.
   m_uncaughtErrorPolicy = options.uncaughtErrorPolicy == "throw"
@@ -936,6 +937,11 @@ Isolate* Runtime::PrepareV8Runtime(const string& filesPath,
   if (setup.nearHeapLimitCallback != nullptr) {
     isolate->AddNearHeapLimitCallback(setup.nearHeapLimitCallback,
                                       setup.nearHeapLimitData);
+  }
+  // Workers keep their own callback: V8 runs only the most recently added one,
+  // and a worker's ends the worker instead of growing it.
+  if (m_isMainThread) {
+    tns::heap_growth::Install(isolate, m_heapGrowth);
   }
 
   // Sets a structure with v8 String constants on the isolate object at slot 1
