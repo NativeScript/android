@@ -502,6 +502,7 @@ MetadataNode::ESClassData* MetadataNode::RegisterESClass(Isolate* isolate, Local
         classData.dispatchOverrides = ext->dispatchOverrides;
         classData.isESClass = true;
         cache->ExtendedCtorFuncCache.emplace(fullExtendedName, classData);
+        PublishESClassAsPackageMember(isolate, fullExtendedName, ctor);
     } else if (!isInterface) {
         cache->SharedExtendedClasses.emplace(fullExtendedName, false);
     }
@@ -517,6 +518,7 @@ MetadataNode::ESClassData* MetadataNode::RegisterESClass(Isolate* isolate, Local
             requestedData.dispatchOverrides = ext->dispatchOverrides;
             requestedData.isESClass = true;
             cache->ExtendedCtorFuncCache.emplace(requestedName, requestedData);
+            PublishESClassAsPackageMember(isolate, requestedName, ctor);
         }
     }
 
@@ -837,11 +839,15 @@ void MetadataNode::ESRegisterInstanceCallback(const FunctionCallbackInfo<Value>&
 
 bool MetadataNode::IsESClassForJava(Isolate* isolate, const string& jniName) {
     auto cache = GetMetadataNodeCache(isolate);
+    // Every JS `new` of a Java class asks: free until the app marks an ES class.
+    if (cache->ESClasses == nullptr) {
+        return false;
+    }
     auto found = cache->ExtendedCtorFuncCache.find(jniName);
     if (found != cache->ExtendedCtorFuncCache.end()) {
         return found->second.isESClass;
     }
-    return cache->ESClasses && cache->ESClasses->namedClasses.count(jniName) > 0;
+    return cache->ESClasses->namedClasses.count(jniName) > 0;
 }
 
 bool MetadataNode::TryConstructESInstanceFromJava(Isolate* isolate, JNIEnv* env, const string& jniName,
@@ -849,6 +855,9 @@ bool MetadataNode::TryConstructESInstanceFromJava(Isolate* isolate, JNIEnv* env,
                                                   const JavaCallArgs& constructorArgs) {
     auto context = isolate->GetCurrentContext();
     auto state = GetESClassState(isolate);
+    auto objectManager = Runtime::GetObjectManager(isolate);
+    // From before a lazy class registers, which runs its static getters.
+    ObjectManager::NativeConstructionScope constructing(objectManager, javaObjectID);
     auto cacheData = GetCachedExtendedClassData(isolate, jniName);
     if (cacheData.node == nullptr) {
         auto named = state->namedClasses.find(jniName);
@@ -898,9 +907,39 @@ bool MetadataNode::TryConstructESInstanceFromJava(Isolate* isolate, JNIEnv* env,
     Local<Object> instance;
     bool constructed = ctor->NewInstance(context, 1, &argument).ToLocal(&instance);
     state->pending.pop_back();
+    constructing.End();
+
+    // Linked before the error is reported, so a listener that reaches the instance gets it.
+    Local<Object> unconstructed;
+    if (!pending.consumed) {
+        // The constructor threw before super(), or never reached it: the instance still
+        // takes the class's methods, so Java's calls into it are not lost.
+        __android_log_print(ANDROID_LOG_ERROR, "JS",
+                            "The constructor of %s did not complete for an instance Java created; its "
+                            "methods are bound without it.",
+                            DottedName(jniName).c_str());
+        const Persistent<ObjectTemplate>* instanceTemplate = nullptr;
+        DispatchOverrides* dispatchOverrides = nullptr;
+        unconstructed = CreateExtendedJSWrapper(isolate, objectManager, jniName, &instanceTemplate, &dispatchOverrides);
+        if (unconstructed.IsEmpty()) {
+            throw NativeScriptException("Failed to create JavaScript extend wrapper for class '" + jniName + "'");
+        }
+        V8SetPrivateValue(isolate, unconstructed, V8StringConstants::GetImplementationObjectPrivate(isolate),
+                          Local<Object>::New(isolate, *data->ext->implementationObject));
+        objectManager->Link(unconstructed, javaObjectID, clazz, ObjectManager::LinkKind::kExtended,
+                            instanceTemplate, dispatchOverrides);
+    }
+    // An error that reaches Java leaves nothing linked, as when no JS ran: Java's
+    // initInstance then constructs the instance again rather than find it initialized.
+    auto releaseUnconstructed = [&]() {
+        if (!unconstructed.IsEmpty()) {
+            objectManager->ReleaseLink(unconstructed);
+        }
+    };
 
     if (!constructed && tc.HasCaught()) {
         if (!NativeScriptException::ContainUncaughtCallbackException(isolate, tc)) {
+            releaseUnconstructed();
             throw NativeScriptException(tc, "The constructor of " + DottedName(jniName) +
                                             " failed for an instance Java created");
         }
@@ -911,28 +950,9 @@ bool MetadataNode::TryConstructESInstanceFromJava(Isolate* isolate, JNIEnv* env,
         TryCatch reportTc(isolate);
         isolate->ThrowException(Exception::Error(V8String(isolate, message)));
         if (!NativeScriptException::ContainUncaughtCallbackException(isolate, reportTc)) {
+            releaseUnconstructed();
             throw NativeScriptException(reportTc, message);
         }
-    }
-
-    if (!pending.consumed) {
-        // The constructor threw before super(), or never reached it: the instance still
-        // takes the class's methods, so Java's calls into it are not lost.
-        __android_log_print(ANDROID_LOG_ERROR, "JS",
-                            "The constructor of %s did not complete for an instance Java created; its "
-                            "methods are bound without it.",
-                            DottedName(jniName).c_str());
-        const Persistent<ObjectTemplate>* instanceTemplate = nullptr;
-        DispatchOverrides* dispatchOverrides = nullptr;
-        auto objectManager = Runtime::GetObjectManager(isolate);
-        auto wrapper = CreateExtendedJSWrapper(isolate, objectManager, jniName, &instanceTemplate, &dispatchOverrides);
-        if (wrapper.IsEmpty()) {
-            throw NativeScriptException("Failed to create JavaScript extend wrapper for class '" + jniName + "'");
-        }
-        V8SetPrivateValue(isolate, wrapper, V8StringConstants::GetImplementationObjectPrivate(isolate),
-                          Local<Object>::New(isolate, *data->ext->implementationObject));
-        objectManager->Link(wrapper, javaObjectID, clazz, ObjectManager::LinkKind::kExtended, instanceTemplate,
-                            dispatchOverrides);
     }
 
     return true;

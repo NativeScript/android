@@ -1404,6 +1404,12 @@ public class Runtime {
     @RuntimeCallable
     private long registerConstructedInstance(Object instance, int objectId) {
         makeInstanceStrong(instance, objectId);
+        // A binding whose constructor does not initialize it (a prebuilt Application) is linked
+        // to its JS object only here: without the tag, a later initInstance would construct a
+        // second one. A proxy's handler fixed its owner already.
+        if (!(instance instanceof java.lang.reflect.Proxy)) {
+            recordOwningRuntime(instance, getRuntimeId(), objectId);
+        }
         return getUsedMemory();
     }
 
@@ -1613,14 +1619,26 @@ public class Runtime {
                         + " outlived the runtime that created it (id=" + owningRuntimeId + ")");
             }
         } else {
-            // No owner recorded yet: the instance is still being constructed and
-            // registered (a generated method invoked from the superclass
-            // constructor, or re-entered while initInstance runs), so only the
-            // constructing thread's runtime can hold it.
+            // No owner recorded yet: only the constructing thread's runtime can hold it.
             runtime = Runtime.getCurrentRuntime();
 
             if (runtime == null) {
                 throw new NativeScriptException("Cannot find runtime for " + describeInstance(javaObject));
+            }
+
+            // Unknown to this runtime: a binding still in its superclass constructor, or a
+            // prebuilt Service before its onCreate, initialized here without the constructor
+            // that ran. One registered without a tag (a plain wrapper JS made of it) already has
+            // a JS object and must not get a second.
+            if (javaObject instanceof NativeScriptRuntimeBound) {
+                objectIdHint = runtime.objectTable.findId(javaObject);
+                if (objectIdHint == ObjectTable.NO_ID) {
+                    initInstance(javaObject);
+                    NativeScriptRuntimeBound bound = (NativeScriptRuntimeBound) javaObject;
+                    if (bound.getRuntimeTag__ns() == runtimeTagOf(runtime.getRuntimeId())) {
+                        objectIdHint = bound.getObjectId__ns();
+                    }
+                }
             }
         }
 

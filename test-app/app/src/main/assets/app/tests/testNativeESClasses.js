@@ -488,6 +488,121 @@ describe("NativeClass ES classes", function () {
             done();
         }));
 
+        it("constructs a prebuilt Service at an override called before onCreate, and not again in onCreate", function () {
+            var log = [];
+            var nativeInit;
+            var Attached = NativeClass({ name: "com.tns.tests.esclasses.AttachedService" })(class extends android.app.Service {
+                constructor(options) {
+                    super(options);
+                    nativeInit = options && options[NATIVE];
+                    log.push("ctor");
+                }
+                attachBaseContext(base) {
+                    super.attachBaseContext(base);
+                    log.push("attachBaseContext");
+                }
+                onCreate() {
+                    super.onCreate();
+                    log.push("onCreate");
+                }
+                onBind() {
+                    return null;
+                }
+            });
+            var service = com.tns.tests.JavaCreated.newServiceAttachedBeforeOnCreate(Attached.class);
+            expect(log).toEqual(["ctor", "attachBaseContext", "onCreate"]);
+            expect(nativeInit.signature).toBeNull();
+            expect(nativeInit.args).toEqual([]);
+            expect(service instanceof Attached).toBe(true);
+            expect(service.getBaseContext()).not.toBeNull();
+        });
+
+        it("does not construct a prebuilt Service JS created again when Java calls its overrides", function () {
+            var runs = 0;
+            var binds = 0;
+            var FromJs = NativeClass({ name: "com.tns.tests.esclasses.JsCreatedService" })(class extends android.app.Service {
+                constructor(options) {
+                    super(options);
+                    runs++;
+                }
+                onBind() {
+                    binds++;
+                    return null;
+                }
+            });
+            var service = new FromJs();
+            android.app.Service.class.getMethod("onBind", [android.content.Intent.class]).invoke(service, [null]);
+            expect(runs).toBe(1);
+            expect(binds).toBe(1);
+        });
+
+        it("runs the constructor once for a prebuilt Service JS created, when Android then calls its onCreate", function () {
+            var runs = 0;
+            var bound;
+            var Created = NativeClass({ name: "com.tns.tests.esclasses.JsCreatedServiceOnCreate" })(class extends android.app.Service {
+                constructor(options) {
+                    super(options);
+                    runs++;
+                }
+                onBind() {
+                    bound = this;
+                    return null;
+                }
+            });
+            var service = new Created();
+            android.app.Service.class.getMethod("onCreate", []).invoke(service, []);
+            android.app.Service.class.getMethod("onBind", [android.content.Intent.class]).invoke(service, [null]);
+            expect(runs).toBe(1);
+            expect(bound).toBe(service);
+        });
+
+        it("runs a prebuilt Service's constructor when Java creates it, with its constructor, and not again in onCreate", function () {
+            var natives = [];
+            var Created = NativeClass({ name: "com.tns.tests.esclasses.JavaCreatedService" })(class extends android.app.Service {
+                constructor(...args) {
+                    super(...args);
+                    natives.push(args[0] && args[0][NATIVE]);
+                    this.prop = "set";
+                }
+                onBind() {
+                    return this.prop;
+                }
+            });
+            var service = com.tns.tests.JavaCreated.newInstance(Created.class);
+            expect(natives.length).toBe(1);
+            expect(natives[0].signature).toBe("()V");
+            expect(natives[0].args).toEqual([]);
+
+            android.app.Service.class.getMethod("onCreate", []).invoke(service, []);
+            expect(natives.length).toBe(1);
+            expect(service instanceof Created).toBe(true);
+            expect(service.prop).toBe("set");
+        });
+
+        it("runs a prebuilt Service's constructor once when JS constructs it by its Java name", function () {
+            var natives = [];
+            var bound;
+            var ByName = NativeClass({ name: "com.tns.tests.esclasses.ServiceByJavaName" })(class extends android.app.Service {
+                constructor(...args) {
+                    super(...args);
+                    natives.push(args[0] && args[0][NATIVE]);
+                    this.prop = "set";
+                }
+                onBind() {
+                    bound = this;
+                    return null;
+                }
+            });
+            var service = new com.tns.tests.esclasses.ServiceByJavaName();
+            android.app.Service.class.getMethod("onCreate", []).invoke(service, []);
+            android.app.Service.class.getMethod("onBind", [android.content.Intent.class]).invoke(service, [null]);
+            expect(natives.length).toBe(1);
+            expect(natives[0].signature).toBe("()V");
+            expect(service instanceof ByName).toBe(true);
+            expect(service.prop).toBe("set");
+            expect(bound).toBe(service);
+        });
+
         it("gives classes with the same members their own Java classes", function () {
             var First = NativeClass()(class extends java.util.ArrayList {
                 constructor(options) {
@@ -1069,23 +1184,225 @@ describe("NativeClass ES classes", function () {
             expect(fromJs.field).toBe("set");
         });
 
-        it("cannot construct a prebuilt class whose Java base constructor calls an override", function () {
-            var afterSuper = 0;
-            var hooks = 0;
+        it("runs a prebuilt class's constructor at the base constructor's first call into an override", function () {
+            var log = [];
+            var nativeInit;
             var PrebuiltEarly = NativeClass({ name: "com.tns.tests.esclasses.PrebuiltEarlyOverride" })(
                 class extends com.tns.tests.EarlyOverrideBase {
                     constructor(options) {
                         super(options);
-                        afterSuper++;
+                        nativeInit = options && options[NATIVE];
+                        log.push("ctor:" + this.field);
                     }
                     hook() {
-                        hooks++;
+                        log.push("hook:" + this.field);
                     }
                 });
-            expect(messageOf(function () { PrebuiltEarly.class.newInstance(); })).toContain("Cannot find object id");
-            expect(messageOf(function () { new PrebuiltEarly(); })).toContain("Cannot find object id");
-            expect(afterSuper).toBe(0);
-            expect(hooks).toBe(0);
+
+            var fromJava = PrebuiltEarly.class.newInstance();
+            expect(log).toEqual(["ctor:null", "hook:null"]);
+            expect(fromJava.field).toBe("set");
+            expect(fromJava instanceof PrebuiltEarly).toBe(true);
+            expect(nativeInit.signature).toBeNull();
+            expect(nativeInit.args).toEqual([]);
+
+            log.length = 0;
+            var fromJs = new PrebuiltEarly();
+            expect(log).toEqual(["hook:null", "ctor:set"]);
+            expect(fromJs.field).toBe("set");
+        });
+
+        it("runs a prebuilt extend's override that its Java base constructor calls, before init", function () {
+            var log = [];
+            var Legacy = com.tns.tests.EarlyOverrideBase.extend("com.tns.tests.esclasses.PrebuiltEarlyExtend", {
+                init: function () {
+                    log.push("init:" + this.field);
+                },
+                hook: function () {
+                    log.push("hook:" + this.field);
+                }
+            });
+
+            var fromJava = Legacy.class.newInstance();
+            expect(log).toEqual(["hook:null", "init:set"]);
+            expect(fromJava.field).toBe("set");
+
+            log.length = 0;
+            var fromJs = new Legacy();
+            expect(log).toEqual(["hook:null", "init:set"]);
+            expect(fromJs.field).toBe("set");
+        });
+
+        describe("constructed through any path", function () {
+            function expectConstructedOnce(instance, Class, natives) {
+                expect(natives.length).toBe(1);
+                expect(instance instanceof Class).toBe(true);
+                expect(instance.prop).toBe("set");
+                expect(String(com.tns.tests.ArgsConstructedBase.describeFromJava(instance))).toBe("js:set:a:2");
+            }
+
+            it("by new on the class", function () {
+                var natives = [];
+                var ByNew = NativeClass({ name: "com.tns.tests.esclasses.ArgsByNew" })(class extends com.tns.tests.ArgsConstructedBase {
+                    constructor(...args) {
+                        super(...args);
+                        natives.push(args[0] && args[0][NATIVE]);
+                        this.prop = "set";
+                    }
+                    describe() {
+                        return "js:" + this.prop + ":" + this.label + ":" + this.count;
+                    }
+                });
+                var instance = new ByNew("a", 2);
+                expectConstructedOnce(instance, ByNew, natives);
+                expect(natives[0]).toBeUndefined();
+            });
+
+            it("by Java", function () {
+                var natives = [];
+                var ByJava = NativeClass({ name: "com.tns.tests.esclasses.ArgsByJava" })(class extends com.tns.tests.ArgsConstructedBase {
+                    constructor(...args) {
+                        super(...args);
+                        natives.push(args[0] && args[0][NATIVE]);
+                        this.prop = "set";
+                    }
+                    describe() {
+                        return "js:" + this.prop + ":" + this.label + ":" + this.count;
+                    }
+                });
+                var instance = com.tns.tests.ArgsConstructedBase.create(ByJava.class, "a", 2);
+                expectConstructedOnce(instance, ByJava, natives);
+                expect(natives[0].signature).toBe("(Ljava/lang/String;I)V");
+                expect(natives[0].args).toEqual(["a", 2]);
+            });
+
+            it("by new on its Java name, with the Java constructor JS picked", function () {
+                var natives = [];
+                var ByName = NativeClass({ name: "com.tns.tests.esclasses.ArgsByJavaName" })(class extends com.tns.tests.ArgsConstructedBase {
+                    constructor(...args) {
+                        super(...args);
+                        natives.push(args[0] && args[0][NATIVE]);
+                        this.prop = "set";
+                    }
+                    describe() {
+                        return "js:" + this.prop + ":" + this.label + ":" + this.count;
+                    }
+                });
+                var first = new com.tns.tests.esclasses.ArgsByJavaName("a", 2);
+                expectConstructedOnce(first, ByName, natives);
+                expect(natives[0].signature).toBe("(Ljava/lang/String;I)V");
+                expect(natives[0].args).toEqual(["a", 2]);
+
+                // Registered by the first construction, the Java name is the class itself.
+                expect(com.tns.tests.esclasses.ArgsByJavaName).toBe(ByName);
+                natives.length = 0;
+                var second = new com.tns.tests.esclasses.ArgsByJavaName("a", 2);
+                expectConstructedOnce(second, ByName, natives);
+                expect(natives[0]).toBeUndefined();
+                expect(second).not.toBe(first);
+            });
+
+            it("by new on its Java name for an Application, with the values its Java constructor received", function () {
+                var natives = [];
+                // Read before the class registers: the Java class, not the class itself.
+                var ByJavaName = com.tns.tests.esclasses.DoubleArgApplication;
+                var DoubleArgApplication = NativeClass({ name: "com.tns.tests.esclasses.DoubleArgApplication" })(class extends com.tns.tests.CallbackApplication {
+                    constructor(...args) {
+                        super(...args);
+                        natives.push(args[0] && args[0][NATIVE]);
+                    }
+                });
+                DoubleArgApplication.class;
+                var instance = new ByJavaName(0.1);
+                expect(instance instanceof DoubleArgApplication).toBe(true);
+                expect(natives.length).toBe(1);
+                expect(natives[0].signature).toBe("(D)V");
+                expect(natives[0].args).toEqual([0.1]);
+            });
+
+            it("by new on its Java name for an Application, inside the construction of another instance of its class", function () {
+                var log = [];
+                var inner = null;
+                // Read before the class registers: the Java class, not the class itself.
+                var ByJavaName = com.tns.tests.esclasses.NestedApplication;
+                var NestedApplication = NativeClass({ name: "com.tns.tests.esclasses.NestedApplication" })(class extends com.tns.tests.CallbackApplication {
+                    constructor(...args) {
+                        super(...args);
+                        var native = args[0] && args[0][NATIVE];
+                        log.push(native ? native.signature + ":" + JSON.stringify(native.args) : "js");
+                        this.prop = "set";
+                    }
+                    constructed() {
+                        inner = new ByJavaName(false);
+                    }
+                });
+                var outer = new NestedApplication(true);
+                expect(log).toEqual(["(Z)V:[false]", "js"]);
+                expect(inner).not.toBe(outer);
+                expect(inner instanceof NestedApplication).toBe(true);
+                expect(outer instanceof NestedApplication).toBe(true);
+                expect(inner.prop).toBe("set");
+                expect(outer.prop).toBe("set");
+            });
+
+            it("as the class its Java name names, for a nested path", function () {
+                var nsNative = require("ns:native");
+                var inner = {};
+                var Outer = NativeClass({ name: "com.tns.tests.nested.PathOuter" })(class extends java.lang.Object {
+                    static Inner = inner;
+                });
+                Outer.class;
+                expect(com.tns.tests.nested.PathOuter).toBe(Outer);
+                expect(nsNative.resolve("ns:native/android/com.tns.tests.nested/PathOuter.Inner")).toBe(inner);
+            });
+
+            it("as the class its Java name names, once registered", function () {
+                var Named = NativeClass({ name: "com.tns.tests.esclasses.PackageMemberNamed" })(class extends com.tns.tests.ArgsConstructedBase {});
+                Named.class;
+                expect(com.tns.tests.esclasses.PackageMemberNamed).toBe(Named);
+            });
+
+            it("as the class its Java name names, when its package is first read after it registered", function () {
+                var Unread = NativeClass({ name: "com.tns.tests.esclasses.unread.PackageMemberUnread" })(class extends java.lang.Object {});
+                Unread.class;
+                expect(com.tns.tests.esclasses.unread.PackageMemberUnread).toBe(Unread);
+            });
+
+            it("as the class its Java name names, once a lazy class registers, for instances Java hands back", function () {
+                var runs = 0;
+                var Lazy = NativeClass({ name: "com.tns.tests.esclasses.PackageMemberLazy" })(class extends java.lang.Object {
+                    constructor(...args) {
+                        super(...args);
+                        runs++;
+                        this.prop = "set";
+                    }
+                });
+                var before = com.tns.tests.esclasses.PackageMemberLazy;
+                expect(before).not.toBe(Lazy);
+
+                var javaClass = java.lang.Class.forName("com.tns.tests.esclasses.PackageMemberLazy", true, com.tns.Runtime.class.getClassLoader());
+                var fromJava = javaClass.newInstance();
+                expect(runs).toBe(1);
+                expect(com.tns.tests.esclasses.PackageMemberLazy).toBe(Lazy);
+                expect(fromJava instanceof com.tns.tests.esclasses.PackageMemberLazy).toBe(true);
+
+                var list = new java.util.ArrayList();
+                list.add(fromJava);
+                list.add(new java.lang.Object());
+                var compared = [];
+                java.util.Collections.sort(list, new java.util.Comparator({
+                    compare: function (a, b) {
+                        compared.push(a instanceof Lazy ? a : b);
+                        return 0;
+                    }
+                }));
+                expect(compared.length).toBeGreaterThan(0);
+                expect(compared[0]).toBe(fromJava);
+                expect(compared[0] instanceof com.tns.tests.esclasses.PackageMemberLazy).toBe(true);
+                expect(list.get(list.indexOf(fromJava))).toBe(fromJava);
+                expect(fromJava.prop).toBe("set");
+                expect(runs).toBe(1);
+            });
         });
 
         it("registers a named class on the first instance Java creates, before JS uses it", function () {
@@ -1135,6 +1452,96 @@ describe("NativeClass ES classes", function () {
                 expect(created.size()).toBe(0);
                 done();
             })();
+        }));
+
+        it("throws a TypeError for JS that reaches an instance Java creates before its constructor calls super()", function () {
+            var Base = com.tns.tests.SelfPublishingBase;
+            Base.last = null;
+            var caught = [];
+            function readLast(where) {
+                try {
+                    Base.last;
+                } catch (e) {
+                    caught.push(where + ": " + (e instanceof TypeError) + " " + e.message);
+                }
+            }
+            var Early = NativeClass({ name: "com.tns.tests.esclasses.EarlyRead" })(class extends com.tns.tests.SelfPublishingBase {
+                static get interfaces() {
+                    readLast("registration");
+                    return [];
+                }
+                constructor(options) {
+                    if (options && options[NATIVE]) {
+                        readLast("constructor");
+                    }
+                    super(options);
+                    this.prop = "set";
+                }
+            });
+            var javaClass = java.lang.Class.forName("com.tns.tests.esclasses.EarlyRead", true, com.tns.Runtime.class.getClassLoader());
+            var instance = javaClass.newInstance();
+            var message = "true The JavaScript object of com.tns.tests.esclasses.EarlyRead is not available until its constructor calls super()";
+            expect(caught).toEqual(["registration: " + message, "constructor: " + message]);
+            expect(Base.last).toBe(instance);
+            expect(instance instanceof Early).toBe(true);
+            expect(instance.prop).toBe("set");
+        });
+
+        it("gives an error listener the instance, with its class's methods, when the constructor Java started does not complete", raisesGlobalErrors(function (done) {
+            var Base = com.tns.tests.SelfPublishingBase;
+            var mode;
+            var Failing = NativeClass()(class extends com.tns.tests.SelfPublishingBase {
+                constructor(options) {
+                    if (options && options[NATIVE]) {
+                        if (mode === "throw") {
+                            throw new Error("incomplete construction: threw");
+                        }
+                        return {};
+                    }
+                    super(options);
+                }
+                describe() {
+                    return "js:" + (this.prop || "none");
+                }
+            });
+            var seen = [];
+            function onError(e) {
+                var message = String(e.error && e.error.message);
+                if (message.indexOf("incomplete construction") === -1 && message.indexOf("without calling super") === -1) {
+                    return;
+                }
+                var instance = Base.last;
+                seen.push({ instance: instance, isInstance: instance instanceof Failing, described: String(Base.describeLast()) });
+            }
+            global.addEventListener("error", onError);
+            var JavaCreated = com.tns.tests.JavaCreated;
+            var created = [];
+            function createLater(nextMode, then) {
+                mode = nextMode;
+                JavaCreated.newInstanceLater(Failing.class);
+                var turns = 0;
+                (function poll() {
+                    if (JavaCreated.created === null && turns++ < 50) {
+                        setTimeout(poll, 10);
+                        return;
+                    }
+                    created.push(JavaCreated.created);
+                    JavaCreated.created = null;
+                    then();
+                })();
+            }
+            createLater("throw", function () {
+                createLater("return", function () {
+                    global.removeEventListener("error", onError);
+                    expect(seen.length).toBe(2);
+                    seen.forEach(function (entry, i) {
+                        expect(entry.isInstance).toBe(true);
+                        expect(entry.described).toBe("js:none");
+                        expect(entry.instance).toBe(created[i]);
+                    });
+                    done();
+                });
+            });
         }));
 
         it("warns, naming the class Java gets, when Java creates a class that two classes share by name", function () {

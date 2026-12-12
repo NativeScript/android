@@ -141,6 +141,35 @@ class ObjectManager {
 
   void ReleaseNativeCounterpart(v8::Local<v8::Object>& object);
 
+  // As ReleaseNativeCounterpart, for a link the runtime drops itself: not counted as
+  // an explicit release.
+  void ReleaseLink(const v8::Local<v8::Object>& owner);
+
+  /*
+   * Java's construction of an instance, until its class's constructor has run: the
+   * instance's JS object is the one that constructor links, so making a wrapper for it
+   * meanwhile throws a TypeError. Scopes nest.
+   */
+  class NativeConstructionScope {
+   public:
+    NativeConstructionScope(ObjectManager* objectManager, jint javaObjectID)
+        : m_objectManager(objectManager) {
+      objectManager->m_nativeConstructions.push_back(javaObjectID);
+    }
+    ~NativeConstructionScope() { End(); }
+    void End() {
+      if (m_objectManager != nullptr) {
+        m_objectManager->m_nativeConstructions.pop_back();
+        m_objectManager = nullptr;
+      }
+    }
+    NativeConstructionScope(const NativeConstructionScope&) = delete;
+    NativeConstructionScope& operator=(const NativeConstructionScope&) = delete;
+
+   private:
+    ObjectManager* m_objectManager;
+  };
+
   bool CloneLink(const v8::Local<v8::Object>& src,
                  const v8::Local<v8::Object>& dest);
 
@@ -676,6 +705,9 @@ class ObjectManager {
   // A flush failed; crossings leave the retry to the delayed task.
   bool m_flushBackingOff = false;
   uint64_t m_releaseCount = 0;
+
+  // The ids of NativeConstructionScope, innermost last; usually empty.
+  std::vector<jint> m_nativeConstructions;
 
   // validate=false only while the Java side holds the object strongly: its jweak
   // cannot have been cleared then.

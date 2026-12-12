@@ -203,6 +203,12 @@ class MetadataNode {
         static bool IsJavascriptKeyword(const std::string &word);
         v8::Local<v8::Object> CreatePackageObject(v8::Isolate* isolate);
 
+        // The ES class registered for the Java class jniName, or empty.
+        static v8::Local<v8::Function> RegisteredESClass(v8::Isolate* isolate, const std::string& jniName);
+        // Makes the ES class registered for jniName the member its package object holds.
+        static void PublishESClassAsPackageMember(v8::Isolate* isolate, const std::string& jniName,
+                                                  v8::Local<v8::Function> ctor);
+
         v8::Local<v8::Function> GetConstructorFunction(v8::Isolate* isolate);
         v8::Local<v8::FunctionTemplate> GetConstructorFunctionTemplate(v8::Isolate* isolate, MetadataTreeNode* treeNode);
         v8::Local<v8::FunctionTemplate> GetConstructorFunctionTemplate(v8::Isolate* isolate, MetadataTreeNode* treeNode, std::vector<MethodCallbackData*>& instanceMethodsCallbackData);
@@ -559,6 +565,10 @@ class MetadataNode {
 
             // Created on first use.
             std::unique_ptr<ESClassState> ESClasses;
+
+            // Each package's object, so a class registering after its member was read
+            // can replace it.
+            std::unordered_map<MetadataTreeNode*, v8::Global<v8::Object>> PackageObjects;
 
             /*
              * This runtime's constructor function per node. The nodes

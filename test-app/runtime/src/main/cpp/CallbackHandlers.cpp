@@ -79,6 +79,10 @@ void CallbackHandlers::Init(Isolate *isolate) {
                                                  "(Ljava/lang/Class;IJ)Ljava/lang/Object;");
         NS_CHECK(NEW_INTERFACE_PROXY_ID != nullptr);
 
+        INIT_INSTANCE_METHOD_ID = env.GetStaticMethodID(RUNTIME_CLASS, "initInstance",
+                                                        "(Ljava/lang/Object;Ljava/lang/String;[Ljava/lang/Object;)V");
+        NS_CHECK(INIT_INSTANCE_METHOD_ID != nullptr);
+
         GET_TYPE_METADATA = env.GetStaticMethodID(RUNTIME_CLASS, "getTypeMetadata",
                                                   "(Ljava/lang/String;I)[Ljava/lang/String;");
         NS_CHECK(GET_TYPE_METADATA != nullptr);
@@ -180,6 +184,33 @@ void SetDefaultOverrides(Runtime* runtime, JNIEnv* env, jobject instance, jclass
     if (field != nullptr) {
         env->SetLongField(instance, field, static_cast<jlong>(defaultOverrides));
     }
+}
+
+// The JNI arguments of a call, boxed into an Object[] by their parameter types.
+jobjectArray BoxJavaArgs(JEnv &env, const vector<string> &parameterTypes, const jvalue *args) {
+    auto count = static_cast<jsize>(parameterTypes.size());
+    jobjectArray boxed = env.NewObjectArray(count, env.FindClass("java/lang/Object"), nullptr);
+    for (jsize i = 0; i < count; i++) {
+        const jvalue &arg = args[i];
+        jobject value;
+        bool isLocal = true;
+        switch (parameterTypes[i][0]) {
+            case 'Z': value = JType::NewBoolean(env, arg.z); break;
+            case 'B': value = JType::NewByte(env, arg.b); break;
+            case 'C': value = JType::NewChar(env, arg.c); break;
+            case 'S': value = JType::NewShort(env, arg.s); break;
+            case 'I': value = JType::NewInt(env, arg.i); break;
+            case 'J': value = JType::NewLong(env, arg.j); break;
+            case 'F': value = JType::NewFloat(env, arg.f); break;
+            case 'D': value = JType::NewDouble(env, arg.d); break;
+            default: value = arg.l; isLocal = false; break;
+        }
+        env.SetObjectArrayElement(boxed, i, value);
+        if (isLocal) {
+            env.DeleteLocalRef(value);
+        }
+    }
+    return boxed;
 }
 }  // namespace
 
@@ -312,6 +343,47 @@ bool CallbackHandlers::RegisterInstance(Isolate *isolate, const Local<Object> &j
     }
 
     return success;
+}
+
+Local<Object> CallbackHandlers::ConstructESClassByJavaName(Isolate *isolate, const string &className,
+                                                           const ArgsWrapper &argWrapper) {
+    auto runtime = Runtime::GetRuntime(isolate);
+    auto objectManager = runtime->GetObjectManager();
+    JavaCallScope javaCallScope(runtime);
+    JEnv env;
+
+    jclass clazz = ResolveClass(isolate, className, className, Local<Object>(), false);
+    const auto &mi = MethodCache::ResolveConstructorSignature(argWrapper, className, clazz, false);
+
+    // No id is published, until the instance is initialized: initInstance must run the ES
+    // constructor, as for an instance Java creates, rather than take an enclosing JS
+    // construction's id.
+    ConstructionScope construction(runtime, -1, clazz);
+    JsArgConverter argConverter(argWrapper.args, mi.parsedSig);
+    jvalue *javaArgs = argConverter.ToArgs();
+    JniLocalRef localInstance(env.NewObjectA(clazz, mi.mid, javaArgs));
+    if (localInstance.IsNull()) {
+        throw NativeScriptException("Failed to create the Java instance of " + className);
+    }
+    jobject instance = localInstance;
+
+    int javaObjectID = objectManager->FindObjectId(instance);
+    if (javaObjectID == -1) {
+        // Its constructor does not initialize it (an Application binding): initialized here
+        // with the constructor JS picked and the values that constructor received, boxed as
+        // Java boxes them for a binding's own initInstance.
+        JniLocalRef signature(env.NewStringUTF(mi.signature.c_str()));
+        JniLocalRef boxedArgs(BoxJavaArgs(env, mi.parsedSig, javaArgs));
+        env.CallStaticVoidMethod(RUNTIME_CLASS, INIT_INSTANCE_METHOD_ID, instance, (jstring) signature,
+                                 (jobjectArray) boxedArgs);
+        javaObjectID = objectManager->FindObjectId(instance);
+    }
+    if (javaObjectID == -1) {
+        // A worker binding constructed off the main thread initializes on the main runtime.
+        throw NativeScriptException("An instance of " + className +
+                                    " belongs to another runtime and cannot be constructed here");
+    }
+    return objectManager->GetJsObjectByJavaObject(javaObjectID);
 }
 
 jclass CallbackHandlers::ResolveClass(Isolate *isolate, const string &baseClassName,
@@ -2295,6 +2367,7 @@ jmethodID CallbackHandlers::RESOLVE_CLASS_METHOD_ID = nullptr;
 jmethodID CallbackHandlers::HAS_COMPATIBLE_PREBUILT_CLASS_METHOD_ID = nullptr;
 jmethodID CallbackHandlers::REGISTER_CONSTRUCTED_INSTANCE_ID = nullptr;
 jmethodID CallbackHandlers::NEW_INTERFACE_PROXY_ID = nullptr;
+jmethodID CallbackHandlers::INIT_INSTANCE_METHOD_ID = nullptr;
 jmethodID CallbackHandlers::GET_TYPE_METADATA = nullptr;
 jmethodID CallbackHandlers::GET_DEFAULT_METHOD_NAMES = nullptr;
 jmethodID CallbackHandlers::ENABLE_VERBOSE_LOGGING_METHOD_ID = nullptr;
