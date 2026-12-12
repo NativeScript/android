@@ -544,13 +544,6 @@ declare namespace fixture {
 			public static class: java.lang.Class<fixture.Outer.After>;
 			public constructor();
 		}
-		export namespace Hidden {
-			export class Visible {
-				public static class: java.lang.Class<fixture.Outer.Hidden.Visible>;
-				public constructor();
-				public ping(): number;
-			}
-		}
 	}
 }
 

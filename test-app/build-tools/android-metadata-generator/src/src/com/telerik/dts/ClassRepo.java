@@ -30,6 +30,13 @@ public class ClassRepo {
 		cachedSuperProviders.add(classMapProvider);
 	}
 
+	/** The input jars' classes, then the --super jars'. */
+	public static List<ClassMapProvider> providers() {
+		List<ClassMapProvider> providers = new ArrayList<>(cachedProviders);
+		providers.addAll(cachedSuperProviders);
+		return providers;
+	}
+
 	private static Map<String, Set<String>> nestedClassNames;
 
 	/** Simple names of the named classes nested directly in className, from the input and --super jars. */

@@ -482,13 +482,6 @@ declare module "ns:native/android/fixture" {
 			public static class: ns_java_lang.Class<ns_fixture.Outer.After>;
 			public constructor();
 		}
-		export namespace Hidden {
-			export class Visible {
-				public static class: ns_java_lang.Class<ns_fixture.Outer.Hidden.Visible>;
-				public constructor();
-				public ping(): number;
-			}
-		}
 	}
 	export class Overloads {
 		public static class: ns_java_lang.Class<ns_fixture.Overloads>;

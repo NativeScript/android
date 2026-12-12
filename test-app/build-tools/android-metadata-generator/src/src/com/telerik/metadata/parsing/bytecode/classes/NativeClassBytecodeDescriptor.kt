@@ -10,6 +10,10 @@ import org.apache.bcel.classfile.JavaClass
 
 abstract class NativeClassBytecodeDescriptor(protected val clazz: JavaClass) : NativeClassDescriptor {
 
+    /** The class as parsed, with every member whatever this descriptor exposes. */
+    val bytecode: JavaClass
+        get() = clazz
+
     override val isClass = clazz.isClass
 
     override val isInterface = clazz.isInterface

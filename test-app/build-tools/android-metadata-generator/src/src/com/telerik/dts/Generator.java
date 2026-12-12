@@ -2,6 +2,8 @@ package com.telerik.dts;
 
 import com.telerik.InputParameters;
 import com.telerik.Main;
+import com.telerik.metadata.ClassDescriptors;
+import com.telerik.metadata.ExposedApi;
 
 import org.apache.bcel.classfile.JavaClass;
 
@@ -39,6 +41,35 @@ public class Generator {
     private boolean nsNativeModules;
 
     public void start(InputParameters inputParameters) throws Exception {
+        init(inputParameters);
+
+        loadJavaClasses(inputParameters.getInputJars());
+        loadSuperClasses(inputParameters.getSuperJars());
+
+        List<com.telerik.metadata.ClassMapProvider> classes = new ArrayList<>();
+        for (ClassMapProvider provider : ClassRepo.providers()) {
+            classes.add(ClassDescriptors.provider(provider.getPath(), provider.getClassMap()));
+        }
+        generate(ExposedApi.build(classes));
+    }
+
+    /**
+     * Writes the typings of classes the metadata generator has read, which exposedApi describes the
+     * metadata of. The supers are only referred to, as the --super jars are.
+     */
+    public void start(InputParameters inputParameters, List<ClassMapProvider> inputs, List<ClassMapProvider> supers, ExposedApi exposedApi) throws Exception {
+        init(inputParameters);
+
+        for (ClassMapProvider provider : inputs) {
+            ClassRepo.cacheJarFile(provider);
+        }
+        for (ClassMapProvider provider : supers) {
+            ClassRepo.cacheSuperJarFile(provider);
+        }
+        generate(exposedApi);
+    }
+
+    private void init(InputParameters inputParameters) throws Exception {
         Generator.inputGenericsFile = inputParameters.getInputGenerics();
         this.allGenericImplements = inputParameters.isAllGenericImplementsEnabled();
         this.skipDeclarations = inputParameters.getSkipDeclarations();
@@ -48,9 +79,10 @@ public class Generator {
         this.outFileName = FileHelper.DEFAULT_DTS_FILE_NAME;
         this.declarationsFileName = FileHelper.DEFAULT_DECLARATIONS_FILE_NAME;
         this.nsNativeModules = inputParameters.getNsNativeModules();
+    }
 
-        loadJavaClasses(inputParameters.getInputJars());
-        loadSuperClasses(inputParameters.getSuperJars());
+    private void generate(ExposedApi exposedApi) throws Exception {
+        this.dtsApi.setExposedApi(exposedApi);
         ClassRepo.sortCachedProviders();
 
         if (nsNativeModules) {

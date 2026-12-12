@@ -46,20 +46,18 @@ public class KotlinTypeInfo {
 
     private static final String CONSTRUCTOR_NAME = "<init>";
 
-    public static final KotlinTypeInfo NOT_KOTLIN = new KotlinTypeInfo(null, null, null, false);
+    public static final KotlinTypeInfo NOT_KOTLIN = new KotlinTypeInfo(null, null, null);
 
     private final String className;
     private final KmDeclarationContainer container;
     // Constructors live beside the functions rather than among them, and only a class has any.
     private final KmClass kmClass;
-    private final boolean internalClass;
     private KotlinTypeInfo companionInfo;
 
-    private KotlinTypeInfo(String className, KmDeclarationContainer container, KmClass kmClass, boolean internalClass) {
+    private KotlinTypeInfo(String className, KmDeclarationContainer container, KmClass kmClass) {
         this.className = className;
         this.container = container;
         this.kmClass = kmClass;
-        this.internalClass = internalClass;
     }
 
     public static KotlinTypeInfo of(JavaClass clazz) {
@@ -84,13 +82,13 @@ public class KotlinTypeInfo {
     public static KotlinTypeInfo of(String className, KotlinClassMetadata metadata) {
         if (metadata instanceof KotlinClassMetadata.Class) {
             KmClass kmClass = ((KotlinClassMetadata.Class) metadata).getKmClass();
-            return new KotlinTypeInfo(className, kmClass, kmClass, Attributes.getVisibility(kmClass) == Visibility.INTERNAL);
+            return new KotlinTypeInfo(className, kmClass, kmClass);
         }
         if (metadata instanceof KotlinClassMetadata.FileFacade) {
-            return new KotlinTypeInfo(className, ((KotlinClassMetadata.FileFacade) metadata).getKmPackage(), null, false);
+            return new KotlinTypeInfo(className, ((KotlinClassMetadata.FileFacade) metadata).getKmPackage(), null);
         }
         if (metadata instanceof KotlinClassMetadata.MultiFileClassPart) {
-            return new KotlinTypeInfo(className, ((KotlinClassMetadata.MultiFileClassPart) metadata).getKmPackage(), null, false);
+            return new KotlinTypeInfo(className, ((KotlinClassMetadata.MultiFileClassPart) metadata).getKmPackage(), null);
         }
 
         return NOT_KOTLIN;
@@ -98,10 +96,6 @@ public class KotlinTypeInfo {
 
     public boolean isKotlin() {
         return container != null;
-    }
-
-    public boolean isInternalClass() {
-        return internalClass;
     }
 
     public boolean isCompanionObject() {

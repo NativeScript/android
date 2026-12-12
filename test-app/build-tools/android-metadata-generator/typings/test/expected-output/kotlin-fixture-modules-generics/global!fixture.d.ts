@@ -155,9 +155,6 @@ declare namespace fixture {
 	}
 	namespace Outer {
 		type After = import("ns:native/android/fixture").Outer.After;
-		namespace Hidden {
-			type Visible = import("ns:native/android/fixture").Outer.Hidden.Visible;
-		}
 	}
 	namespace Overloads {
 		type Handler = import("ns:native/android/fixture").Overloads.Handler;

@@ -1,6 +1,7 @@
 package com.telerik.dts;
 
 import com.telerik.InputParameters;
+import com.telerik.metadata.ExposedApi;
 import com.telerik.metadata.parsing.kotlin.KotlinTypeInfo;
 
 import org.apache.bcel.classfile.AnnotationEntry;
@@ -93,6 +94,7 @@ public class DtsApi {
     // Keyed by the property's line.
     private Map<String, AnyProperty> anyProperties;
     private final Map<String, KotlinTypeInfo> kotlinInfoCache = new HashMap<>();
+    private ExposedApi exposedApi;
     private KotlinTypeInfo currentClassKotlin = KotlinTypeInfo.NOT_KOTLIN;
     private boolean mergeClassVersions;
     private boolean nullableUnknownTypes;
@@ -116,8 +118,9 @@ public class DtsApi {
     private final boolean writeGenerics;
     // The type parameters of the method being written, which its signature refers to by name.
     private Set<String> methodTypeVariables = Collections.emptySet();
-    // The class each collected method was declared in, so that a member written into a subtype can
-    // have its declaring class's type variables replaced with what the subtype passes for them.
+    // The class each collected method was declared in: the metadata decides a member by its
+    // declaring class, and a member written into a subtype has its declaring class's type variables
+    // replaced with what the subtype passes for them.
     private final Map<Method, JavaClass> declaringClasses = new IdentityHashMap<>();
     // While a member declared in a supertype is written: that supertype's type variables, mapped to
     // the type arguments they receive from the class being written. Null while writing own members.
@@ -169,6 +172,11 @@ public class DtsApi {
 
     }
 
+    /** What the runtime installs for the same classes: nothing it leaves out is declared. */
+    public void setExposedApi(ExposedApi exposedApi) {
+        this.exposedApi = exposedApi;
+    }
+
     public String generateDtsContent(List<JavaClass> javaClasses) {
         if ((javaClasses != null) && (javaClasses.size() > 0)) {
             references = new HashSet<>();
@@ -192,7 +200,7 @@ public class DtsApi {
                 }
 
                 this.currentClassKotlin = KotlinTypeInfo.of(currClass);
-                if (this.currentClassKotlin.isInternalClass()) {
+                if (this.exposedApi.rejectsClass(currentFileClassname)) {
                     continue;
                 }
                 Signature signature = this.getSignature(currClass);
@@ -519,13 +527,16 @@ public class DtsApi {
 
             List<ReferenceType> interfaces = typeDefinition.getInterfaces();
             if (parent != null) {
-                String parentType = getTypeScriptTypeFromJavaType(parent, typeDefinition);
+                String parentType = isHiddenSupertype(parent) ? null : getTypeScriptTypeFromJavaType(parent, typeDefinition);
                 result.append(" extends ");
-                result.append(isAnyType(parentType) ? referenceTo(DtsApi.JavaLangObject) : parentType);
+                result.append(parentType == null || isAnyType(parentType) ? referenceTo(DtsApi.JavaLangObject) : parentType);
             }
             if (interfaces.size() == 1 || (this.allGenericImplements && interfaces.size() > 0)) {
                 List<String> implemented = new ArrayList<>();
                 for (ReferenceType referenceType : interfaces) {
+                    if (isHiddenSupertype(referenceType)) {
+                        continue;
+                    }
                     String tsType = getTypeScriptTypeFromJavaType(referenceType, typeDefinition);
                     if (!this.isPrimitiveTSType(tsType) && !isAnyType(tsType)) {
                         implemented.add(tsType);
@@ -719,7 +730,8 @@ public class DtsApi {
     }
 
     private boolean isUnusableSupertype(JavaClass clazz) {
-        return hasUnspellableNameSegment(clazz.getClassName()) || isIgnoredType(clazz.getClassName().replace('$', '.'));
+        return hasUnspellableNameSegment(clazz.getClassName()) || isIgnoredType(clazz.getClassName().replace('$', '.'))
+                || this.exposedApi.rejectsClass(clazz.getClassName());
     }
 
     private String getAliasedClassName(String className) {
@@ -1035,6 +1047,9 @@ public class DtsApi {
 
         for (JavaClass clazz : interfaces) {
             for (Field f : clazz.getFields()) {
+                if (!isExposed(f, clazz)) {
+                    continue;
+                }
                 // A companion object's field. A sub-interface would redeclare it as a static that
                 // conflicts with the companion class it inherits from the declaring interface.
                 if (f.isStatic() && f.getType() instanceof ObjectType
@@ -1054,7 +1069,7 @@ public class DtsApi {
 
         if (shouldIgnoreMember(name)) return;
 
-        if (method.isSynthetic() || (!method.isPublic() && !method.isProtected())) {
+        if (method.isSynthetic() || (!method.isPublic() && !method.isProtected()) || !isExposed(method)) {
             return;
         }
 
@@ -1340,12 +1355,44 @@ public class DtsApi {
 
     private Method[] methodsOf(JavaClass clazz) {
         Method[] methods = clazz.getMethods();
-        if (writeGenerics) {
-            for (Method method : methods) {
-                declaringClasses.putIfAbsent(method, clazz);
-            }
+        for (Method method : methods) {
+            declaringClasses.putIfAbsent(method, clazz);
         }
         return methods;
+    }
+
+    // Constructors are resolved by reflection when called, so the metadata lists none of them.
+    private boolean isExposed(Method m) {
+        JavaClass declaring = declaringClasses.get(m);
+        if (declaring == null) {
+            return true;
+        }
+        if (isConstructor(m)) {
+            return !this.exposedApi.rejectsMembersOf(declaring.getClassName());
+        }
+        return !this.exposedApi.rejectsMethod(declaring.getClassName(), m.getName(), m.getSignature());
+    }
+
+    // A method's result and a field's value may be of a class the runtime has no name for; JavaScript
+    // then sees the instance as the nearest superclass it does name.
+    private String nearestExposedClass(String className) {
+        Set<String> visited = new HashSet<>();
+        while (this.exposedApi.rejectsClass(className) && visited.add(className)) {
+            JavaClass clazz = ClassRepo.findClass(className);
+            if (clazz == null || clazz.getSuperclassName().isEmpty()) {
+                return DtsApi.JavaLangObject;
+            }
+            className = clazz.getSuperclassName();
+        }
+        return className;
+    }
+
+    private boolean isHiddenSupertype(ReferenceType type) {
+        return type instanceof ObjectType && this.exposedApi.rejectsClass(((ObjectType) type).getClassName());
+    }
+
+    private boolean isExposed(Field f, JavaClass declaring) {
+        return !this.exposedApi.rejectsField(declaring.getClassName(), f.getName(), f.getSignature());
     }
 
     private Map<String, Type> inheritedMemberSubstitution(JavaClass clazz, Method m) {
@@ -1636,7 +1683,7 @@ public class DtsApi {
                 boolean isJavaLangObject = currClass.getClassName().equals(DtsApi.JavaLangObject);
 
                 for (Method m : methodsOf(currClass)) {
-                    if (!m.isSynthetic() && (m.isPublic() || m.isProtected())) {
+                    if (!m.isSynthetic() && (m.isPublic() || m.isProtected()) && isExposed(m)) {
                         // don't write empty constructor typings for java objects
                         if (isJavaLangObject && isConstructor(m)) {
                             continue;
@@ -1653,7 +1700,7 @@ public class DtsApi {
                     }
                     if (!memberInterfaces.contains(intf.getClassName())) {
                         for (Method m : methodsOf(intf)) {
-                            if (!m.isSynthetic() && !m.isStatic() && m.isPublic() && !m.getName().equals("<clinit>")) {
+                            if (!m.isSynthetic() && !m.isStatic() && m.isPublic() && !m.getName().equals("<clinit>") && isExposed(m)) {
                                 interfaceMethods.add(m);
                                 baseMethodNames.add(m.getName());
                             }
@@ -1680,8 +1727,8 @@ public class DtsApi {
     private void addSupertypeInstanceMembers(JavaClass supertype) {
         KotlinTypeInfo kotlin = kotlinInfoOf(supertype.getClassName());
         Set<String> methodNames = new HashSet<>();
-        for (Method m : supertype.getMethods()) {
-            if (m.isSynthetic() || (!m.isPublic() && !m.isProtected())) {
+        for (Method m : methodsOf(supertype)) {
+            if (m.isSynthetic() || (!m.isPublic() && !m.isProtected()) || !isExposed(m)) {
                 continue;
             }
             methodNames.add(m.getName());
@@ -1694,6 +1741,7 @@ public class DtsApi {
         List<Field> fields = new ArrayList<>();
         for (Field f : supertype.getFields()) {
             if (!f.isStatic() && !f.isSynthetic() && (f.isPublic() || f.isProtected()) && isWrittenField(f, supertype)
+                    && isExposed(f, supertype)
                     && !kotlin.isInternalField(f.getName(), f.getSignature(), this::kotlinInfoOf)) {
                 fields.add(f);
             }
@@ -1703,7 +1751,7 @@ public class DtsApi {
         }
         // getMembers drops a field that shares its name with a method of the class or its interfaces.
         for (Method m : getAllInterfacesMethods(getAllInterfaces(supertype))) {
-            if (!m.isSynthetic() && (m.isPublic() || m.isProtected())) {
+            if (!m.isSynthetic() && (m.isPublic() || m.isProtected()) && isExposed(m)) {
                 methodNames.add(m.getName());
             }
         }
@@ -2121,6 +2169,11 @@ public class DtsApi {
             }
             ObjectType objType = (ObjectType) type;
             String typeName = objType.getClassName();
+            String exposedType = nearestExposedClass(typeName);
+            if (!exposedType.equals(typeName)) {
+                convertToTypeScriptType(new ObjectType(exposedType), typeDefinition, tsType);
+                return;
+            }
             if (hasUnspellableNameSegment(typeName)) {
                 tsType.append("any");
                 return;
@@ -2205,13 +2258,13 @@ public class DtsApi {
         }
 
         for (Method m : methods) {
-            if ((m.isPublic() || m.isProtected()) && !m.isSynthetic()) {
+            if ((m.isPublic() || m.isProtected()) && !m.isSynthetic() && isExposed(m)) {
                 members.add(m);
                 methodNames.add(m.getName());
             }
         }
         for (Field f : fields) {
-            if ((f.isPublic() || f.isProtected()) && !f.isSynthetic() && !methodNames.contains(f.getName())) {
+            if ((f.isPublic() || f.isProtected()) && !f.isSynthetic() && !methodNames.contains(f.getName()) && isExposed(f, javaClass)) {
                 members.add(f);
             }
         }
