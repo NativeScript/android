@@ -20,9 +20,9 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Typings for every class of the app the metadata was just built for, the platform's included, a file
- * per library, declaring only what that metadata exposes. The runtime's own classes are referred to
- * but not declared.
+ * Typings for every class of the app the metadata was just built for, the platform's included, as
+ * ns:native modules a file per library, declaring only what that metadata exposes. The runtime's own
+ * classes are referred to but not declared.
  */
 final class AppTypings {
     // The runtime's classes, including the bindings it generates, and the HTTP server and dex writer
@@ -68,6 +68,7 @@ final class AppTypings {
         InputParameters parameters = new InputParameters();
         parameters.setOutputDir(outputDir);
         parameters.setPerLibrary(true);
+        parameters.setNsNativeModules(true);
         new com.telerik.dts.Generator().start(parameters, inputs, supers, ExposedApi.fromLastBuild());
     }
 
@@ -102,9 +103,11 @@ final class AppTypings {
         return normalized.endsWith("/") ? normalized.substring(0, normalized.length() - 1) : normalized;
     }
 
-    // Files of libraries the app no longer depends on would otherwise stay and still be included.
+    // Files of libraries the app no longer depends on would otherwise stay and still be included, and
+    // android! files, the global form, clash with the module form's global aliases.
     private static void removeLibraryFiles(File outputDir) throws IOException {
-        File[] files = outputDir.listFiles((dir, name) -> name.startsWith("android!") && name.endsWith(".d.ts"));
+        File[] files = outputDir.listFiles((dir, name) -> name.endsWith(".d.ts")
+                && (name.startsWith("android!") || name.startsWith("ns!") || name.startsWith("global!")));
         if (files == null) {
             return;
         }
