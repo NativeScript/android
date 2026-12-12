@@ -16,6 +16,16 @@ updates:
         update-types: ["version-update:semver-major"]
 
   - package-ecosystem: npm
+    directory: /test-app/build-tools/android-dts-generator/test/typecheck
+    schedule:
+      interval: monthly
+      time: "23:00"
+    open-pull-requests-limit: 10
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: npm
     directory: /test-app/app/src/main/assets/app
     schedule:
       interval: monthly
