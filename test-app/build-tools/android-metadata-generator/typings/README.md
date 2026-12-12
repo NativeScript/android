@@ -113,7 +113,9 @@ There are two type of dependencies that can be passed:
 There is an option **all-generic-implements** which is disabled by default which controls whether to add implements for all interfaces (if they are more than one) to generic type declarations. The problem is that in most of the cases one of those interfaces is actually an extend, so it should be manually reviewed and fixed after generation.
 
 ## Finding package dependencies
-`ns typings android` in a NativeScript app picks a library's jars and aars from the Gradle cache and runs this tool on them. Building the app with `TNS_TYPESCRIPT_DECLARATIONS_PATH` set writes typings for every library the app depends on, and its own classes, to that directory.
+`ns typings android` in a NativeScript app picks a library's jars and aars from the Gradle cache and runs this tool on them.
+
+Building the app with `TNS_TYPESCRIPT_DECLARATIONS_PATH` set (or with `-PgenerateTypings=true`, which writes to `platforms/android/build-tools/typings`) makes the metadata step write `android.d.ts` for every library the app depends on and its own classes, from the metadata it just built: the `.mdg` filters apply to the typings too. The platform's classes and the runtime's own are referred to but not declared; `@nativescript/types-android` declares the platform's.
 
 ## AndroidX specifics
 

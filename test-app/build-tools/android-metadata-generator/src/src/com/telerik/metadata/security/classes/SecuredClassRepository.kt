@@ -21,6 +21,9 @@ object SecuredClassRepository {
         cachedProviders.add(classMapProvider)
     }
 
+    val providers: List<ClassMapProvider>
+        get() = cachedProviders
+
     private fun NativeClassDescriptor.getSimplifiedClassName() = this.className.substring(this.packageName.length).replace('$', '.').trimStart('.')
 
     fun findClass(className: String): SecuredNativeClassDescriptor {
