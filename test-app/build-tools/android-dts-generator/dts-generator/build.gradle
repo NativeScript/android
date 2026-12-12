@@ -11,7 +11,11 @@ java {
 
 def version = "4.0.0"
 
-def hasProject = file("$project.rootDir/gradle.properties").exists();
+// Inside the runtime build the root is test-app; built on its own the root is this directory, and the
+// versions come from the same test-app/gradle.properties.
+def runtimeProperties = file("$project.rootDir/gradle.properties").exists()
+        ? file("$project.rootDir/gradle.properties")
+        : file("$projectDir/../../../gradle.properties")
 
 repositories {
     google()
@@ -24,22 +28,13 @@ repositories {
     maven { url = "https://repo.maven.apache.org/maven2/" }
 }
 
-if (!project.hasProperty("loadedProjectDeps")  && hasProject) {
+if (!project.hasProperty("loadedProjectDeps")) {
     Properties projectDeps = new Properties()
-    projectDeps.load(new FileInputStream("$project.rootDir/gradle.properties"))
+    projectDeps.load(new FileInputStream(runtimeProperties))
     projectDeps.each { prop ->
         project.ext.set(prop.key, prop.value)
     }
     project.ext.loadedProjectDeps = true
-}
-
-// Used when this project is built on its own. Inside the android runtime these come from its
-// gradle.properties instead, so the two have to name the same versions or the definitions this
-// generator produces depend on which way it was built.
-if(!hasProject){
-    project.ext.set("ns_default_bcel_version", "6.10.0");
-    project.ext.set("ns_default_asm_version", "9.7");
-    project.ext.set("ns_default_kotlinx_metadata_jvm_version", "2.4.10");
 }
 
 
