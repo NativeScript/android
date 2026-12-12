@@ -1,6 +1,8 @@
 # Android d.ts Generator
 A tool that generates TypeScript declaration files (.d.ts) from Jars/Aars
 
+It is part of the NativeScript Android runtime and ships in `@nativescript/android` as `framework/build-tools/dts-generator.jar`. The commands below also build it on its own from this directory, with the library versions in the runtime's `test-app/gradle.properties`.
+
 > Because there are certain incompatibilities between Java and TypeScript, definitions MAY NOT always be completely accurate. They will however compile and provide auto complete feature inside a modern text editor supporting typings.
 
 ## Quirks
