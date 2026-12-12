@@ -89,7 +89,7 @@ To run the tests:
 make test
 ```
 
-Then check whether the make command returns an error when comparing the files. `make test-compare-output`, `make test-kotlin-fixture`, `make test-kotlin-fixture-modules` (the fixture with `--ns-native-modules`), `make test-kotlin-fixture-generics` (the fixture with `--generics`) and `make test-kotlin-fixture-modules-generics` (the fixture with both) run them one at a time.
+Then check whether the make command returns an error when comparing the files. `make test-compare-output`, `make test-kotlin-fixture`, `make test-kotlin-fixture-modules` (the fixture with `--ns-native-modules`), `make test-kotlin-fixture-generics` (the fixture with `--generics`) and `make test-kotlin-fixture-modules-generics` (the fixture with both), `make test-per-library`, `make test-per-library-modules` (the same with `--ns-native-modules`) and `make test-split-package` (the fixture split into two jars that share its package) run them one at a time.
 
 `make test-typecheck` (Node.js required) type-checks the expected output against the published `@nativescript/types-android` platform typings: the Kotlin fixture must have no errors, in any of its forms, and the AndroidX output no syntax errors. The module form is checked through `test/typecheck/ns-native-usage.ts`, which uses the module imports and the global aliases side by side.
 
@@ -118,7 +118,9 @@ There is an option **all-generic-implements** which is disabled by default which
 Building the app with `TNS_TYPESCRIPT_DECLARATIONS_PATH` set (or with `-PgenerateTypings=true`, which writes to `platforms/android/build-tools/typings`) makes the metadata step write typings for everything the app can reach, from the metadata it just built, so the `.mdg` filters apply to the typings too. There is a file per library, as with `--per-library`: `android!platform.d.ts` for the compile SDK's platform, `android!<group>.<artifact>.d.ts` for each dependency, with its version in the file's header, and `android!<project>.d.ts` for the app's own classes. A program includes the ones it uses; the platform's file repeats what `@nativescript/types-android` declares, so include one or the other. The runtime's own classes are referred to but not declared.
 
 ## One file per library
-`--per-library` writes `android!<library>.d.ts` for each input instead of `android.d.ts`, named after the jar or aar without its version, so that a project's references keep working across upgrades. It cannot be combined with `--ns-native-modules`, which writes a file per package.
+`--per-library` writes `android!<library>.d.ts` for each input instead of `android.d.ts`, named after the jar or aar without its version, so that a project's references keep working across upgrades.
+
+With `--ns-native-modules` it writes `ns!<library>.d.ts` and `global!<library>.d.ts` instead of a pair per package. Each holds a `declare module "ns:native/android/<package>"` block for every package the library has classes in. A package split across libraries, as AndroidX often does, gets a block in each of their files, and TypeScript merges them into one module.
 
 ## AndroidX specifics
 

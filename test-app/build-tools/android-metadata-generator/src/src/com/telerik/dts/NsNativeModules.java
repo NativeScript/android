@@ -11,8 +11,9 @@ import java.util.function.BiFunction;
 
 /**
  * Writes the ns:native module form of the definitions: one ambient
- * {@code declare module "ns:native/android/<package>"} per Java package, and a global alias file
- * per package that keeps the {@code <package>.<Class>} global spelling compiling against it.
+ * {@code declare module "ns:native/android/<package>"} per Java package, and global aliases that
+ * keep the {@code <package>.<Class>} global spelling compiling against it. Each package gets its
+ * own module and alias file, or under --per-library each library does.
  */
 public final class NsNativeModules {
     public static final String PREFIX = "ns:native/android/";
@@ -37,12 +38,13 @@ public final class NsNativeModules {
         }
     }
 
-    public static String moduleFileName(String pkg) {
-        return "ns!" + pkg + ".d.ts";
+    /** The module file of a package, or under --per-library of a library, named by {@code name}. */
+    public static String moduleFileName(String name) {
+        return "ns!" + name + ".d.ts";
     }
 
-    public static String globalFileName(String pkg) {
-        return "global!" + pkg + ".d.ts";
+    public static String globalFileName(String name) {
+        return "global!" + name + ".d.ts";
     }
 
     /**
@@ -161,45 +163,64 @@ public final class NsNativeModules {
         return replace.apply(String.join(".", parts.subList(0, split)), String.join(".", parts.subList(split, parts.size())));
     }
 
-    /**
-     * The module file of {@code pkg}. It references the module files of the packages it uses that
-     * this run also writes; the others (the platform's, from a library run) come from whichever
-     * definitions the program includes for them.
-     */
-    static String moduleFile(String pkg, String body, Set<String> knownPackages, Set<String> writtenPackages,
-                             boolean referenceDeclarations) {
-        Set<String> dependencies = new TreeSet<>();
-        String rewritten = rewrite(body, knownPackages, DtsApi.getGlobalAliases(), (dependency, rest) -> {
-            dependencies.add(dependency);
-            return alias(dependency) + "." + rest;
-        });
+    /** One package's {@code declare module} block, and the packages it imports. */
+    static final class Module {
+        final String pkg;
+        final Set<String> dependencies = new TreeSet<>();
+        final String declaration;
 
-        StringBuilder out = new StringBuilder("/* eslint-disable */\n");
-        for (String dependency : dependencies) {
-            if (!dependency.equals(pkg) && writtenPackages.contains(dependency)) {
-                out.append("/// <reference path=\"./").append(moduleFileName(dependency)).append("\" />\n");
+        Module(String pkg, String body, Set<String> knownPackages) {
+            this.pkg = pkg;
+            String rewritten = rewrite(body, knownPackages, DtsApi.getGlobalAliases(), (dependency, rest) -> {
+                dependencies.add(dependency);
+                return alias(dependency) + "." + rest;
+            });
+
+            StringBuilder out = new StringBuilder("declare module \"").append(PREFIX).append(pkg).append("\" {\n");
+            for (String dependency : dependencies) {
+                out.append("\timport * as ").append(alias(dependency)).append(" from \"").append(PREFIX).append(dependency).append("\";\n");
             }
+            for (String line : rewritten.split("\n", -1)) {
+                if (!line.isEmpty()) {
+                    out.append('\t').append(line);
+                }
+                out.append('\n');
+            }
+            while (out.length() > 1 && out.charAt(out.length() - 1) == '\n' && out.charAt(out.length() - 2) == '\n') {
+                out.setLength(out.length() - 1);
+            }
+            out.append("}\n");
+            this.declaration = out.toString();
+        }
+    }
+
+    /**
+     * A module file holding {@code modules}. It references {@code referencedFiles}, the module files
+     * of the packages it uses that this run also writes; the others (the platform's, from a library
+     * run) come from whichever definitions the program includes for them. A package split across
+     * several files merges, since each file's block carries its own imports.
+     */
+    static String moduleFile(String description, List<Module> modules, Set<String> referencedFiles,
+                             boolean referenceDeclarations) {
+        StringBuilder out = new StringBuilder("/* eslint-disable */\n");
+        if (description != null) {
+            out.append("// ").append(description).append('\n');
+        }
+        for (String file : referencedFiles) {
+            out.append("/// <reference path=\"./").append(file).append("\" />\n");
         }
         if (referenceDeclarations) {
             out.append("/// <reference path=\"./").append(FileHelper.DEFAULT_DECLARATIONS_FILE_NAME).append("\" />\n");
         }
-        out.append("\ndeclare module \"").append(PREFIX).append(pkg).append("\" {\n");
-        for (String dependency : dependencies) {
-            out.append("\timport * as ").append(alias(dependency)).append(" from \"").append(PREFIX).append(dependency).append("\";\n");
+        out.append('\n');
+        for (Module module : modules) {
+            out.append(module.declaration).append('\n');
         }
-        for (String line : rewritten.split("\n", -1)) {
-            if (!line.isEmpty()) {
-                out.append('\t').append(line);
-            }
-            out.append('\n');
-        }
-        while (out.length() > 1 && out.charAt(out.length() - 1) == '\n' && out.charAt(out.length() - 2) == '\n') {
-            out.setLength(out.length() - 1);
-        }
-        out.append("}\n\n");
         out.append("declare module \"ns:native\" {\n");
         out.append("\tinterface NativeModules {\n");
-        out.append("\t\t\"").append(PREFIX).append(pkg).append("\": typeof import(\"").append(PREFIX).append(pkg).append("\");\n");
+        for (Module module : modules) {
+            out.append("\t\t\"").append(PREFIX).append(module.pkg).append("\": typeof import(\"").append(PREFIX).append(module.pkg).append("\");\n");
+        }
         out.append("\t}\n");
         out.append("}\n");
         return out.toString();
@@ -211,26 +232,28 @@ public final class NsNativeModules {
     }
 
     /**
-     * The global alias file of {@code pkg}: a top-level class is aliased as a value and a type, and
-     * a nested class as a type only, inside a namespace named after its enclosing class. A
-     * namespace that held values could not merge with the enclosing class's value alias; the nested
-     * classes are reachable as values through that alias anyway.
+     * The global alias file for the packages in {@code declarations}, whose modules
+     * {@code moduleFileName} declares: a top-level class is aliased as a value and a type, and a
+     * nested class as a type only, inside a namespace named after its enclosing class. A namespace
+     * that held values could not merge with the enclosing class's value alias; the nested classes
+     * are reachable as values through that alias anyway.
      */
-    static String globalFile(String pkg, List<Declaration> declarations, Set<String> knownPackages) {
-        AliasNode root = new AliasNode();
-        for (Declaration declaration : declarations) {
-            AliasNode node = root;
-            for (String segment : declaration.path) {
-                node = node.children.computeIfAbsent(segment, k -> new AliasNode());
-            }
-            node.declarations.add(declaration);
-        }
-
+    static String globalFile(String moduleFileName, Map<String, List<Declaration>> declarations, Set<String> knownPackages) {
         StringBuilder out = new StringBuilder("/* eslint-disable */\n");
-        out.append("/// <reference path=\"./").append(moduleFileName(pkg)).append("\" />\n\n");
-        out.append("declare namespace ").append(pkg).append(" {\n");
-        writeAliases(out, root, "import(\"" + PREFIX + pkg + "\")", "\t", true, knownPackages);
-        out.append("}\n");
+        out.append("/// <reference path=\"./").append(moduleFileName).append("\" />\n");
+        for (Map.Entry<String, List<Declaration>> pkg : declarations.entrySet()) {
+            AliasNode root = new AliasNode();
+            for (Declaration declaration : pkg.getValue()) {
+                AliasNode node = root;
+                for (String segment : declaration.path) {
+                    node = node.children.computeIfAbsent(segment, k -> new AliasNode());
+                }
+                node.declarations.add(declaration);
+            }
+            out.append("\ndeclare namespace ").append(pkg.getKey()).append(" {\n");
+            writeAliases(out, root, "import(\"" + PREFIX + pkg.getKey() + "\")", "\t", true, knownPackages);
+            out.append("}\n");
+        }
         return out.toString();
     }
 
@@ -297,10 +320,10 @@ public final class NsNativeModules {
         return parameter.substring(0, end);
     }
 
-    static String indexFile(Set<String> packages, String genericsInformation) {
+    static String indexFile(Set<String> moduleFiles, String genericsInformation) {
         StringBuilder out = new StringBuilder();
-        for (String pkg : packages) {
-            out.append("/// <reference path=\"./").append(moduleFileName(pkg)).append("\" />\n");
+        for (String file : moduleFiles) {
+            out.append("/// <reference path=\"./").append(file).append("\" />\n");
         }
         if (!genericsInformation.isEmpty()) {
             out.append('\n').append(genericsInformation);
@@ -308,10 +331,10 @@ public final class NsNativeModules {
         return out.toString();
     }
 
-    static String globalsFile(Set<String> packages) {
+    static String globalsFile(Set<String> globalFiles) {
         StringBuilder out = new StringBuilder("/// <reference path=\"./index.d.ts\" />\n");
-        for (String pkg : packages) {
-            out.append("/// <reference path=\"./").append(globalFileName(pkg)).append("\" />\n");
+        for (String file : globalFiles) {
+            out.append("/// <reference path=\"./").append(file).append("\" />\n");
         }
         return out.toString();
     }

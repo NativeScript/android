@@ -126,9 +126,12 @@ public class DtsApi {
     // the type arguments they receive from the class being written. Null while writing own members.
     private Map<String, Type> memberSubstitution;
     private final Map<String, Map<String, Map<String, Type>>> supertypeArgumentsCache = new HashMap<>();
-    private final Map<String, StringBuilder2> packageBodies = new LinkedHashMap<>();
-    private final Map<String, List<NsNativeModules.Declaration>> packageDeclarations = new LinkedHashMap<>();
+    // Keyed by library, then package: under --per-library a package's classes can come from several.
+    private final Map<String, Map<String, StringBuilder2>> packageBodies = new LinkedHashMap<>();
+    private final Map<String, Map<String, List<NsNativeModules.Declaration>>> packageDeclarations = new LinkedHashMap<>();
+    private String currentLibrary = "";
     private String currentPackage;
+    private String currentPackageLibrary;
 
     private Set<String> reservedJsKeywords = Set.of(
             "abstract", "arguments", "await", "boolean",
@@ -239,12 +242,14 @@ public class DtsApi {
                         System.out.println(String.format("Skipping %s: a class in the default package has no ns:native module", currentFileClassname));
                         continue;
                     }
-                    if (!classPackage.equals(currentPackage)) {
+                    if (!classPackage.equals(currentPackage) || !currentLibrary.equals(currentPackageLibrary)) {
                         if (sbContent != null) {
                             closePackage(null);
                         }
                         currentPackage = classPackage;
-                        sbContent = packageBodies.computeIfAbsent(classPackage, k -> new StringBuilder2());
+                        currentPackageLibrary = currentLibrary;
+                        sbContent = packageBodies.computeIfAbsent(currentLibrary, k -> new LinkedHashMap<>())
+                                .computeIfAbsent(classPackage, k -> new StringBuilder2());
                     }
                 }
 
@@ -275,7 +280,8 @@ public class DtsApi {
                     sbContent.appendln(tabs + "export" + (isAbstract && !isInterface ? " abstract " : " ") + "class " + simpleClassName + typeSuffix + extendsLine + " {");
                 }
                 if (nsNativeModules) {
-                    List<NsNativeModules.Declaration> declarations = packageDeclarations.computeIfAbsent(currentPackage, k -> new ArrayList<>());
+                    List<NsNativeModules.Declaration> declarations = packageDeclarations.computeIfAbsent(currentPackageLibrary, k -> new LinkedHashMap<>())
+                            .computeIfAbsent(currentPackage, k -> new ArrayList<>());
                     List<String> path = new ArrayList<>(openNamespaces);
                     if (simpleClassName.equals("AccessibilityDelegate")) {
                         declarations.add(new NsNativeModules.Declaration(path, getFullClassNameConcatenated(currClass), typeSuffix.trim(), true));
@@ -400,13 +406,18 @@ public class DtsApi {
         return nsNativeModules || sbContent == null ? "" : sbContent.toString();
     }
 
-    /** The module body of each package, in ns:native module output. */
-    public Map<String, StringBuilder2> getPackageBodies() {
+    /** The library the classes generated next come from, in ns:native module output under --per-library. */
+    public void setLibrary(String library) {
+        this.currentLibrary = library;
+    }
+
+    /** The module body of each package, by library, in ns:native module output. */
+    public Map<String, Map<String, StringBuilder2>> getPackageBodies() {
         return packageBodies;
     }
 
-    /** The classes each package declares, in ns:native module output. */
-    public Map<String, List<NsNativeModules.Declaration>> getPackageDeclarations() {
+    /** The classes each package declares, by library, in ns:native module output. */
+    public Map<String, Map<String, List<NsNativeModules.Declaration>>> getPackageDeclarations() {
         return packageDeclarations;
     }
 

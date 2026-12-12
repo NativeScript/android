@@ -2,7 +2,8 @@
 //
 // The generated declarations must never contain syntax or grammar errors (TS1xxx). The Kotlin
 // fixture must type-check cleanly as well, in its global and ns:native module forms, each
-// with and without --generics, and so must each output's android-declarations.d.ts next to
+// with and without --generics, one library's module form under --per-library and its package
+// split across two libraries, and so must each output's android-declarations.d.ts next to
 // the platform's. The module form is checked through a usage file that mixes module imports with
 // the global aliases. The AndroidX
 // output is generated without --super, so the generator cannot repeat the overloads of the
@@ -48,6 +49,17 @@ const checks = [
     },
     {
         files: [...moduleGenericsFiles, "ns-native-usage.ts"],
+        extraRoots: ["ns-native-bridge.d.ts"],
+        allErrors: true,
+    },
+    // A library's module form, and the fixture's package split across two libraries.
+    {
+        files: [...moduleFilesOf("../expected-output/per-library-modules").filter((file) => file.includes("kotlin-fixture")), "ns-native-usage.ts"],
+        extraRoots: ["ns-native-bridge.d.ts"],
+        allErrors: true,
+    },
+    {
+        files: [...moduleFilesOf("../expected-output/split-package"), "ns-native-usage.ts"],
         extraRoots: ["ns-native-bridge.d.ts"],
         allErrors: true,
     },

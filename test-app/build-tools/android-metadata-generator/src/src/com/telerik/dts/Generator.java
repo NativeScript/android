@@ -16,12 +16,16 @@ import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Enumeration;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -112,28 +116,76 @@ public class Generator {
     private void generateModules() throws Exception {
         loadGenerics();
 
+        Map<String, Library> libraries = new HashMap<>();
         while (ClassRepo.hasNext()) {
-            this.dtsApi.generateDtsContent(ClassRepo.getNextClassGroup());
+            List<JavaClass> classFiles = ClassRepo.getNextClassGroup();
+            if (perLibrary && !classFiles.isEmpty()) {
+                Library library = ClassRepo.libraryOf(classFiles.get(0).getClassName());
+                if (library == null) {
+                    continue;
+                }
+                libraries.putIfAbsent(library.getName(), library);
+                this.dtsApi.setLibrary(library.getName());
+            }
+            this.dtsApi.generateDtsContent(classFiles);
         }
 
-        Map<String, StringBuilder2> bodies = this.dtsApi.getPackageBodies();
-        Set<String> packages = new TreeSet<>(bodies.keySet());
+        // Without --per-library every package is one unit, named after itself.
+        Map<String, Map<String, StringBuilder2>> bodies = new TreeMap<>();
+        Map<String, Map<String, List<NsNativeModules.Declaration>>> declarations = new TreeMap<>();
+        for (Map.Entry<String, Map<String, StringBuilder2>> library : this.dtsApi.getPackageBodies().entrySet()) {
+            for (Map.Entry<String, StringBuilder2> pkg : library.getValue().entrySet()) {
+                String unit = perLibrary ? library.getKey() : pkg.getKey();
+                bodies.computeIfAbsent(unit, k -> new TreeMap<>()).put(pkg.getKey(), pkg.getValue());
+                List<NsNativeModules.Declaration> declared = this.dtsApi.getPackageDeclarations()
+                        .getOrDefault(library.getKey(), Collections.emptyMap()).get(pkg.getKey());
+                declarations.computeIfAbsent(unit, k -> new TreeMap<>())
+                        .put(pkg.getKey(), declared != null ? declared : Collections.emptyList());
+            }
+        }
+
         Set<String> knownPackages = ClassRepo.knownPackages();
-        knownPackages.addAll(packages);
+        Map<String, Set<String>> filesOfPackage = new HashMap<>();
+        for (Map.Entry<String, Map<String, StringBuilder2>> unit : bodies.entrySet()) {
+            for (String pkg : unit.getValue().keySet()) {
+                knownPackages.add(pkg);
+                filesOfPackage.computeIfAbsent(pkg, k -> new TreeSet<>()).add(NsNativeModules.moduleFileName(unit.getKey()));
+            }
+        }
 
-        for (String pkg : packages) {
-            String body = DtsApi.replaceGenericsInText(bodies.get(pkg).toString());
-            this.fileHelper.writeToFile(NsNativeModules.moduleFile(pkg, body, knownPackages, packages, !this.skipDeclarations),
-                    NsNativeModules.moduleFileName(pkg), false);
+        Set<String> moduleFiles = new LinkedHashSet<>();
+        Set<String> globalFiles = new LinkedHashSet<>();
+        for (Map.Entry<String, Map<String, StringBuilder2>> unit : bodies.entrySet()) {
+            String moduleFileName = NsNativeModules.moduleFileName(unit.getKey());
+            List<NsNativeModules.Module> modules = new ArrayList<>();
+            Set<String> dependencies = new TreeSet<>();
+            for (Map.Entry<String, StringBuilder2> pkg : unit.getValue().entrySet()) {
+                NsNativeModules.Module module = new NsNativeModules.Module(pkg.getKey(),
+                        DtsApi.replaceGenericsInText(pkg.getValue().toString()), knownPackages);
+                modules.add(module);
+                dependencies.addAll(module.dependencies);
+            }
+            Set<String> referencedFiles = new LinkedHashSet<>();
+            for (String dependency : dependencies) {
+                referencedFiles.addAll(filesOfPackage.getOrDefault(dependency, Collections.emptySet()));
+            }
+            referencedFiles.remove(moduleFileName);
 
-            List<NsNativeModules.Declaration> declarations = this.dtsApi.getPackageDeclarations().get(pkg);
-            this.fileHelper.writeToFile(NsNativeModules.globalFile(pkg, declarations, knownPackages),
-                    NsNativeModules.globalFileName(pkg), false);
+            Library library = libraries.get(unit.getKey());
+            String description = library != null ? library.getDescription() : null;
+            this.fileHelper.writeToFile(NsNativeModules.moduleFile(description, modules, referencedFiles, !this.skipDeclarations),
+                    moduleFileName, false);
+            moduleFiles.add(moduleFileName);
+
+            String globalFileName = NsNativeModules.globalFileName(unit.getKey());
+            this.fileHelper.writeToFile(NsNativeModules.globalFile(moduleFileName, declarations.get(unit.getKey()), knownPackages),
+                    globalFileName, false);
+            globalFiles.add(globalFileName);
         }
 
         String serializedGenerics = DtsApi.serializeGenerics();
-        this.fileHelper.writeToFile(NsNativeModules.indexFile(packages, serializedGenerics), "index.d.ts", false);
-        this.fileHelper.writeToFile(NsNativeModules.globalsFile(packages), "globals.d.ts", false);
+        this.fileHelper.writeToFile(NsNativeModules.indexFile(moduleFiles, serializedGenerics), "index.d.ts", false);
+        this.fileHelper.writeToFile(NsNativeModules.globalsFile(globalFiles), "globals.d.ts", false);
 
         if (!this.skipDeclarations) {
             writeDeclarations();
