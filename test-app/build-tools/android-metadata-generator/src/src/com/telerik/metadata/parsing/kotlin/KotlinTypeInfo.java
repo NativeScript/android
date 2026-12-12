@@ -1,4 +1,4 @@
-package com.telerik.dts;
+package com.telerik.metadata.parsing.kotlin;
 
 import kotlin.Metadata;
 import kotlin.metadata.Attributes;
@@ -15,6 +15,7 @@ import kotlin.metadata.Visibility;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.function.Function;
 import kotlin.metadata.jvm.JvmExtensionsKt;
 import kotlin.metadata.jvm.JvmFieldSignature;
 import kotlin.metadata.jvm.JvmMetadataUtil;
@@ -31,7 +32,8 @@ import org.apache.bcel.generic.Type;
 
 /**
  * What a class's @kotlin.Metadata annotation says about its declarations, for the things the
- * bytecode alone cannot express.
+ * bytecode alone cannot express. The metadata the runtime reads and the typings are both decided
+ * from it, so the two agree on which Kotlin declarations JavaScript can reach.
  *
  * The JVM has no `internal` modifier — Kotlin compiles internal declarations down to public ones —
  * so without this an internal type is indistinguishable from public API. Nullability is the same
@@ -44,15 +46,17 @@ public class KotlinTypeInfo {
 
     private static final String CONSTRUCTOR_NAME = "<init>";
 
-    static final KotlinTypeInfo NOT_KOTLIN = new KotlinTypeInfo(null, null, false);
+    public static final KotlinTypeInfo NOT_KOTLIN = new KotlinTypeInfo(null, null, null, false);
 
+    private final String className;
     private final KmDeclarationContainer container;
     // Constructors live beside the functions rather than among them, and only a class has any.
     private final KmClass kmClass;
     private final boolean internalClass;
     private KotlinTypeInfo companionInfo;
 
-    private KotlinTypeInfo(KmDeclarationContainer container, KmClass kmClass, boolean internalClass) {
+    private KotlinTypeInfo(String className, KmDeclarationContainer container, KmClass kmClass, boolean internalClass) {
+        this.className = className;
         this.container = container;
         this.kmClass = kmClass;
         this.internalClass = internalClass;
@@ -73,18 +77,27 @@ public class KotlinTypeInfo {
             return NOT_KOTLIN;
         }
 
+        return of(clazz.getClassName(), metadata);
+    }
+
+    /** For a class whose metadata has already been read; className is its binary name, with '$'. */
+    public static KotlinTypeInfo of(String className, KotlinClassMetadata metadata) {
         if (metadata instanceof KotlinClassMetadata.Class) {
             KmClass kmClass = ((KotlinClassMetadata.Class) metadata).getKmClass();
-            return new KotlinTypeInfo(kmClass, kmClass, Attributes.getVisibility(kmClass) == Visibility.INTERNAL);
+            return new KotlinTypeInfo(className, kmClass, kmClass, Attributes.getVisibility(kmClass) == Visibility.INTERNAL);
         }
         if (metadata instanceof KotlinClassMetadata.FileFacade) {
-            return new KotlinTypeInfo(((KotlinClassMetadata.FileFacade) metadata).getKmPackage(), null, false);
+            return new KotlinTypeInfo(className, ((KotlinClassMetadata.FileFacade) metadata).getKmPackage(), null, false);
         }
         if (metadata instanceof KotlinClassMetadata.MultiFileClassPart) {
-            return new KotlinTypeInfo(((KotlinClassMetadata.MultiFileClassPart) metadata).getKmPackage(), null, false);
+            return new KotlinTypeInfo(className, ((KotlinClassMetadata.MultiFileClassPart) metadata).getKmPackage(), null, false);
         }
 
         return NOT_KOTLIN;
+    }
+
+    public boolean isKotlin() {
+        return container != null;
     }
 
     public boolean isInternalClass() {
@@ -128,38 +141,56 @@ public class KotlinTypeInfo {
         return false;
     }
 
+    /** The Kotlin property a JVM field stores, as far as which callers may reach it goes. */
+    public static final class BackingProperty {
+        public final boolean internal;
+        public final boolean lateinit;
+
+        BackingProperty(boolean internal, boolean lateinit) {
+            this.internal = internal;
+            this.lateinit = lateinit;
+        }
+    }
+
     /**
-     * Whether a field the JVM sees as public belongs to an internal property: a const, @JvmField or
-     * lateinit one. A companion object's are stored on the class that declares the companion, so
-     * they are looked up in the companion's metadata. A public @JvmField or const of an internal
-     * companion is still written: it is placed on the outer class for Java to use.
+     * The property a field of this class stores, or null when it stores none. A companion object's
+     * const and @JvmField properties are stored on the class that declares the companion, so they
+     * are looked up in the companion's metadata, which classInfo gives for a binary class name.
+     * A public @JvmField or const of an internal companion is still public: it is placed on the
+     * outer class for Java to use.
      */
-    public boolean isInternalField(JavaClass clazz, String name, String descriptor) {
-        Boolean own = internalField(name, descriptor);
+    public BackingProperty backingProperty(String name, String descriptor, Function<String, KotlinTypeInfo> classInfo) {
+        BackingProperty own = ownBackingProperty(name, descriptor);
         if (own != null) {
             return own;
         }
 
         String companion = kmClass == null ? null : kmClass.getCompanionObject();
         if (companion == null) {
-            return false;
+            return null;
         }
         if (companionInfo == null) {
-            JavaClass companionClass = ClassRepo.findClass(clazz.getClassName() + "$" + companion);
-            companionInfo = companionClass == null ? NOT_KOTLIN : of(companionClass);
+            KotlinTypeInfo info = classInfo.apply(className + "$" + companion);
+            companionInfo = info == null ? NOT_KOTLIN : info;
         }
-        return Boolean.TRUE.equals(companionInfo.internalField(name, descriptor));
+        return companionInfo.ownBackingProperty(name, descriptor);
     }
 
-    // Null when no property here is backed by that field.
-    private Boolean internalField(String name, String descriptor) {
+    public boolean isInternalField(String name, String descriptor, Function<String, KotlinTypeInfo> classInfo) {
+        BackingProperty property = backingProperty(name, descriptor, classInfo);
+        return property != null && property.internal;
+    }
+
+    private BackingProperty ownBackingProperty(String name, String descriptor) {
         for (KmProperty property : properties()) {
             JvmFieldSignature field = JvmExtensionsKt.getFieldSignature(property);
             if (field != null && field.getName().equals(name) && field.getDescriptor().equals(descriptor)) {
+                boolean lateinit = Attributes.isLateinit(property);
                 // A lateinit property's backing field takes its setter's visibility.
-                return Attributes.isLateinit(property)
+                boolean internal = lateinit
                         ? isInternal(property, property.getSetter())
                         : Attributes.getVisibility(property) == Visibility.INTERNAL;
+                return new BackingProperty(internal, lateinit);
             }
         }
         return null;

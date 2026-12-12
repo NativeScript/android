@@ -1,6 +1,7 @@
 package com.telerik.dts;
 
 import com.telerik.InputParameters;
+import com.telerik.metadata.parsing.kotlin.KotlinTypeInfo;
 
 import org.apache.bcel.classfile.AnnotationEntry;
 import org.apache.bcel.classfile.Attribute;
@@ -317,7 +318,7 @@ public class DtsApi {
                     for (FieldOrMethod member : members) {
                         if (member instanceof Field && !member.isStatic() && supertypeMethodNames.contains(member.getName())
                                 && isWrittenField((Field) member, currClass)
-                                && !this.currentClassKotlin.isInternalField(currClass, member.getName(), member.getSignature())) {
+                                && !this.currentClassKotlin.isInternalField(member.getName(), member.getSignature(), this::kotlinInfoOf)) {
                             clashingFieldNames.add(member.getName());
                         }
                     }
@@ -1677,7 +1678,7 @@ public class DtsApi {
 
     // Counts only the members the supertype's own declaration is written with.
     private void addSupertypeInstanceMembers(JavaClass supertype) {
-        KotlinTypeInfo kotlin = kotlinInfoCache.computeIfAbsent(supertype.getClassName(), name -> KotlinTypeInfo.of(supertype));
+        KotlinTypeInfo kotlin = kotlinInfoOf(supertype.getClassName());
         Set<String> methodNames = new HashSet<>();
         for (Method m : supertype.getMethods()) {
             if (m.isSynthetic() || (!m.isPublic() && !m.isProtected())) {
@@ -1693,7 +1694,7 @@ public class DtsApi {
         List<Field> fields = new ArrayList<>();
         for (Field f : supertype.getFields()) {
             if (!f.isStatic() && !f.isSynthetic() && (f.isPublic() || f.isProtected()) && isWrittenField(f, supertype)
-                    && !kotlin.isInternalField(supertype, f.getName(), f.getSignature())) {
+                    && !kotlin.isInternalField(f.getName(), f.getSignature(), this::kotlinInfoOf)) {
                 fields.add(f);
             }
         }
@@ -1711,6 +1712,13 @@ public class DtsApi {
                 supertypeFieldNames.add(f.getName());
             }
         }
+    }
+
+    private KotlinTypeInfo kotlinInfoOf(String className) {
+        return kotlinInfoCache.computeIfAbsent(className, name -> {
+            JavaClass clazz = ClassRepo.findClass(name);
+            return clazz == null ? KotlinTypeInfo.NOT_KOTLIN : KotlinTypeInfo.of(clazz);
+        });
     }
 
     private JavaClass getSuperClass(JavaClass clazz) {
@@ -1856,7 +1864,7 @@ public class DtsApi {
 
         if (shouldIgnoreMember(fieldName)) return;
 
-        if (this.currentClassKotlin.isInternalField(clazz, fieldName, f.getSignature())) {
+        if (this.currentClassKotlin.isInternalField(fieldName, f.getSignature(), this::kotlinInfoOf)) {
             return;
         }
 

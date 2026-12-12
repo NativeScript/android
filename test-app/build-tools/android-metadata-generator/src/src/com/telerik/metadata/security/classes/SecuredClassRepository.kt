@@ -38,6 +38,9 @@ object SecuredClassRepository {
         return SecuredNativeClassDescriptor(false, NativeClassDescriptor.Missing)
     }
 
+    /** For reading what a class declares on behalf of another, which the filters do not apply to. */
+    fun findClassIgnoringFilters(className: String): NativeClassDescriptor? = findClassFromProviders(className)
+
     fun findNearestAllowedClass(className: String): SecuredNativeClassDescriptor {
         var clazz: NativeClassDescriptor? = findClassFromProviders(className)
 
