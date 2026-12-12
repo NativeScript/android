@@ -167,6 +167,16 @@ public class ClassRepo {
 		return versions;
 	}
 
+	/** The library of the first input that has the class. */
+	public static Library libraryOf(String className) {
+		for (ClassMapProvider classMapProvider : cachedProviders) {
+			if (classMapProvider.getClassMap().containsKey(className)) {
+				return classMapProvider.getLibrary();
+			}
+		}
+		return null;
+	}
+
 	public static JavaClass findSuperClass(String className) {
 		JavaClass clazz = null;
 		for (ClassMapProvider classMapProvider : cachedSuperProviders) {

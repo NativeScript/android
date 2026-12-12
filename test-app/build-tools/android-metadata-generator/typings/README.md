@@ -115,7 +115,10 @@ There is an option **all-generic-implements** which is disabled by default which
 ## Finding package dependencies
 `ns typings android` in a NativeScript app picks a library's jars and aars from the Gradle cache and runs this tool on them.
 
-Building the app with `TNS_TYPESCRIPT_DECLARATIONS_PATH` set (or with `-PgenerateTypings=true`, which writes to `platforms/android/build-tools/typings`) makes the metadata step write `android.d.ts` for every library the app depends on and its own classes, from the metadata it just built: the `.mdg` filters apply to the typings too. The platform's classes and the runtime's own are referred to but not declared; `@nativescript/types-android` declares the platform's.
+Building the app with `TNS_TYPESCRIPT_DECLARATIONS_PATH` set (or with `-PgenerateTypings=true`, which writes to `platforms/android/build-tools/typings`) makes the metadata step write typings for everything the app can reach, from the metadata it just built, so the `.mdg` filters apply to the typings too. There is a file per library, as with `--per-library`: `android!platform.d.ts` for the compile SDK's platform, `android!<group>.<artifact>.d.ts` for each dependency, with its version in the file's header, and `android!<project>.d.ts` for the app's own classes. A program includes the ones it uses; the platform's file repeats what `@nativescript/types-android` declares, so include one or the other. The runtime's own classes are referred to but not declared.
+
+## One file per library
+`--per-library` writes `android!<library>.d.ts` for each input instead of `android.d.ts`, named after the jar or aar without its version, so that a project's references keep working across upgrades. It cannot be combined with `--ns-native-modules`, which writes a file per package.
 
 ## AndroidX specifics
 

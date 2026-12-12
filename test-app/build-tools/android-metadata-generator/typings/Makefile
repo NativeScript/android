@@ -35,9 +35,14 @@ test-kotlin-fixture-modules-generics: fixture
 	java -jar $(JAR) --input $(FIXTURE_JAR) --output out/kotlin-fixture-modules-generics --ns-native-modules --generics
 	diff -r out/kotlin-fixture-modules-generics test/expected-output/kotlin-fixture-modules-generics
 
-test: test-compare-output test-kotlin-fixture test-kotlin-fixture-modules test-kotlin-fixture-generics test-kotlin-fixture-modules-generics
+test-per-library: fixture
+	rm -rf out/per-library
+	java -jar $(JAR) --input $(FIXTURE_JAR) libs/androidx/1.0.0/collection-1.1.0-alpha01.jar --output out/per-library --per-library
+	diff -r out/per-library test/expected-output/per-library
+
+test: test-compare-output test-kotlin-fixture test-kotlin-fixture-modules test-kotlin-fixture-generics test-kotlin-fixture-modules-generics test-per-library
 
 test-typecheck:
 	cd test/typecheck && npm ci --no-audit --no-fund && node check.mjs
 
-.PHONY: jar fixture test test-typecheck test-compare-output test-kotlin-fixture test-kotlin-fixture-modules test-kotlin-fixture-generics test-kotlin-fixture-modules-generics
+.PHONY: jar fixture test test-typecheck test-compare-output test-kotlin-fixture test-kotlin-fixture-modules test-kotlin-fixture-generics test-kotlin-fixture-modules-generics test-per-library

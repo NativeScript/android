@@ -52,12 +52,13 @@ public class Main {
 	// class type parameters are kept in every class, instead of all three being erased
 	private static final String GENERICS = "--generics";
 
+	private static final String PER_LIBRARY = "--per-library";
 	private static final String HELP = "--help";
 
 	private static final Set<String> KNOWN_FLAGS = new LinkedHashSet<>(Arrays.asList(
 			OUT_DIR, INPUT_JARS, SUPER_JARS, CLASS_MODE, INPUT_GENERICS,
 			ALL_GENERIC_IMPLEMENTS, SKIP_DECLARATIONS, IGNORE_OBFUSCATED, MERGE_CLASS_VERSIONS,
-			NULLABLE_UNKNOWN_TYPES, API_VERSIONS, MIN_SDK, NS_NATIVE_MODULES, GENERICS, HELP));
+			NULLABLE_UNKNOWN_TYPES, API_VERSIONS, MIN_SDK, NS_NATIVE_MODULES, GENERICS, PER_LIBRARY, HELP));
 
 	// Options that existed before the move to double dash, and so are still answered to with one.
 	// Anything added since is double dash only, which is where the rest of these are headed too.
@@ -141,6 +142,9 @@ public class Main {
 				case GENERICS:
 					inputParameters.setGenerics(booleanValue(flag, inlineValue));
 					break;
+				case PER_LIBRARY:
+					inputParameters.setPerLibrary(booleanValue(flag, inlineValue));
+					break;
 				case IGNORE_OBFUSCATED:
 					inputParameters.setIgnoreObfuscatedNameLength(parseNumber(flag, valueOf(flag, inlineValue, args, i)));
 					if (inlineValue == null) i++;
@@ -181,6 +185,10 @@ public class Main {
 				System.err.println("dts-generator: merging without " + API_VERSIONS + " leaves the members that only"
 						+ " older platforms have indistinguishable from current ones");
 			}
+		}
+
+		if (inputParameters.getPerLibrary() && inputParameters.getNsNativeModules()) {
+			throw new IllegalArgumentException(PER_LIBRARY + " cannot be combined with " + NS_NATIVE_MODULES + ", which writes a file per package");
 		}
 
 		if (inputParameters.getInputJars().isEmpty()) {
@@ -346,6 +354,7 @@ public class Main {
 		option(out, API_VERSIONS + " <file>", "An Android platform's data/api-versions.xml, from which classes and members are annotated with the API level they appeared in and, where they did not survive, the level that deprecated or removed them. Worth passing whenever definitions are merged from several platforms, since a member no current platform has otherwise reads as though it were still there. An SDK stripped to android.jar alone does not carry this file.");
 		option(out, MIN_SDK + " <n>", "The lowest API level the definitions are meant for, below which an @since is left off as saying nothing. Defaults to " + InputParameters.DEFAULT_MIN_SDK + ". Only read alongside " + API_VERSIONS + ".");
 		option(out, NS_NATIVE_MODULES, "Write the definitions as ns:native modules, one 'ns:native/android/<package>' per Java package, instead of android.d.ts. Each package gets ns!<package>.d.ts, which declares the module, and global!<package>.d.ts, which aliases it under its global namespace; index.d.ts references every module file and globals.d.ts every alias file. Every file references the files it depends on, so a program can include just the packages it uses.");
+		option(out, PER_LIBRARY, "Write a file per input jar, aar or class directory instead of android.d.ts, named android!<library>.d.ts after its file without the version, so that a program can include just the libraries it uses and keep including them across upgrades. The files refer to each other's classes, so a class whose library is left out is unknown to the rest.");
 		option(out, GENERICS, "Write more of what generic signatures say. Generic methods declare their type parameters, so that <T extends View> T findViewById(int) is written as findViewById<T extends android.view.View>(id: number): T rather than returning android.view.View, a wildcard is written as its bound, so that Collection<? extends E> is Collection<E> rather than Collection<any>, and a class's type parameters are kept even when it extends a class other than java.lang.Object, with inherited members written in terms of the type arguments the class passes to its supertypes. Off by default for now; it is meant to become the default. Constructors are always written erased, since TypeScript constructors take no type parameters, and an unbounded wildcard stays any.");
 		option(out, HELP, "Print this message.");
 	}

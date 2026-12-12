@@ -25,6 +25,7 @@ public class Generator {
     private static final String TYPINGS_ARGUMENT_BEGINNING = "typings=";
     private static final String MDG_OUTPUT_DIR = "mdg-output-dir.txt";
     private static final String MDG_JAVA_DEPENDENCIES = "mdg-java-dependencies.txt";
+    private static final String MDG_TYPINGS_LIBRARIES = "mdg-typings-libraries.txt";
     private static final String MDG_WHITELIST = "whitelist.mdg";
     private static final String MDG_BLACKLIST = "blacklist.mdg";
     private static final String METADATA_JAVA_OUT = "mdg-java-out.txt";
@@ -84,7 +85,7 @@ public class Generator {
             }
 
             if (typingsOutputDir != null) {
-                AppTypings.write(typingsOutputDir);
+                AppTypings.write(typingsOutputDir, new File(MDG_TYPINGS_LIBRARIES));
             }
         } catch (Throwable ex) {
             System.err.println(String.format("Error executing Metadata Generator: %s", ex.getMessage()));

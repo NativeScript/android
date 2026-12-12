@@ -8,10 +8,16 @@ import java.util.Map;
 public class ClassMap implements ClassMapProvider {
 	private final String path;
 	private final Map<String, JavaClass> classMap;
+	private final Library library;
 
 	public ClassMap(String path, Map<String, JavaClass> classMap) {
+		this(path, classMap, Library.fromPath(path));
+	}
+
+	public ClassMap(String path, Map<String, JavaClass> classMap, Library library) {
 		this.path = path;
 		this.classMap = classMap;
+		this.library = library;
 	}
 
 	@Override
@@ -22,5 +28,10 @@ public class ClassMap implements ClassMapProvider {
 	@Override
 	public String getPath() {
 		return path;
+	}
+
+	@Override
+	public Library getLibrary() {
+		return library;
 	}
 }

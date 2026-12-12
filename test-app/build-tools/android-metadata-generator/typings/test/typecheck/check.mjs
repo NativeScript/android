@@ -35,6 +35,12 @@ const checks = [
     { files: ["../expected-output/kotlin-fixture/android.d.ts"], allErrors: true },
     { files: ["../expected-output/kotlin-fixture-generics/android.d.ts"], allErrors: true },
     { files: ["../expected-output/android.d.ts"], allErrors: false },
+    // A library's file alone, then with another library's next to it.
+    { files: ["../expected-output/per-library/android!kotlin-fixture.d.ts"], allErrors: true },
+    {
+        files: ["../expected-output/per-library/android!kotlin-fixture.d.ts", "../expected-output/per-library/android!collection.d.ts"],
+        allErrors: false,
+    },
     {
         files: [...moduleFiles, "ns-native-usage.ts"],
         extraRoots: ["ns-native-bridge.d.ts"],

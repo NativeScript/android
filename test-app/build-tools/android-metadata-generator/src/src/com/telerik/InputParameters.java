@@ -22,6 +22,7 @@ public class InputParameters {
     private boolean mergeClassVersions;
     private boolean nullableUnknownTypes;
     private boolean nsNativeModules;
+    private boolean perLibrary;
     private boolean generics;
     private int ignoreObfuscatedNameLength;
     private File apiVersions;
@@ -87,6 +88,10 @@ public class InputParameters {
     public boolean getNsNativeModules() { return this.nsNativeModules; }
 
     public void setNsNativeModules(boolean nsNativeModules) { this.nsNativeModules = nsNativeModules; }
+
+    public boolean getPerLibrary() { return this.perLibrary; }
+
+    public void setPerLibrary(boolean perLibrary) { this.perLibrary = perLibrary; }
 
     public boolean getGenerics() { return this.generics; }
 

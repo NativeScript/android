@@ -17,6 +17,8 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Enumeration;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -39,6 +41,7 @@ public class Generator {
     private String outFileName;
     private String declarationsFileName;
     private boolean nsNativeModules;
+    private boolean perLibrary;
 
     public void start(InputParameters inputParameters) throws Exception {
         init(inputParameters);
@@ -79,6 +82,7 @@ public class Generator {
         this.outFileName = FileHelper.DEFAULT_DTS_FILE_NAME;
         this.declarationsFileName = FileHelper.DEFAULT_DECLARATIONS_FILE_NAME;
         this.nsNativeModules = inputParameters.getNsNativeModules();
+        this.perLibrary = inputParameters.getPerLibrary();
     }
 
     private void generate(ExposedApi exposedApi) throws Exception {
@@ -87,6 +91,8 @@ public class Generator {
 
         if (nsNativeModules) {
             generateModules();
+        } else if (perLibrary) {
+            generateDtsPerLibrary();
         } else {
             generateDts();
         }
@@ -165,6 +171,61 @@ public class Generator {
         }
 
         if(!this.skipDeclarations) {
+            this.writeDeclarations();
+        }
+    }
+
+    private void generateDtsPerLibrary() throws Exception {
+        loadGenerics();
+
+        Map<String, Set<String>> classesByFile = new LinkedHashMap<>();
+        while (ClassRepo.hasNext()) {
+            List<JavaClass> classFiles = ClassRepo.getNextClassGroup();
+            if (classFiles.isEmpty()) {
+                continue;
+            }
+            Library library = ClassRepo.libraryOf(classFiles.get(0).getClassName());
+            String generatedContent = this.dtsApi.generateDtsContent(classFiles);
+            if (library == null || generatedContent.length() == 0) {
+                continue;
+            }
+
+            String fileName = library.getFileName();
+            if (!classesByFile.containsKey(fileName)) {
+                // Generated overloads and namespace merges trip lint rules no one can act on in this file.
+                StringBuilder header = new StringBuilder("/* eslint-disable */\n// ").append(library.getDescription()).append('\n');
+                if (!this.skipDeclarations) {
+                    header.append(String.format("/// <reference path=\"%s\"/>\n", this.declarationsFileName));
+                }
+                this.fileHelper.writeToFile(header.toString(), fileName, false);
+                classesByFile.put(fileName, new HashSet<>());
+            }
+            this.fileHelper.writeToFile(generatedContent, fileName, true);
+            for (JavaClass javaClass : classFiles) {
+                classesByFile.get(fileName).add(javaClass.getClassName().replace('$', '.'));
+            }
+        }
+
+        for (Map.Entry<String, Set<String>> file : classesByFile.entrySet()) {
+            String fileName = file.getKey();
+            String content = this.fileHelper.readFileContent(fileName);
+            String replacedContent = DtsApi.replaceGenericsInText(content);
+            if (!content.equals(replacedContent)) {
+                this.fileHelper.writeToFile(replacedContent, fileName, false);
+            }
+
+            StringBuilder generics = new StringBuilder();
+            for (Tuple<String, Integer> generic : DtsApi.generics) {
+                if (file.getValue().contains(generic.x)) {
+                    generics.append(String.format("//%s:%s\n", generic.x, generic.y));
+                }
+            }
+            if (generics.length() > 0) {
+                this.fileHelper.writeToFile("//Generics information:\n" + generics, fileName, true);
+            }
+        }
+
+        if (!this.skipDeclarations) {
             this.writeDeclarations();
         }
     }
