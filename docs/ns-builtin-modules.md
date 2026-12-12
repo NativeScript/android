@@ -377,9 +377,140 @@ finding native symbols. It exists on every platform with whatever members that
 platform supports, so a feature check (`"Pointer" in interop`) is how portable
 code asks; a member a platform lacks is absent, never present-but-throwing.
 
-On Android the namespace is **empty**: Android has none of the native-memory
-members iOS exports here (`Pointer`, `Reference`, `sizeof`, …). It is still a
-frozen module, so `import * as interop from "ns:interop"` resolves everywhere.
+On Android the namespace holds the native-subclass contract every platform
+shares, `NativeClass` and `initializer`, and none of the native-memory members
+iOS exports here (`Pointer`, `Reference`, `sizeof`, …).
+
+#### Native classes
+
+An ES class extending a Java class or interface (`class MyView extends
+android.view.View {}`) is a native subclass (NativeScript/rfcs#56). Every one
+must be decorated with `NativeClass`; the runtime still registers an
+undecorated one, with a warning naming it. The runtime registers a class the
+first time it is used, reading its options, static members and prototype; code
+that runs during that read (a static getter, an accessor on the prototype) and
+uses the class throws a `TypeError`.
+
+A class without a constructor of its own is created as its Java class is:
+`new MyView(context)` runs the Java constructor those arguments resolve to.
+`super(context, attrs)` in a constructor does the same.
+
+A constructor runs for every instance, including the ones Java creates, so a
+class that declares one takes a single options object: its own fields when JS
+creates the instance, and `[initializer.native]` when Java does. That object is
+then either passed on to `super(options)` or replaced by the Java constructor's
+arguments:
+
+- `[initializer.native]` is present when Java started the construction, and the
+  options then hold nothing else besides `[initializer.args]`, the arguments
+  Java constructed with; a constructor typed `Args<T>` sees that key as
+  `undefined`, so one that reads them declares their types as `Args<T, I>`.
+  `[initializer.native]` is a frozen `{ signature, args }`: the JNI signature of
+  the Java constructor that ran, such as `(Landroid/content/Context;)V`, and the
+  same array as `[initializer.args]`. Java has already run its constructor, so
+  `super(...)` attaches to that instance whatever it is given; arguments other
+  than Java's are ignored, with a warning once per class.
+- When JS starts the construction, `super(...)` takes the Java constructor's
+  arguments positionally, or the options themselves, which run the constructor
+  with no parameters. Any object literal is options (`long(...)` and the other
+  casts are arguments); its `[initializer.args]`, an array, lists the Java
+  constructor's arguments instead: `super({ [initializer.args]: [context] })` is
+  `super(context)`. A Java class takes the same object:
+  `new android.view.View({ [initializer.args]: [context] })`.
+
+While Java constructs an instance, the first construction of that class to reach
+`super()` without Java's options takes Java's instance, so a constructor that
+creates another instance of its own class does so after `super()`.
+
+*Platform note (Android):* an instance Java creates has no JS object until its
+constructor reaches `super()`. JS that gets hold of the Java instance before
+then gets a plain Java object, not an instance of the class, and later lookups
+return that same plain object. JS can get hold of it through a Java field that
+the base constructor set, read by a static getter during the class's
+registration, by the constructor before `super()`, or by an `error` listener
+for that constructor. This is unsupported.
+
+*Platform note (Android):* a Java constructor that calls a method the class
+overrides runs the class's constructor at that call, before the Java
+constructor returns, so it can see Java fields not yet set. Those options carry
+a `null` signature and no arguments: the Java constructor is still running.
+Prebuilt `Application`, `Service` and `androidx.work` worker subclasses also see
+a `null` signature and no arguments. An `Application` initializes when the
+runtime starts and a `Service` in `onCreate`, both outside the constructor. A
+worker initializes in its constructor, on the main thread, without the
+constructor's arguments.
+A class the static binding generator prebuilt does not support that call yet:
+it throws, and the Java construction fails.
+
+A class whose Java base has a constructor with no parameters passes the options
+on; one whose base has none passes them on only when Java created the instance:
+
+```ts
+import { NativeClass, initializer, type Args } from "ns:interop";
+
+@NativeClass({ android: { interfaces: [android.view.View.OnClickListener] } })
+class ClickHandler extends java.lang.Object {
+  owner?: Owner;
+  constructor(options: Args<{ owner: Owner }>) {
+    super(options);
+    if (!options[initializer.native]) this.owner = options.owner;
+  }
+  onClick(view: android.view.View) {}
+}
+new ClickHandler({ owner });
+
+@NativeClass()
+class Badge extends android.widget.TextView {
+  label = "";
+  constructor(options: Args<{ context: android.content.Context; label: string }>) {
+    if (options[initializer.native]) {
+      super(options);
+    } else {
+      super(options.context);
+      this.label = options.label;
+    }
+  }
+}
+new Badge({ context, label: "new" });
+```
+
+The generated Android typings check this: a subclass's constructor must accept
+the options Java passes, and `super(options)` from JS type-checks only over a
+base with a constructor without parameters.
+
+A class Java creates by name, such as an activity, needs no constructor:
+
+```ts
+@NativeClass({ name: "org.example.MainActivity" })
+class MainActivity extends androidx.appcompat.app.AppCompatActivity {
+  onCreate(savedInstanceState: android.os.Bundle) {
+    super.onCreate(savedInstanceState);
+  }
+}
+```
+
+Options:
+
+| option | Android |
+|---|---|
+| `name` | The Java class's fully qualified name. Set it for a class Java creates by name: an activity or service the manifest lists, a fragment Android restores. Without it the runtime names the class after where it is defined. |
+| `android.interfaces` | Java interfaces the class implements besides what it extends. Deprecated, but still read when this option is absent, with a warning: a `static interfaces` array, and the prototype `interfaces` that `@Interfaces` sets. With this option set, those are ignored, also with a warning. Changing a class's interfaces after it is defined is undefined behavior. |
+| `eager` | Registers the class when it is defined rather than on first use. |
+| `id` | Reserved for tooling; checked to be a string. |
+
+The Java class of an ES class that extends another ES class extends that
+class's Java class. Extending another ES class is supported on a best-effort
+basis only, and that support may be dropped at any time; the static binding
+generator does not prebuild such a class. A class may not define `init`, the
+constructor hook `extend()` classes use.
+
+The static binding generator prebuilds a decorated class into the APK when it
+can read it from the compiled script: the base a Java type it can name, the
+options literals, the methods plainly named. It warns about each native
+subclass it does not prebuild and why; the runtime generates those classes
+when they are first used, which a class Java creates by name before any script
+runs cannot wait for. Classes extending another ES class are always generated
+at runtime.
 
 ### `ns:interop/android`
 
@@ -389,15 +520,19 @@ is not registered and fails like any unknown builtin.
 | export | description |
 |---|---|
 | `long(x)`, `byte(x)`, `short(x)`, `char(x)`, `float(x)`, `double(x)` | Mark a JS value as the named Java primitive, for overload resolution and argument conversion: `method(long("123456789012"))` picks the `long` overload and passes the full 64-bit value. Each takes exactly one argument. |
-| `newArray(type, length)` | Creates a Java array of `length` elements. `type` is a primitive type name (`"int"`, `"char"`, `"boolean"`, …), a fully qualified Java class name (`"java.lang.String"`), or a Java class constructor (`java.lang.String`). Throws on any other arity, a non-integer or negative length, or a class name that does not resolve. |
+| `newJavaArray(type, length)` | Creates a Java array of `length` elements. `type` is a primitive type name (`"int"`, `"char"`, `"boolean"`, …), a fully qualified Java class name (`"java.lang.String"`), or a Java class constructor (`java.lang.String`). Throws on any other arity, a non-integer or negative length, or a class name that does not resolve. |
 
 ```js
-import { long, newArray } from "ns:interop/android";
+import { long, newJavaArray } from "ns:interop/android";
 
-const bytes = newArray("byte", 1024); // byte[1024]
-const names = newArray(java.lang.String, 3); // String[3]
+const bytes = newJavaArray("byte", 1024); // byte[1024]
+const names = newJavaArray(java.lang.String, 3); // String[3]
 someJavaObject.setTimestamp(long(Date.now()));
 ```
+
+Its typings also export `JavaArray<T>`, the type of a Java array
+(`{ length: number; [index: number]: T }`), which the generated Android
+typings use for every array parameter and return value.
 
 ### Legacy globals
 
@@ -410,12 +545,14 @@ exports** — the very same function objects, per realm:
 |---|---|
 | `interop.escapeException` | `ns:runtime`'s `escapeException` |
 | `long`, `byte`, `short`, `char`, `float`, `double` (Android) | `ns:interop/android`'s members of those names |
-| `Array.create` (Android) | `ns:interop/android`'s `newArray` |
+| `Array.create` (Android) | `ns:interop/android`'s `newJavaArray` |
 
 The global `interop` object, the cast globals and `Array.create` are ordinary
 writable, enumerable, configurable data properties. On Android the global
-`interop` has exactly one member, `escapeException`; it is a plain object, not
-the `ns:interop` namespace. New code should import from the modules.
+`interop` has two members, `escapeException` and `ns:interop`'s
+`initializer`; it is a plain object, not the `ns:interop` namespace. The global
+`NativeClass` is `ns:interop`'s, non-enumerable. New code should import from
+the modules.
 
 ### `ns:native`
 

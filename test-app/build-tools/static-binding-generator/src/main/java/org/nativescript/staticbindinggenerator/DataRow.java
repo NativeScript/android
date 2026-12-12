@@ -9,6 +9,8 @@ public class DataRow {
 
     private final String DELIMITER = "\\*";
     private final int ELEMENT_NUMBER = 9;
+    // An optional last field marks the row of an ES class decorated with NativeClass.
+    private static final String ES_CLASS_MARKER = "es";
     private final String row;
     private String baseClassname;
     private String suffix;
@@ -20,6 +22,7 @@ public class DataRow {
     private String filename;
     private String jsFilename;
     private String[] interfaces;
+    private boolean esClass;
 
     public DataRow(String row) {
         this.row = row;
@@ -87,12 +90,22 @@ public class DataRow {
         return interfaces;
     }
 
+    /**
+     * Whether the row is an ES class decorated with NativeClass rather than an extend()
+     * or an interface implementation object.
+     */
+    public boolean isESClass() {
+        return esClass;
+    }
+
     private void parse(String row) {
         String[] data = row.split(DELIMITER, -1);
-        if (data.length != ELEMENT_NUMBER) {
+        boolean hasESClassMarker = data.length == ELEMENT_NUMBER + 1 && data[ELEMENT_NUMBER].equals(ES_CLASS_MARKER);
+        if (data.length != ELEMENT_NUMBER && !hasESClassMarker) {
 //            throw new IllegalArgumentException("Wrong number of elements " + data.length + " (Expected " + ELEMENT_NUMBER +")\n" + row);
             return;
         }
+        esClass = hasESClassMarker;
 
         baseClassname = data[0];
         file = data[1];
@@ -125,6 +138,7 @@ public class DataRow {
                 ", filename='" + filename + '\'' +
                 ", jsFilename='" + jsFilename + '\'' +
                 ", interfaces=" + Arrays.toString(interfaces) +
+                ", esClass=" + esClass +
                 '}';
     }
 }

@@ -4,6 +4,7 @@
 #include "Base64.h"
 #include "BuiltinLoader.h"
 #include "Messaging.h"
+#include "NsBuiltinModules.h"
 #include "StructuredSerialization.h"
 #include "TextEncoding.h"
 
@@ -35,7 +36,13 @@ MaybeLocal<Object> BuiltinExports(Local<Context> context) {
     return BuiltinLoader::GetExports(context, id, nullptr);
 }
 
+MaybeLocal<Object> NsInteropExports(Local<Context> context) {
+    return NsBuiltinModules::GetExports(context, "ns:interop");
+}
+
 constexpr LazyGlobalEntry kLazyGlobals[] = {
+        // The compat spelling of ns:interop's NativeClass.
+        {"NativeClass", "NativeClass", NsInteropExports},
         {"TextEncoder", "TextEncoder", TextEncoding::GetExports},
         {"TextDecoder", "TextDecoder", TextEncoding::GetExports},
         {"atob", "atob", Base64::GetExports},

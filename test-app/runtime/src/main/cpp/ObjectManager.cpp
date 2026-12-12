@@ -425,7 +425,7 @@ Local<Object> ObjectManager::JsObjectFor(ObjectWeakCallbackState* state) {
 }
 
 void ObjectManager::ReleaseUnwrappedArgs(const JavaCallArgs& args) {
-  if (args.converted || args.count == 0) {
+  if (args.converted || args.count <= 0) {
     return;
   }
   JEnv env;
@@ -456,6 +456,26 @@ void ObjectManager::ReleaseUnwrappedArgs(const JavaCallArgs& args) {
     }
   }
 
+  if (pending != nullptr) {
+    raw->Throw(pending);
+    raw->DeleteLocalRef(pending);
+  }
+}
+
+void ObjectManager::ReleaseIfUnlinked(int javaObjectID) {
+  AssertIsolateLocked();
+  if (HasJsObject(javaObjectID) || FindCanaryRecord(javaObjectID) != nullptr) {
+    return;
+  }
+  JEnv env;
+  JNIEnv* raw = env;
+  // Runs after the failure was rethrown to Java; keep that exception for the caller.
+  jthrowable pending = raw->ExceptionOccurred();
+  raw->ExceptionClear();
+  raw->CallVoidMethod(m_javaRuntimeObject, RELEASE_NATIVE_INSTANCE_METHOD_ID, javaObjectID);
+  if (raw->ExceptionCheck()) {
+    raw->ExceptionClear();
+  }
   if (pending != nullptr) {
     raw->Throw(pending);
     raw->DeleteLocalRef(pending);

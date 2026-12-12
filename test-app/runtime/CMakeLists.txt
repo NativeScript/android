@@ -260,6 +260,7 @@ add_library(
         src/main/cpp/ManualInstrumentation.cpp
         src/main/cpp/MetadataMethodInfo.cpp
         src/main/cpp/MetadataNode.cpp
+        src/main/cpp/MetadataNodeESClasses.cpp
         src/main/cpp/MetadataReader.cpp
         src/main/cpp/MetadataTreeNode.cpp
         src/main/cpp/MetadataEntry.cpp

@@ -3,7 +3,8 @@
  *	(docs/ns-builtin-modules.md): the module, its namespace(), resolve() and tryResolve()
  *	functions, the namespace objects and modules of `ns:native/<platform>/<namespace>`,
  *	and the Java types read from them, through local constants, destructuring, ES imports,
- *	`require()`, `import()`, and the module factories webpack emits for externals.
+ *	`require()`, `import()`, and the module factories webpack emits for externals. The same
+ *	paths reach `ns:interop`'s NativeClass, which marks the ES classes the generator prebuilds.
  *
  *	evaluate() returns null for anything that is not one of these values, so callers keep
  *	their own handling of every other expression.
@@ -15,6 +16,8 @@ var MAX_DEPTH = 64;
 // expressions that read a binding twice (`a || a`) re-evaluate it exponentially often.
 var MAX_WORK = 10000;
 var NS_NATIVE = "ns:native";
+// Followed only for its NativeClass export, which marks the classes the generator prebuilds.
+var NS_INTEROP = "ns:interop";
 var FUNCTION_NAMES = ["namespace", "resolve", "tryResolve"];
 var JAVA_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 var PACKAGE_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/;
@@ -58,6 +61,9 @@ function moduleValue(specifier, node) {
     if (specifier === NS_NATIVE) {
         return fns();
     }
+    if (specifier === NS_INTEROP) {
+        return { kind: "interop" };
+    }
     if (specifier.indexOf(NS_NATIVE + "/") !== 0) {
         return null;
     }
@@ -84,6 +90,9 @@ function esModuleValue(specifier, node) {
 function asEsModule(value) {
     if (value.kind === "esm" || value.kind === "unresolved") {
         return value;
+    }
+    if (value.kind === "interop") {
+        return esm(value, { NativeClass: { kind: "nativeClass" } });
     }
     return esm(value, value.kind === "fns" ? fnMembers() : {});
 }
@@ -176,7 +185,7 @@ function create(options) {
             return externals[key];
         }
         // In development builds and in ES module output the id is the request.
-        if (typeof id === "string" && id.indexOf(NS_NATIVE) === 0) {
+        if (typeof id === "string" && (id.indexOf(NS_NATIVE) === 0 || id === NS_INTEROP)) {
             return isEsModuleFile ? esModuleValue(id, node) : moduleValue(id, node);
         }
         return null;
@@ -191,6 +200,8 @@ function create(options) {
                 return value;
             case "fns":
                 return FUNCTION_NAMES.indexOf(name) !== -1 ? { kind: "fn", name: name } : null;
+            case "interop":
+                return name === "NativeClass" ? { kind: "nativeClass" } : null;
             case "esm":
                 if (name === "default") {
                     return value.def;
@@ -479,11 +490,18 @@ function create(options) {
         if (types.isIdentifier(node)) {
             var binding = scope && scope.getBinding(node.name);
             if (!binding) {
+                if (node.name === "NativeClass") {
+                    return { kind: "nativeClass" };
+                }
                 return node.name === "__webpack_require__" ? { kind: "wreq" } : null;
             }
             return evaluateBinding(binding, node.name, node, depth);
         }
         if (types.isMemberExpression(node) || types.isOptionalMemberExpression(node)) {
+            if ((isFreeIdentifier(node.object, scope, "globalThis") || isFreeIdentifier(node.object, scope, "global")) &&
+                memberName(node, scope) === "NativeClass") {
+                return { kind: "nativeClass" };
+            }
             var object = evaluate(node.object, scope, depth + 1);
             if (!isNsValue(object)) {
                 return null;
@@ -532,7 +550,7 @@ function create(options) {
      */
     function javaType(node, scope) {
         var value = evaluate(node, scope);
-        if (!isNsValue(value)) {
+        if (!isNsValue(value) || value.kind === "interop" || value.kind === "nativeClass") {
             return null;
         }
         if (value.kind === "type") {
@@ -561,9 +579,16 @@ function create(options) {
         };
     }
 
+    // Whether an expression is ns:interop's NativeClass, imported or the global.
+    function isNativeClass(node, scope) {
+        var value = evaluate(node, scope);
+        return isNsValue(value) && value.kind === "nativeClass";
+    }
+
     return {
         evaluate: failClosed(evaluate, unresolved("the expression is too costly to evaluate")),
         javaType: failClosed(javaType, { status: "unresolved" }),
+        isNativeClass: failClosed(isNativeClass, false),
     };
 }
 
@@ -609,4 +634,5 @@ module.exports = {
     create: create,
     collectExternals: collectExternals,
     NS_NATIVE: NS_NATIVE,
+    NS_INTEROP: NS_INTEROP,
 };

@@ -3,10 +3,10 @@ var CAST_NAMES = ["long", "byte", "short", "char", "float", "double"];
 describe("ns:interop", function () {
     var nsInterop = require("ns:interop");
 
-    // Android has none of the cross-platform interop members iOS exports.
-    it("is an empty frozen namespace", function () {
+    // Android has only the native-subclass members of the cross-platform surface.
+    it("is a frozen namespace of the native-subclass members", function () {
         expect(Object.isFrozen(nsInterop)).toBe(true);
-        expect(Object.keys(nsInterop)).toEqual([]);
+        expect(Object.keys(nsInterop).sort()).toEqual(["NativeClass", "initializer"]);
     });
 
     it("is a singleton across require calls", function () {
@@ -20,7 +20,7 @@ describe("ns:interop/android", function () {
     it("exposes exactly the declared surface, frozen", function () {
         expect(Object.isFrozen(android)).toBe(true);
         expect(Object.keys(android).sort()).toEqual(
-            ["byte", "char", "double", "float", "long", "newArray", "short"]);
+            ["byte", "char", "double", "float", "long", "newJavaArray", "short"]);
         Object.keys(android).forEach(function (name) {
             expect(typeof android[name]).toBe("function");
         });
@@ -36,8 +36,8 @@ describe("ns:interop/android", function () {
         });
     });
 
-    it("backs Array.create with newArray", function () {
-        expect(Array.create).toBe(android.newArray);
+    it("backs Array.create with newJavaArray", function () {
+        expect(Array.create).toBe(android.newJavaArray);
     });
 
     it("keeps the globals ordinary writable, enumerable, configurable properties", function () {
@@ -70,21 +70,21 @@ describe("ns:interop/android", function () {
     });
 
     it("creates Java arrays from a primitive type name or a class", function () {
-        var ints = android.newArray("int", 3);
+        var ints = android.newJavaArray("int", 3);
         expect(ints.length).toBe(3);
         expect(ints.getClass().getName()).toBe("[I");
 
-        var strings = android.newArray(java.lang.String, 2);
+        var strings = android.newJavaArray(java.lang.String, 2);
         expect(strings.length).toBe(2);
         expect(strings.getClass().getName()).toBe("[Ljava.lang.String;");
     });
 
-    it("rejects bad newArray arguments", function () {
+    it("rejects bad newJavaArray arguments", function () {
         expect(function () {
-            android.newArray("int");
+            android.newJavaArray("int");
         }).toThrow();
         expect(function () {
-            android.newArray("int", -1);
+            android.newJavaArray("int", -1);
         }).toThrow();
     });
 
@@ -93,7 +93,7 @@ describe("ns:interop/android", function () {
             expect(module.interopDefault).toBe(require("ns:interop"));
             expect(module.androidDefault).toBe(android);
             expect(module.long).toBe(android.long);
-            expect(module.newArray).toBe(android.newArray);
+            expect(module.newJavaArray).toBe(android.newJavaArray);
             expect(module.escapeException).toBe(require("ns:runtime").escapeException);
             done();
         }, function (error) {
@@ -106,7 +106,7 @@ describe("ns:interop/android", function () {
         import("ns:interop/android").then(function (namespace) {
             expect(namespace.default).toBe(android);
             expect(namespace.long).toBe(android.long);
-            expect(namespace.newArray).toBe(android.newArray);
+            expect(namespace.newJavaArray).toBe(android.newJavaArray);
             done();
         }, function (error) {
             fail("dynamic import of ns:interop/android should resolve: " + error);
@@ -119,8 +119,9 @@ describe("ns:interop/android", function () {
         worker.onmessage = function (msg) {
             expect(msg.data).toEqual({
                 casts: true,
-                newArray: true,
+                newJavaArray: true,
                 escapeException: true,
+                nativeClass: true,
                 arrayLength: 4,
             });
             worker.terminate();
@@ -136,9 +137,10 @@ describe("ns:interop/android", function () {
 });
 
 describe("interop global", function () {
-    it("holds exactly ns:runtime's escapeException", function () {
-        expect(Object.keys(interop)).toEqual(["escapeException"]);
+    it("holds ns:runtime's escapeException and ns:interop's initializer", function () {
+        expect(Object.keys(interop)).toEqual(["escapeException", "initializer"]);
         expect(interop.escapeException).toBe(require("ns:runtime").escapeException);
+        expect(interop.initializer).toBe(require("ns:interop").initializer);
     });
 
     it("is an ordinary writable, enumerable, configurable global", function () {

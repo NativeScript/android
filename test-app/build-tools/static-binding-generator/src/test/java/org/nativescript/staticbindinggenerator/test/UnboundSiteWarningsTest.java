@@ -95,10 +95,32 @@ public class UnboundSiteWarningsTest {
                 "partial\tReact.Component\tapp/p.js:2:1\ta.b.NotJava\tit has a spread or computed member"));
 
         Assert.assertTrue(at(generator, "app/s.js:1:1").get(0).contains("the class extending lib.view.Widget is generated at runtime instead of prebuilt: it has a spread or computed member"));
-        Assert.assertTrue(at(generator, "app/c.js:1:1").get(0).contains("class Mine extends lib.view.Widget with class syntax"));
-        Assert.assertTrue(at(generator, "app/c.js:2:1").get(0).contains("an anonymous class extends lib.view.Widget with class syntax"));
+        Assert.assertEquals(Collections.singletonList("Warning: app/c.js:1:1: class Mine extends lib.view.Widget but is not decorated with NativeClass,"
+                        + " so the static binding generator does not prebuild a class for it. Every native subclass must be: add @NativeClass,"
+                        + " imported from \"ns:interop\", to its declaration."),
+                at(generator, "app/c.js:1:1"));
+        Assert.assertTrue(at(generator, "app/c.js:2:1").get(0).contains(": an anonymous class extends lib.view.Widget but is not decorated with NativeClass"));
         Assert.assertTrue(at(generator, "app/p.js:1:1").get(0).contains("the prebuilt class a.b.Mine extending lib.view.Widget bridges only the members the static binding generator can name, and it has a spread or computed member"));
         Assert.assertEquals(generator.getUnboundSiteWarnings().toString(), 4, generator.getUnboundSiteWarnings().size());
+    }
+
+    @Test
+    public void reportsNotesWithoutAJavaNameOrAboutAClassOnTheClasspath() throws Exception {
+        Generator generator = generate(Arrays.asList(
+                "note\tlib.view.Widget\tapp/n.js:14:1\tclass C declares a static interfaces, which ES classes do not read."
+                        + " Pass its interfaces as NativeClass({ android: { interfaces: [...] } }) instead",
+                "note\t\tapp/n.js:45:23\tan anonymous class is decorated with NativeClass but extends A, which the static binding"
+                        + " generator cannot name as a Java type, so its Java class is generated at runtime",
+                "note\tReact.Component\tapp/n.js:50:1\tclass D declares a static interfaces, which ES classes do not read",
+                "note\tlib.view.Widget\tapp/n.js:60:1"));
+
+        Assert.assertEquals(Collections.singletonList("Warning: app/n.js:14:1: class C declares a static interfaces, which ES classes do not read."
+                        + " Pass its interfaces as NativeClass({ android: { interfaces: [...] } }) instead."),
+                at(generator, "app/n.js:14:1"));
+        Assert.assertEquals(Collections.singletonList("Warning: app/n.js:45:23: an anonymous class is decorated with NativeClass but extends A,"
+                        + " which the static binding generator cannot name as a Java type, so its Java class is generated at runtime."),
+                at(generator, "app/n.js:45:23"));
+        Assert.assertEquals(generator.getUnboundSiteWarnings().toString(), 2, generator.getUnboundSiteWarnings().size());
     }
 
     @Test

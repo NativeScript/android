@@ -205,16 +205,7 @@ Local<Object> MetadataNode::CreateExtendedJSWrapper(Isolate* isolate, ObjectMana
 
     auto cacheData = GetCachedExtendedClassData(isolate, proxyClassName);
     if (cacheData.node != nullptr) {
-        auto cache = GetMetadataNodeCache(isolate);
-        if (!cache->SharedExtendedClasses.empty()) {
-            auto shared = cache->SharedExtendedClasses.find(proxyClassName);
-            if (shared != cache->SharedExtendedClasses.end() && !shared->second) {
-                shared->second = true;
-                __android_log_print(ANDROID_LOG_WARN, "JS",
-                                    "Java created an instance of %s by its class name, but more than one extend() call shares that class; using the implementation of the first one. Give the class a unique name, e.g. with @JavaProxy.",
-                                    DottedClassName(proxyClassName).c_str());
-            }
-        }
+        WarnIfSharedExtendedClass(isolate, proxyClassName, cacheData);
 
         // Starts on the extended class's initial map, with its prototype, and without
         // running its constructor callback.
@@ -467,6 +458,10 @@ void MetadataNode::ClassAccessorGetterCallback(const FunctionCallbackInfo<Value>
         auto isolate = info.GetIsolate();
         auto thiz = ResolveProxyReceiver(isolate, info.This(), "read", "class", false);
         auto data = thiz->IsFunction() ? GetTypeMetadata(isolate, thiz.As<Function>()) : nullptr;
+        // An ES class registers on first use; this read is one.
+        if (data == nullptr && thiz->IsFunction() && GetOrRegisterESClass(isolate, thiz.As<Function>()) != nullptr) {
+            data = GetTypeMetadata(isolate, thiz.As<Function>());
+        }
         if (data == nullptr) {
             throw NativeScriptException(string("'class' can only be read from a Java class constructor"));
         }
@@ -1590,6 +1585,10 @@ void MetadataNode::ExtendedClassConstructorCallback(const v8::FunctionCallbackIn
             throw NativeScriptException(string("Incorrectly calling a Java class as a method. Class must be created by invoking its constructor with the `new` keyword."));
         }
 
+        if (TryConstructESInstance(info)) {
+            return;
+        }
+
         auto isolate = info.GetIsolate();
         auto thiz = info.This();
         auto extData = reinterpret_cast<ExtendedClassCallbackData*>(info.Data().As<External>()->Value(v8::kExternalPointerTypeTagDefault));
@@ -1629,6 +1628,10 @@ void MetadataNode::InterfaceConstructorCallback(const v8::FunctionCallbackInfo<v
 
         if (!info.IsConstructCall()) {
             throw NativeScriptException(string("Interface implementation must be invoked as a constructor with the `new` keyword."));
+        }
+
+        if (TryConstructESInstance(info)) {
+            return;
         }
 
         auto isolate = info.GetIsolate();
@@ -1703,6 +1706,10 @@ void MetadataNode::ClassConstructorCallback(const v8::FunctionCallbackInfo<v8::V
     TNSPERF();
     try {
         SET_PROFILER_FRAME();
+
+        if (TryConstructESInstance(info) || TryConstructFromOptions(info)) {
+            return;
+        }
 
         auto thiz = info.This();
 
@@ -1996,7 +2003,7 @@ static bool IsDexSimpleNameChar(uint32_t c) {
 
 // Rejects only names no class can have. A part that is a dex name but not a Java
 // identifier still generates at runtime; the static binding generator cannot compile it.
-static void ValidateDottedExtendName(const string& name) {
+void ValidateDottedExtendName(const string& name) {
     bool isJavaName = true;
     size_t partStart = 0;
     while (true) {
@@ -2126,6 +2133,31 @@ MetadataNode::ExtendedClassCacheData MetadataNode::GetCachedExtendedClassData(Is
     }
 
     return cacheData;
+}
+
+void MetadataNode::WarnIfSharedExtendedClass(Isolate* isolate, const string& className,
+                                             const ExtendedClassCacheData& cacheData) {
+    auto cache = GetMetadataNodeCache(isolate);
+    if (cache->SharedExtendedClasses.empty()) {
+        return;
+    }
+    auto shared = cache->SharedExtendedClasses.find(className);
+    if (shared == cache->SharedExtendedClasses.end() || shared->second) {
+        return;
+    }
+    shared->second = true;
+    string served;
+    if (cacheData.isESClass) {
+        auto name = Local<Function>::New(isolate, *cacheData.extendedCtorFunction)->GetName().As<String>();
+        if (name->Length() > 0) {
+            served = ", \"" + ArgConverter::ConvertToString(name) + "\"";
+        }
+    }
+    __android_log_print(ANDROID_LOG_WARN, "JS",
+                        "Java created an instance of %s by its class name, which more than one JS class uses "
+                        "(NativeClass classes given that `name`, or extend() calls with the same members); its "
+                        "instances get the first one registered%s. Give each class its own name.",
+                        DottedClassName(className).c_str(), served.c_str());
 }
 
 string MetadataNode::CreateFullClassName(const std::string& className, const std::string& extendNameAndLocation = "") {
@@ -2468,6 +2500,69 @@ bool MetadataNode::IsValidExtendName(const Local<String>& name) {
     return true;
 }
 
+string MetadataNode::ExtendLocationFile(const string& srcFileName) {
+    string fullPathToFile;
+    if (srcFileName == "<embedded>") {
+        // Corner case, extend call is coming from the heap snapshot script
+        // This is possible for lazily compiled code - e.g. from the body of a function
+
+        // Replace embedded_script with 'script' as the SBG will emit classes from the
+        // embedded_script file as 'Object_script_line_col', getting rid of fragments
+        // preceding the underscore (_)
+        fullPathToFile = "script";
+    } else {
+        // srcFileName is not always `file://<APP_ROOT>/<path>.js`:
+        // HTTP ESM loading (HMR dev workflow) passes a full URL like
+        // `http://<dev-host>/<path>` with no `.js` suffix and no
+        // app-root prefix, so naive scheme/app-root/`.js` stripping
+        // can yield an empty `fullPathToFile` and crash downstream on
+        // an empty token list.
+        string normalized = srcFileName;
+
+        auto stripPrefix = [](string& s, const string& prefix) {
+            if (s.size() >= prefix.size() &&
+                s.compare(0, prefix.size(), prefix) == 0) {
+                s.erase(0, prefix.size());
+            }
+        };
+
+        stripPrefix(normalized, "file://");
+        if (normalized.rfind("http://", 0) == 0 ||
+            normalized.rfind("https://", 0) == 0) {
+            size_t schemeEnd = normalized.find("://");
+            size_t pathStart = normalized.find('/', schemeEnd + 3);
+            if (pathStart == string::npos) {
+                normalized.clear();
+            } else {
+                normalized.erase(0, pathStart + 1);
+            }
+        }
+
+        size_t queryOrFragment = normalized.find_first_of("?#");
+        if (queryOrFragment != string::npos) {
+            normalized.resize(queryOrFragment);
+        }
+
+        const string& appRoot = Constants::APP_ROOT_FOLDER_PATH;
+        if (!appRoot.empty()) {
+            stripPrefix(normalized, appRoot);
+        }
+
+        auto endsWith = [](const string& s, const string& suffix) {
+            return s.size() >= suffix.size() &&
+                   s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+        };
+        if (endsWith(normalized, ".mjs")) {
+            normalized.resize(normalized.size() - 4);
+        } else if (endsWith(normalized, ".js")) {
+            normalized.resize(normalized.size() - 3);
+        }
+
+        fullPathToFile = ExtendFileIdentifier(normalized);
+    }
+    return fullPathToFile;
+}
+
 bool MetadataNode::GetExtendLocation(v8::Isolate* isolate, string& extendLocation, bool isTypeScriptExtend) {
     stringstream extendLocationStream;
     auto stackTrace = StackTrace::CurrentStackTrace(Isolate::GetCurrent(), 3, StackTrace::kOverview);
@@ -2487,67 +2582,7 @@ bool MetadataNode::GetExtendLocation(v8::Isolate* isolate, string& extendLocatio
                 return true;
             }
 
-            string srcFileName = ArgConverter::ConvertToString(scriptName);
-
-            string fullPathToFile;
-            if (srcFileName == "<embedded>") {
-                // Corner case, extend call is coming from the heap snapshot script
-                // This is possible for lazily compiled code - e.g. from the body of a function
-
-                // Replace embedded_script with 'script' as the SBG will emit classes from the
-                // embedded_script file as 'Object_script_line_col', getting rid of fragments
-                // preceding the underscore (_)
-                fullPathToFile = "script";
-            } else {
-                // srcFileName is not always `file://<APP_ROOT>/<path>.js`:
-                // HTTP ESM loading (HMR dev workflow) passes a full URL like
-                // `http://<dev-host>/<path>` with no `.js` suffix and no
-                // app-root prefix, so naive scheme/app-root/`.js` stripping
-                // can yield an empty `fullPathToFile` and crash downstream on
-                // an empty token list.
-                string normalized = srcFileName;
-
-                auto stripPrefix = [](string& s, const string& prefix) {
-                    if (s.size() >= prefix.size() &&
-                        s.compare(0, prefix.size(), prefix) == 0) {
-                        s.erase(0, prefix.size());
-                    }
-                };
-
-                stripPrefix(normalized, "file://");
-                if (normalized.rfind("http://", 0) == 0 ||
-                    normalized.rfind("https://", 0) == 0) {
-                    size_t schemeEnd = normalized.find("://");
-                    size_t pathStart = normalized.find('/', schemeEnd + 3);
-                    if (pathStart == string::npos) {
-                        normalized.clear();
-                    } else {
-                        normalized.erase(0, pathStart + 1);
-                    }
-                }
-
-                size_t queryOrFragment = normalized.find_first_of("?#");
-                if (queryOrFragment != string::npos) {
-                    normalized.resize(queryOrFragment);
-                }
-
-                const string& appRoot = Constants::APP_ROOT_FOLDER_PATH;
-                if (!appRoot.empty()) {
-                    stripPrefix(normalized, appRoot);
-                }
-
-                auto endsWith = [](const string& s, const string& suffix) {
-                    return s.size() >= suffix.size() &&
-                           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
-                };
-                if (endsWith(normalized, ".mjs")) {
-                    normalized.resize(normalized.size() - 4);
-                } else if (endsWith(normalized, ".js")) {
-                    normalized.resize(normalized.size() - 3);
-                }
-
-                fullPathToFile = ExtendFileIdentifier(normalized);
-            }
+            string fullPathToFile = ExtendLocationFile(ArgConverter::ConvertToString(scriptName));
 
             int lineNumber = frame->GetLineNumber();
             if (lineNumber < 0) {

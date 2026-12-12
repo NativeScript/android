@@ -51,6 +51,45 @@ public class DataRowTest {
     }
 
     @Test
+    public void readsESClassRows() {
+        DataRow named = new DataRow("java.util.ArrayList*****run*com.example.B*app/bundle.js*java.lang.Runnable*es");
+        Assert.assertTrue(named.isESClass());
+        Assert.assertEquals("java.util.ArrayList", named.getBaseClassname());
+        Assert.assertEquals("com.example.B", named.getFilename());
+        Assert.assertEquals("app/bundle.js", named.getJsFilename());
+        Assert.assertArrayEquals(new String[]{"run"}, named.getMethods(true));
+        Assert.assertArrayEquals(new String[]{"java.lang.Runnable"}, named.getInterfaces());
+
+        DataRow anonymous = new DataRow("java.util.ArrayList*app_bundle*3*23**add****es");
+        Assert.assertTrue(anonymous.isESClass());
+        Assert.assertEquals("app_bundle", anonymous.getFile());
+        Assert.assertEquals("3", anonymous.getLine());
+        Assert.assertEquals("23", anonymous.getColumn());
+        Assert.assertEquals("", anonymous.getNewClassName());
+        Assert.assertEquals("", anonymous.getFilename());
+        Assert.assertArrayEquals(new String[]{""}, anonymous.getInterfaces());
+
+        DataRow className = new DataRow("java.util.ArrayList*app_bundle*24*9*E*m****es");
+        Assert.assertTrue(className.isESClass());
+        Assert.assertEquals("E", className.getNewClassName());
+        Assert.assertArrayEquals(new String[]{"m"}, className.getMethods(true));
+
+        DataRow implementation = new DataRow("java.lang.Runnable*app_bundle*47*21**run****es");
+        Assert.assertTrue(implementation.isESClass());
+        Assert.assertEquals("java.lang.Runnable", implementation.getBaseClassname());
+
+        Assert.assertFalse(new DataRow("java.util.ArrayList*app_bundle*3*23**add***").isESClass());
+    }
+
+    @Test
+    public void ignoresRowsWithAnUnknownTenthField() {
+        DataRow row = new DataRow("lib.view.Widget*app_s*t*1*5**draw***");
+
+        Assert.assertNull(row.getBaseClassname());
+        Assert.assertFalse(row.isESClass());
+    }
+
+    @Test
     public void testParseClassWithMultipleInterfaces() throws IOException {
         List<String> lines = Utils.getDataRowsFromResource("datarow-class-extends-interfaces.txt");
 

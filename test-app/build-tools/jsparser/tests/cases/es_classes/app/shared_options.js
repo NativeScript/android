@@ -1,0 +1,72 @@
+var NativeClass = require("ns:interop").NativeClass;
+const deepA0 = { interfaces: [android.view.View.OnClickListener] };
+const deepB0 = { interfaces: [android.view.View.OnClickListener] };
+const deepA1 = { android: deepA0, android: deepB0 };
+const deepB1 = { android: deepA0, android: deepB0 };
+const deepA2 = { android: deepA1, android: deepB1 };
+const deepB2 = { android: deepA1, android: deepB1 };
+const deepA3 = { android: deepA2, android: deepB2 };
+const deepB3 = { android: deepA2, android: deepB2 };
+const deepA4 = { android: deepA3, android: deepB3 };
+const deepB4 = { android: deepA3, android: deepB3 };
+const deepA5 = { android: deepA4, android: deepB4 };
+const deepB5 = { android: deepA4, android: deepB4 };
+const deepA6 = { android: deepA5, android: deepB5 };
+const deepB6 = { android: deepA5, android: deepB5 };
+const deepA7 = { android: deepA6, android: deepB6 };
+const deepB7 = { android: deepA6, android: deepB6 };
+const deepA8 = { android: deepA7, android: deepB7 };
+const deepB8 = { android: deepA7, android: deepB7 };
+const deepA9 = { android: deepA8, android: deepB8 };
+const deepB9 = { android: deepA8, android: deepB8 };
+const deepA10 = { android: deepA9, android: deepB9 };
+const deepB10 = { android: deepA9, android: deepB9 };
+const deepA11 = { android: deepA10, android: deepB10 };
+const deepB11 = { android: deepA10, android: deepB10 };
+const deepA12 = { android: deepA11, android: deepB11 };
+const deepB12 = { android: deepA11, android: deepB11 };
+const deepA13 = { android: deepA12, android: deepB12 };
+const deepB13 = { android: deepA12, android: deepB12 };
+const deepA14 = { android: deepA13, android: deepB13 };
+const deepB14 = { android: deepA13, android: deepB13 };
+const deepA15 = { android: deepA14, android: deepB14 };
+const deepB15 = { android: deepA14, android: deepB14 };
+const deepA16 = { android: deepA15, android: deepB15 };
+const deepB16 = { android: deepA15, android: deepB15 };
+const deepA17 = { android: deepA16, android: deepB16 };
+const deepB17 = { android: deepA16, android: deepB16 };
+const deepA18 = { android: deepA17, android: deepB17 };
+const deepB18 = { android: deepA17, android: deepB17 };
+const deepA19 = { android: deepA18, android: deepB18 };
+const deepB19 = { android: deepA18, android: deepB18 };
+const deepA20 = { android: deepA19, android: deepB19 };
+const deepB20 = { android: deepA19, android: deepB19 };
+const deepA21 = { android: deepA20, android: deepB20 };
+const deepB21 = { android: deepA20, android: deepB20 };
+const deepA22 = { android: deepA21, android: deepB21 };
+const deepB22 = { android: deepA21, android: deepB21 };
+const deepA23 = { android: deepA22, android: deepB22 };
+const deepB23 = { android: deepA22, android: deepB22 };
+const deepA24 = { android: deepA23, android: deepB23 };
+const deepB24 = { android: deepA23, android: deepB23 };
+const deepA25 = { android: deepA24, android: deepB24 };
+const deepB25 = { android: deepA24, android: deepB24 };
+const deepA26 = { android: deepA25, android: deepB25 };
+const deepB26 = { android: deepA25, android: deepB25 };
+const deepA27 = { android: deepA26, android: deepB26 };
+const deepB27 = { android: deepA26, android: deepB26 };
+const deepA28 = { android: deepA27, android: deepB27 };
+const deepB28 = { android: deepA27, android: deepB27 };
+const deepA29 = { android: deepA28, android: deepB28 };
+const deepB29 = { android: deepA28, android: deepB28 };
+const deepA30 = { android: deepA29, android: deepB29 };
+const deepB30 = { android: deepA29, android: deepB29 };
+var DeepShared = NativeClass({ name: "com.example.DeepShared", android: deepA0 })(class extends android.view.View {
+    deepSharedDraw() { }
+});
+var DeepTopA = NativeClass(deepA30)(class extends android.view.View {
+    deepTopADraw() { }
+});
+var DeepTopB = NativeClass(deepB30)(class extends android.view.View {
+    deepTopBDraw() { }
+});

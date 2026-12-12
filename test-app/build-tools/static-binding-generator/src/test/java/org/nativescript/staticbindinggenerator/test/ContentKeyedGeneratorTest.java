@@ -130,6 +130,55 @@ public class ContentKeyedGeneratorTest {
     }
 
     @Test
+    public void namesAnESClassAfterItsContentWhenNoOtherSiteHasIt() throws Exception {
+        Generator generator = generate(true,
+                "com.example.View*tests_a*3*5**createView****es",
+                "com.example.View*tests_a*9*5*E*createView****es");
+
+        List<String> expected = new ArrayList<>(Arrays.asList("View_" + key("createView") + ".java", "View_E_" + key("createView") + ".java"));
+        Collections.sort(expected);
+        Assert.assertEquals(expected, generatedFiles("com/tns/gen/com/example"));
+        Assert.assertTrue(generator.getContentNameCollisions().isEmpty());
+        Assert.assertEquals(0, markerCollisions().length);
+    }
+
+    @Test
+    public void keepsDefinitionSiteNamesForESClassesWithTheSameContent() throws Exception {
+        Generator generator = generate(true,
+                "com.example.View*tests_a*3*5**createView****es",
+                "com.example.View*tests_b*7*9**createView****es");
+
+        List<String> files = generatedFiles("com/tns/gen/com/example");
+        Assert.assertEquals(files.toString(), 2, files.size());
+        Assert.assertTrue(files.toString(), files.stream().anyMatch(f -> f.startsWith("View_tests_a_") && f.endsWith("_3_5_.java")));
+        Assert.assertTrue(files.toString(), files.stream().anyMatch(f -> f.startsWith("View_tests_b_") && f.endsWith("_7_9_.java")));
+
+        String collision = "com.tns.gen.com.example.View_" + key("createView");
+        Assert.assertEquals(Collections.singleton(collision), generator.getContentNameCollisions());
+        Assert.assertArrayEquals(new String[]{collision}, markerCollisions());
+        Assert.assertTrue(generator.getWarnings().toString(), generator.getWarnings().isEmpty());
+    }
+
+    @Test
+    public void leavesAContentNameToTheAnonymousExtendsAnESClassShares() throws Exception {
+        Generator generator = generate(true,
+                "com.example.View*tests_a*3*5**createView****es",
+                "com.example.View*tests_b*7*9**createView***",
+                "com.example.View*tests_c*1*1*E*toString****es",
+                "com.example.View*tests_d*2*2*E*toString***");
+
+        List<String> files = generatedFiles("com/tns/gen/com/example");
+        Assert.assertEquals(files.toString(), 4, files.size());
+        Assert.assertTrue(files.toString(), files.contains("View_" + key("createView") + ".java"));
+        Assert.assertTrue(files.toString(), files.stream().anyMatch(f -> f.startsWith("View_tests_a_") && f.endsWith("_3_5_.java")));
+        Assert.assertTrue(files.toString(), files.stream().anyMatch(f -> f.startsWith("View_tests_c_") && f.endsWith("_1_1_E.java")));
+        Assert.assertTrue(files.toString(), files.stream().anyMatch(f -> f.startsWith("View_tests_d_") && f.endsWith("_2_2_E.java")));
+
+        List<String> collisions = Arrays.asList("com.tns.gen.com.example.View_" + key("createView"), "com.tns.gen.com.example.View_E_" + key("toString"));
+        Assert.assertEquals(new java.util.TreeSet<>(collisions), generator.getContentNameCollisions());
+    }
+
+    @Test
     public void warnsAboutFragmentsWithoutAJavaProxyName() throws Exception {
         Generator generator = generate(true,
                 "com.example.MyFragment*tests_e*2*3**onResume***",

@@ -20,4 +20,5 @@
 //
 //   { "include": ["node_modules/@nativescript/android/types/index.d.ts"] }
 
+/// <reference path="./ns-interop-android.d.ts" />
 /// <reference path="./ns-worker-threads-android.d.ts" />

@@ -318,7 +318,7 @@ public class DexFactory {
 
         String classToProxy;
         if (!baseClassName.isEmpty()) {
-            classToProxy = this.getClassToProxyName(baseClassName);
+            classToProxy = this.getBaseClassName(baseClassName);
         } else {
             classToProxy = this.getClassToProxyName(className);
         }
@@ -628,7 +628,7 @@ public class DexFactory {
         if (!baseClassName.isEmpty()) {
             Class<?> base;
             try {
-                base = Class.forName(getClassToProxyName(baseClassName), false, classLoader);
+                base = Class.forName(getBaseClassName(baseClassName), false, classLoader);
             } catch (ClassNotFoundException e) {
                 // Generating the class reports it.
                 base = null;
@@ -653,7 +653,7 @@ public class DexFactory {
     private boolean isCompatibleNamedPrebuilt(Class<?> namedClass, String baseClassName, String[] implementedInterfaces) {
         if (!baseClassName.isEmpty()) {
             try {
-                if (!Class.forName(getClassToProxyName(baseClassName), false, classLoader).isAssignableFrom(namedClass)) {
+                if (!Class.forName(getBaseClassName(baseClassName), false, classLoader).isAssignableFrom(namedClass)) {
                     return false;
                 }
             } catch (ClassNotFoundException | InvalidClassException e) {
@@ -740,6 +740,13 @@ public class DexFactory {
             }
             return null;
         }
+    }
+
+    // The class a generated class extends. A base in the binding package is a prebuilt
+    // binding class, which keeps that package in its name; classes generated at runtime
+    // drop it.
+    private String getBaseClassName(String baseClassName) throws InvalidClassException {
+        return baseClassName.startsWith(COM_TNS_GEN_PREFIX) ? baseClassName : getClassToProxyName(baseClassName);
     }
 
     private String getClassToProxyName(String className) throws InvalidClassException {

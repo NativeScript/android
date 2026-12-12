@@ -202,6 +202,73 @@ public class GeneratorTest {
     }
 
     @Test
+    public void testAnAnonymousESClassGetsTheClassOfAnExtendAtItsDefinitionSite() throws Exception {
+        Generator generator = new Generator(null, new ArrayList<DataRow>());
+
+        Binding esClass = generator.generateBinding(new DataRow("java.lang.Object*app_bundle*3*23**toString****es"));
+        Binding extend = generator.generateBinding(new DataRow("java.lang.Object*app_bundle*3*23**toString***"));
+        Assert.assertEquals(extend.getFile(), esClass.getFile());
+        Assert.assertEquals(extend.getContent(), esClass.getContent());
+        String name = esClass.getFile().getName();
+        Assert.assertTrue(name, name.startsWith("Object_app_bundle_") && name.endsWith("_3_23_.java"));
+
+        Binding classNamed = generator.generateBinding(new DataRow("java.lang.Object*app_bundle*24*9*E*toString****es"));
+        Assert.assertEquals(generator.generateBinding(new DataRow("java.lang.Object*app_bundle*24*9*E*toString***")).getFile(), classNamed.getFile());
+        Assert.assertTrue(classNamed.getFile().getName(), classNamed.getFile().getName().endsWith("_24_9_E.java"));
+    }
+
+    @Test
+    public void testANamedESClassGetsItsName() throws Exception {
+        Generator generator = new Generator(null, new ArrayList<DataRow>());
+
+        Binding binding = generator.generateBinding(new DataRow("java.lang.Object*****run*com.example.B*app/bundle.js*java.lang.Runnable*es"));
+        Assert.assertEquals("com.example.B", binding.getClassname());
+        Assert.assertEquals("B.java", binding.getFile().getName());
+
+        Iterable<String> options = new ArrayList<String>(Arrays.asList("-cp", dependenciesDir));
+        Class<?> compiled = InMemoryJavaCompiler.compile(binding.getClassname(), binding.getContent(), options);
+        Assert.assertEquals(Object.class, compiled.getSuperclass());
+        Assert.assertTrue(Arrays.asList(compiled.getInterfaces()).contains(Runnable.class));
+    }
+
+    @Test
+    public void testAnESClassNeverGetsTheInitHook() throws Exception {
+        Generator generator = new Generator(null, new ArrayList<DataRow>());
+
+        Binding extend = generator.generateBinding(new DataRow("java.lang.Object*app_main*9*29**init,toString***"));
+        Binding esClass = generator.generateBinding(new DataRow("java.lang.Object*app_main*9*29**init,toString****es"));
+        Binding namedESClass = generator.generateBinding(new DataRow("java.lang.Object*****init,toString*com.example.C*app/c.js**es"));
+
+        String initHook = "callJSMethod(this, \"init\"";
+        Assert.assertTrue(extend.getContent(), extend.getContent().contains(initHook));
+        Assert.assertFalse(esClass.getContent(), esClass.getContent().contains(initHook));
+        Assert.assertFalse(namedESClass.getContent(), namedESClass.getContent().contains(initHook));
+    }
+
+    @Test
+    public void testAnESInterfaceImplementationGetsTheInterfaceClass() throws Exception {
+        Generator generator = new Generator(null, new ArrayList<DataRow>());
+
+        Binding implementation = generator.generateBinding(new DataRow("java.lang.Runnable*app_bundle*50*4**run***"));
+        Binding esClass = generator.generateBinding(new DataRow("java.lang.Runnable*app_bundle*47*21**run****es"));
+        Binding classNamed = generator.generateBinding(new DataRow("java.lang.Runnable*app_bundle*52*9*E*run****es"));
+        Assert.assertEquals("Runnable.java", esClass.getFile().getName());
+        Assert.assertEquals(implementation.getFile(), esClass.getFile());
+        Assert.assertEquals(implementation.getContent(), esClass.getContent());
+        Assert.assertEquals(implementation.getFile(), classNamed.getFile());
+        Assert.assertEquals(implementation.getContent(), classNamed.getContent());
+
+        HashSet<String> interfaceNames = new HashSet<>();
+        Assert.assertNotNull(generator.generateBinding(new DataRow("java.lang.Runnable*app_bundle*47*21**run****es"), interfaceNames));
+        Assert.assertNull(generator.generateBinding(new DataRow("java.lang.Runnable*app_bundle*50*4**run***"), interfaceNames));
+
+        Binding withInterfaces = generator.generateBinding(new DataRow("java.lang.Runnable*app_bundle*60*3**run,update***java.util.Observer*es"));
+        Assert.assertTrue(withInterfaces.getFile().getName(), withInterfaces.getFile().getName().endsWith("_60_3_.java"));
+        Binding named = generator.generateBinding(new DataRow("java.lang.Runnable*****run*com.example.R*app/bundle.js**es"));
+        Assert.assertEquals("com.example.R", named.getClassname());
+    }
+
+    @Test
     public void testCanCompileBindingClassExtendingAnExtendedClassWithMethodsWithTheSameSignature() throws Exception {
         URL u = ListView.class.getResource('/' + ListView.class.getName().replace('.', '/') + ".class");
         File f = new File(u.toURI()).getParentFile().getParentFile().getParentFile();

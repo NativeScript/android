@@ -103,6 +103,9 @@ class ObjectManager {
   // registered for the call (JavaCallArgs::FreshArg) that never got a wrapper.
   void ReleaseUnwrappedArgs(const JavaCallArgs& args);
 
+  // As ReleaseUnwrappedArgs, for the object a failed createJSInstanceNative registered.
+  void ReleaseIfUnlinked(int javaObjectID);
+
   // As GetJsObjectByJavaObject, but empty once the wrapper's link to the Java object was
   // released. Ids are never reused, so an id read without the isolate lock that names a
   // dead canary's record still names that record's object.

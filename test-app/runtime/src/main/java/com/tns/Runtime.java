@@ -50,7 +50,10 @@ public class Runtime {
 
     private native Object callJSMethodNative(int runtimeId, Object javaObject, int javaObjectID, String methodName, int methodNameId, int retType, boolean isConstructor, int argCount, long[] argValues, Object[] argRefs, long[] primitiveResult) throws NativeScriptException;
 
-    private native void createJSInstanceNative(int runtimeId, Object javaObject, int javaObjectID, String canonicalName);
+    // argCount ARGS_NOT_PACKAGED: returns true, with nothing done, when the class takes the
+    // constructor's arguments, to be called again with them packaged.
+    private native boolean createJSInstanceNative(int runtimeId, Object javaObject, int javaObjectID, String canonicalName, String constructorSignature, int argCount, long[] argValues, Object[] argRefs);
+    private static final int ARGS_NOT_PACKAGED = -1;
 
     // Dynamic JNI lookup for @CriticalNative / @FastNative is unimplemented on Android 8-10
     // and buggy on Android 11; it works reliably only on Android 12+ (API 31).
@@ -1068,6 +1071,17 @@ public class Runtime {
     }
 
     public static void initInstance(Object instance) {
+        initInstance(instance, null, null);
+    }
+
+    /**
+     * Called by a generated constructor once the superclass constructor returns.
+     *
+     * @param constructorSignature the JNI signature of the superclass constructor that ran,
+     *                             e.g. "(Landroid/content/Context;)V"; null when unknown
+     * @param constructorArgs      its arguments, primitives boxed; null for none
+     */
+    public static void initInstance(Object instance, String constructorSignature, Object[] constructorArgs) {
         ManualInstrumentation.Frame frame = ManualInstrumentation.start("Runtime.initInstance");
         try {
             Runtime runtime = Runtime.getCurrentRuntime();
@@ -1078,13 +1092,20 @@ public class Runtime {
                         + "\". Construct it on the runtime's own thread, or from JS.");
             }
 
+            // Initialized already, or being initialized: each generated class in the hierarchy
+            // initializes on its own, and a prebuilt Service again in its onCreate.
+            if (instance instanceof NativeScriptRuntimeBound
+                    && ((NativeScriptRuntimeBound) instance).getRuntimeTag__ns() != 0) {
+                return;
+            }
+
             int objectId = runtime.currentObjectId;
 
             if (objectId != -1 && instance.getClass() == runtime.currentObjectClass) {
                 runtime.currentObjectId = -1;
                 runtime.makeInstanceStrong(instance, objectId);
             } else {
-                objectId = runtime.createJSInstance(instance);
+                objectId = runtime.createJSInstance(instance, constructorSignature, constructorArgs);
             }
 
             recordOwningRuntime(instance, runtime.getRuntimeId(), objectId);
@@ -1093,10 +1114,28 @@ public class Runtime {
         }
     }
 
-    private int createJSInstance(Object instance) {
+    private int createJSInstance(Object instance, String constructorSignature, Object[] constructorArgs) {
         // Registered by createJSInstanceNative, which holds the isolate lock.
         int javaObjectID = generateNewObjectId(getRuntimeId());
+        // Before any JS runs: the JS constructor can reach initInstance for this instance
+        // again, through an override whose class has not marked it initialized yet.
+        recordOwningRuntime(instance, getRuntimeId(), javaObjectID);
 
+        try {
+            runJSConstruction(instance, javaObjectID, constructorSignature, constructorArgs);
+        } catch (Throwable t) {
+            // With nothing linked, a later initInstance (a prebuilt Service's next onCreate)
+            // must construct it again rather than find it initialized.
+            if (instance instanceof NativeScriptRuntimeBound && !objectTable.contains(javaObjectID)) {
+                ((NativeScriptRuntimeBound) instance).setRuntimeTag__ns(0);
+            }
+            throw t;
+        }
+
+        return javaObjectID;
+    }
+
+    private void runJSConstruction(Object instance, int javaObjectID, String constructorSignature, Object[] constructorArgs) {
         Class<?> clazz = instance.getClass();
 
         if (!loadedJavaScriptExtends.containsKey(clazz)) {
@@ -1112,13 +1151,23 @@ public class Runtime {
 
         String className = clazz.getName();
 
-        createJSInstanceNative(getRuntimeId(), instance, javaObjectID, className);
+        // Only an ES class's constructor reads the arguments; packaging registers each object.
+        boolean withArgs = constructorArgs == null || constructorArgs.length == 0
+                || createJSInstanceNative(getRuntimeId(), instance, javaObjectID, className, constructorSignature, ARGS_NOT_PACKAGED, null, null);
+        if (withArgs) {
+            PackagedArgs packagedArgs = packageArgs(constructorArgs);
+            if (packagedArgs == null) {
+                // No id can be had for an argument (the runtime is shutting down): the
+                // constructor that ran is then unknown to JS.
+                packagedArgs = NO_ARGS;
+                constructorSignature = null;
+            }
+            createJSInstanceNative(getRuntimeId(), instance, javaObjectID, className, constructorSignature, packagedArgs.count, packagedArgs.values, packagedArgs.refs);
+        }
 
         if (logger.isEnabled()) {
             logger.write("JSInstance for " + instance.getClass().toString() + " created with overrides");
         }
-
-        return javaObjectID;
     }
 
     /*

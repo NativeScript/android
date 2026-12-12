@@ -9,7 +9,7 @@ namespace tns {
 class ArrayHelper {
     public:
         /*
-         * A new Java array factory, `newArray(type, length)`, for the
+         * A new Java array factory, `newJavaArray(type, length)`, for the
          * `ns:interop/android` binding.
          */
         static v8::MaybeLocal<v8::Function> CreateNewArray(v8::Local<v8::Context> context);

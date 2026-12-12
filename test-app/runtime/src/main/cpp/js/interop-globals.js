@@ -1,8 +1,8 @@
 "use strict";
 
 // The legacy interop globals, assembled from the modules that own them:
-// `interop.escapeException` from ns:runtime, the numeric casts and
-// `Array.create` from ns:interop/android. Each global holds the module's own
+// `interop.escapeException` from ns:runtime, `interop.initializer` from
+// ns:interop, the numeric casts and `Array.create` from ns:interop/android. Each global holds the module's own
 // function object, never a wrapper, so the two spellings cannot drift.
 //
 // Runs eagerly from Runtime::PrepareV8Runtime, before any app code:
@@ -11,6 +11,7 @@
 
 const { ObjectDefineProperty } = primordials;
 const { escapeException } = require("ns:runtime");
+const { initializer } = require("ns:interop");
 const android = require("ns:interop/android");
 
 function define(target, name, value) {
@@ -22,7 +23,7 @@ function define(target, name, value) {
   });
 }
 
-define(globalThis, "interop", { escapeException });
+define(globalThis, "interop", { escapeException, initializer });
 
 define(globalThis, "long", android.long);
 define(globalThis, "byte", android.byte);
@@ -31,4 +32,4 @@ define(globalThis, "char", android.char);
 define(globalThis, "float", android.float);
 define(globalThis, "double", android.double);
 
-define(Array, "create", android.newArray);
+define(Array, "create", android.newJavaArray);

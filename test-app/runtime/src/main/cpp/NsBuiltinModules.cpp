@@ -14,6 +14,7 @@
 #include "LeakProbe.h"
 #endif
 #include "Messaging.h"
+#include "MetadataNode.h"
 #include "NativeNamespaces.h"
 #include "NativeScriptAssert.h"
 #include "NativeScriptException.h"
@@ -40,6 +41,7 @@ constexpr const char* kNsPrefix = "ns:";
 constexpr const char* kNodePrefix = "node:";
 
 /* Defined below, each next to the natives it gathers. */
+MaybeLocal<Object> NsInteropBinding(Local<Context> context);
 MaybeLocal<Object> NsInteropAndroidBinding(Local<Context> context);
 MaybeLocal<Object> NsModuleBinding(Local<Context> context);
 MaybeLocal<Object> NsRuntimeBinding(Local<Context> context);
@@ -70,7 +72,7 @@ struct Registration {
  * standard module never carries compatibility code.
  */
 constexpr Registration kRegistry[] = {
-        {"ns:interop", BuiltinId::kNsInterop, nullptr},
+        {"ns:interop", BuiltinId::kNsInterop, NsInteropBinding},
         {"ns:interop/android", BuiltinId::kNsInteropAndroid, NsInteropAndroidBinding},
         {"ns:module", BuiltinId::kNsModule, NsModuleBinding},
         {"ns:native", BuiltinId::kNsNative, NativeNamespaces::Binding},
@@ -283,13 +285,21 @@ RealmState* GetRealm(Isolate* isolate) {
     return RuntimeState::For<RealmState>(isolate);
 }
 
+MaybeLocal<Object> NsInteropBinding(Local<Context> context) {
+    Local<Object> binding = Object::New(v8::Isolate::GetCurrent());
+    if (!MetadataNode::AddESClassBindings(context, binding)) {
+        return MaybeLocal<Object>();
+    }
+    return binding;
+}
+
 MaybeLocal<Object> NsInteropAndroidBinding(Local<Context> context) {
     Isolate* isolate = v8::Isolate::GetCurrent();
     Local<Object> binding = Object::New(isolate);
-    Local<v8::Function> newArray;
+    Local<v8::Function> newJavaArray;
     if (!CallbackHandlers::AddCastFunctions(context, binding) ||
-        !ArrayHelper::CreateNewArray(context).ToLocal(&newArray) ||
-        !binding->Set(context, ArgConverter::ConvertToV8String(isolate, "newArray"), newArray)
+        !ArrayHelper::CreateNewArray(context).ToLocal(&newJavaArray) ||
+        !binding->Set(context, ArgConverter::ConvertToV8String(isolate, "newJavaArray"), newJavaArray)
                  .FromMaybe(false)) {
         return MaybeLocal<Object>();
     }

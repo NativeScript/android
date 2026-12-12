@@ -232,10 +232,10 @@ describe("parser/js_parser tests", function () {
         it("warns only about classes on its classpath that it cannot prebuild", function () {
             const expectations = [
                 ["sites.js", "reportedSpread", "the class extending android.view.View is generated at runtime instead of prebuilt: it has a spread or computed member"],
-                ["sites.js", "ReportedClassSyntax", "class ReportedClassSyntax extends android.view.View with class syntax"],
+                ["sites.js", "ReportedClassSyntax", "class ReportedClassSyntax extends android.view.View but is not decorated with NativeClass"],
                 ["sites.js", "reportedGlobalSpread", "the class extending android.view.View is generated at runtime instead of prebuilt: it has a spread or computed member"],
                 ["sites.js", "reportedGlobalFinal", "android.widget.FinalWidget is final", "sites"],
-                ["sites.js", "ReportedGlobalClassSyntax", "class ReportedGlobalClassSyntax extends android.view.View with class syntax"],
+                ["sites.js", "ReportedGlobalClassSyntax", "class ReportedGlobalClassSyntax extends android.view.View but is not decorated with NativeClass"],
                 ["sites.js", "reportedNamedSpread", "the prebuilt class org.example.ReportedNamedSpread extending android.view.View bridges only the members the static binding generator can name, and it has a spread or computed member"],
                 ["sites.js", "reportedGlobalNamedSpread", "the prebuilt class org.example.ReportedGlobalNamedSpread extending android.view.View bridges only the members the static binding generator can name, and it has a spread or computed member"],
                 ["sites.js", "__extends(ReportedNamedTs", "the prebuilt class org.example.ReportedNamedTs extending android.view.View bridges only the members the static binding generator can name, and it has a computed prototype member"],
@@ -267,6 +267,266 @@ describe("parser/js_parser tests", function () {
             expect(rowWithMethod("deepChainStillBound")[0]).toBe("android.view.View");
             expect(rowWithMethod("branchingChainStillBound")[0]).toBe("android.view.View");
             expect(rows.filter(row => row[5].indexOf("branchingChainNotBound") > -1)).toEqual([]);
+        });
+    });
+
+    describe("NativeClass ES classes", function () {
+        const caseDir = path.join(prefix, "es_classes");
+        const appDir = path.join(caseDir, "app");
+        const generatedJavaClassesRoot = path.join(caseDir, "src", "main", "java");
+        const sbgWarningsFile = path.resolve(__dirname, "../../../sbg-warnings.txt");
+        // <base>*<file>*<line>*<column>*<class name>*<methods>*<java name>*<path>*<interfaces>*es
+        let rows;
+        let warnings;
+        let generatedFiles;
+
+        function walk(dir) {
+            return fs.readdirSync(dir, { withFileTypes: true }).flatMap(entry =>
+                entry.isDirectory() ? walk(path.join(dir, entry.name)) : [path.join(dir, entry.name)]);
+        }
+
+        function rowsWithMethod(method) {
+            return rows.filter(row => row[5].split(",").indexOf(method) > -1);
+        }
+
+        function warningAt(site) {
+            return warnings.filter(warning => warning.indexOf("Warning: " + site + ":") === 0);
+        }
+
+        function generated(pattern) {
+            return generatedFiles.filter(file => pattern.test(file.split(path.sep).join("/")));
+        }
+
+        beforeAll(function (done) {
+            const classesDir = path.join(caseDir, "classes");
+            fs.rmSync(classesDir, { recursive: true, force: true });
+            fs.rmSync(path.join(caseDir, "src"), { recursive: true, force: true });
+            const sources = walk(path.join(caseDir, "java")).filter(file => file.endsWith(".java"));
+            execFileSync("javac", ["-d", classesDir].concat(sources));
+            clearOutput();
+            try {
+                fs.unlinkSync(sbgWarningsFile);
+            } catch (e) {
+            }
+            execGradle(appDir, generatedJavaClassesRoot, function (error, stdout, stderr) {
+                if (error) {
+                    return done.fail(error);
+                }
+                rows = fs.readFileSync(sbgBindingOutoutFile, "utf-8").trim().split("\n").map(line => line.trim().split("*"));
+                warnings = fs.existsSync(sbgWarningsFile) ? fs.readFileSync(sbgWarningsFile, "utf-8").trim().split("\n") : [];
+                generatedFiles = fs.existsSync(generatedJavaClassesRoot) ? walk(generatedJavaClassesRoot) : [];
+                done();
+            }, classesDir);
+        });
+
+        it("binds the classes NativeClass decorates in every form compiled output has", function () {
+            const expected = {
+                // TypeScript, experimentalDecorators: `X = __decorate([NativeClass(...)], X)`.
+                legacyNamedDraw: ["android.view.View", "", "", "", "", "com.example.LegacyNamed", "tsc_legacy.js", "android.view.View.OnClickListener"],
+                legacyBareDraw: ["android.view.View", "tsc_legacy", "16", "18", "LegacyBare", "", "", ""],
+                // TypeScript, standard decorators: `__esDecorate` in a static block, `_classSuper` for the base.
+                standardDraw: ["android.view.View", "tsc_standard", "19", "20", "StandardView", "", "", ""],
+                // Plain calls, through ns:interop and the global.
+                plainAnonymousDraw: ["android.view.View", "plain", "3", "26", "", "", "", ""],
+                globalDraw: ["android.view.View", "plain", "11", "9", "GlobalView", "", "", ""],
+                onClick: ["android.view.View.OnClickListener", "plain", "14", "34", "", "", "", ""],
+                // Decorator syntax.
+                syntaxNamedDraw: ["android.view.View", "", "", "", "", "com.example.SyntaxNamed", "plain.js", ""],
+                // webpack production output: ns:interop as an external module.
+                minifiedDraw: ["android.view.View", "", "", "", "", "com.example.Minified", "webpack_prod.js", ""],
+                // Interfaces declared the legacy way, still read when the options have none.
+                staticInterfacesDraw: ["android.view.View", "problems", "5", "38", "", "", "", "android.view.View.OnClickListener"],
+                assignedStaticDraw: ["android.view.View", "legacy_interfaces", "7", "22", "AssignedStatic", "", "", "android.view.View.OnClickListener"],
+                decoratedInterfacesDraw: ["android.view.View", "legacy_interfaces", "14", "27", "DecoratedInterfaces", "", "", "android.view.View.OnLongClickListener"],
+                syntaxInterfacesDraw: ["android.view.View", "legacy_interfaces", "23", "1", "SyntaxInterfaces", "", "", "android.view.View.OnClickListener"],
+                prototypeAssignedDraw: ["android.view.View", "legacy_interfaces", "26", "1", "PrototypeAssigned", "", "", "android.view.View.OnClickListener"],
+                staticBlockDraw: ["android.view.View", "legacy_interfaces", "35", "1", "StaticBlock", "", "", "android.view.View.OnLongClickListener"],
+                bothDraw: ["android.view.View", "legacy_interfaces", "31", "90", "", "", "", "android.view.View.OnClickListener"],
+                namedComputedDraw: ["android.view.View", "", "", "", "", "com.example.NamedComputed", "problems.js", ""],
+                parentDraw: ["android.view.View", "problems", "23", "28", "", "", "", ""],
+            };
+            Object.keys(expected).forEach(method => {
+                const found = rowsWithMethod(method);
+                expect(found.length).withContext(method).toBe(1);
+                const row = found[0] || [];
+                const e = expected[method];
+                expect([row[0], row[1], row[2], row[3], row[4], row[6], row[7], row[8]]).withContext(method).toEqual(e);
+                expect(row[9]).withContext(method).toBe("es");
+            });
+        });
+
+        it("reads only the methods the runtime reads from the prototype", function () {
+            expect(rowsWithMethod("plainAnonymousDraw")[0][5]).toBe("plainAnonymousDraw");
+        });
+
+        it("does not bind classes it cannot name statically, or that are not decorated", function () {
+            ["undecoratedDraw", "dynamicNameDraw", "computedDraw", "childDraw", "unknownInterfaceDraw", "topLevelDraw"].forEach(method => {
+                expect(rowsWithMethod(method).length).withContext(method).toBe(0);
+            });
+            expect(rowsWithMethod("init").filter(row => row[0] === "android.view.View").length).toBe(0);
+        });
+
+        it("binds the classes of webpack chunks that only define the ns:interop module", function () {
+            const expected = {
+                splitMinifiedDraw: ["android.view.View", "", "", "", "", "com.example.SplitMinified", "webpack_split_consumer.js", ""],
+                spacedRequireDraw: ["android.view.View", "", "", "", "", "com.example.SpacedRequire", "webpack_spaced.js", ""],
+            };
+            Object.keys(expected).forEach(method => {
+                const found = rowsWithMethod(method);
+                expect(found.length).withContext(method).toBe(1);
+                const row = found[0] || [];
+                expect([row[0], row[1], row[2], row[3], row[4], row[6], row[7], row[8]]).withContext(method).toEqual(expected[method]);
+            });
+        });
+
+        it("binds the members, interfaces and names the runtime reads when the class registers", function () {
+            const expected = {
+                // The last static interfaces in the class body, read in the scope it is written in.
+                staticTwiceDraw: ["android.view.View", "options_and_members", "9", "33", "", "", "", "android.view.View.OnLongClickListener"],
+                blockScopedDraw: ["android.view.View", "options_and_members", "21", "1", "BlockScoped", "", "", "android.view.View.OnLongClickListener"],
+                // The last android.interfaces: nullish leaves the legacy list in force, [] does not.
+                lastNullDraw: ["android.view.View", "options_and_members", "41", "112", "", "", "", "android.view.View.OnLongClickListener"],
+                lastEmptyDraw: ["android.view.View", "options_and_members", "45", "111", "", "", "", ""],
+                lastAndroidDraw: ["android.view.View", "options_and_members", "49", "110", "", "", "", ""],
+                stableListDraw: ["android.view.View", "", "", "", "", "com.example.StableList", "options_and_members.js", "android.view.View.OnClickListener"],
+                shorthandListDraw: ["android.view.View", "", "", "", "", "com.example.ShorthandList", "options_and_members.js", "android.view.View.OnClickListener"],
+                nullAndroidDraw: ["android.view.View", "", "", "", "", "com.example.NullAndroid", "options_and_members.js", ""],
+                nullOptionsDraw: ["android.view.View", "options_and_members", "78", "37", "", "", "", ""],
+                globalThisDraw: ["android.view.View", "", "", "", "", "com.example.GlobalThisNamed", "options_and_members.js", ""],
+                globalNamedDraw: ["android.view.View", "", "", "", "", "com.example.GlobalNamed", "options_and_members.js", ""],
+                voidAndroidDraw: ["android.view.View", "", "", "", "", "com.example.VoidAndroid", "options_and_members.js", ""],
+                computedAccessorDraw: ["android.view.View", "options_and_members", "103", "38", "", "", "", ""],
+                listenerInitDraw: ["android.view.View.OnClickListener", "", "", "", "", "com.example.ListenerWithInit", "options_and_members.js", ""],
+                selfAppliedDraw: ["android.view.View", "", "", "", "", "com.example.SelfApplied", "options_and_members.js", ""],
+                interfacesDecoratedDraw: ["android.view.View", "", "", "", "", "com.example.InterfacesDecorated", "options_and_members.js", "android.view.View.OnClickListener"],
+                // Named after the `class` keyword, past the export modifiers.
+                exportedDraw: ["android.view.View", "exported", "2", "8", "ExportedView", "", "", ""],
+                exportedDefaultDraw: ["android.view.View", "exported", "6", "16", "ExportedDefault", "", "", ""],
+            };
+            Object.keys(expected).forEach(method => {
+                const found = rowsWithMethod(method);
+                expect(found.length).withContext(method).toBe(1);
+                const row = found[0] || [];
+                expect([row[0], row[1], row[2], row[3], row[4], row[6], row[7], row[8]]).withContext(method).toEqual(expected[method]);
+            });
+            expect(rowsWithMethod("accessorReplacedDraw")[0][5].split(",")).toEqual(["accessorReplacedDraw"]);
+            expect(rowsWithMethod("methodRestoredDraw")[0][5].split(",").sort()).toEqual(["methodRestoredDraw", "onAttachedToWindow"]);
+        });
+
+        it("does not prebuild a class whose Java class it cannot tell from the source", function () {
+            ["reassignedFirstDraw", "reassignedSecondDraw", "staticOutsideDraw", "digitNameDraw", "keywordNameDraw",
+                "spaceNameDraw", "dollarNameDraw", "mutatedListDraw", "shadowedGlobalThisDraw", "initAccessorDraw",
+                "replacedByCallDraw", "replacedByDecorateDraw"].forEach(method => {
+                expect(rowsWithMethod(method).length).withContext(method).toBe(0);
+            });
+            const expected = {
+                "options_and_members.js:2:18": "it is assigned to a variable that holds another value too",
+                "options_and_members.js:5:14": "it is assigned to a variable that holds another value too",
+                "options_and_members.js:14:1": "it has a static interfaces assigned in more than one place",
+                "options_and_members.js:29:62": "a NativeClass name the static binding generator cannot generate a Java class under (com.example.1Widget)",
+                "options_and_members.js:32:62": "a NativeClass name the static binding generator cannot generate a Java class under (com.example.class)",
+                "options_and_members.js:35:63": "which the runtime rejects",
+                "options_and_members.js:38:69": "a NativeClass name the static binding generator cannot generate a Java class under (com.example.Dollar$Widget)",
+                "options_and_members.js:54:106": "it has android.interfaces the static binding generator cannot name (mutatedList)",
+                "options_and_members.js:99:34": "it has an init() method",
+                "options_and_members.js:112:22": "it is assigned to a variable that holds another value too",
+                "options_and_members.js:125:26": "it is assigned to a variable that holds another value too",
+            };
+            Object.keys(expected).forEach(site => {
+                expect(warningAt(site).filter(warning => warning.indexOf(expected[site]) > -1).length).withContext(site).toBe(1);
+            });
+        });
+
+        it("explains every class it does not prebuild, and every interfaces it reads the legacy way", function () {
+            const expected = {
+                "problems.js:2:1": "class Undecorated extends android.view.View but is not decorated with NativeClass",
+                "problems.js:5:38": "an anonymous class declares its interfaces as a static interfaces, which is deprecated",
+                "legacy_interfaces.js:7:22": "class AssignedStatic declares its interfaces as a static interfaces, which is deprecated",
+                "legacy_interfaces.js:14:27": "class DecoratedInterfaces declares its interfaces as an interfaces on its prototype",
+                "legacy_interfaces.js:21:1": "class SyntaxInterfaces declares its interfaces as an interfaces on its prototype",
+                "legacy_interfaces.js:26:1": "class PrototypeAssigned declares its interfaces as an interfaces on its prototype",
+                "legacy_interfaces.js:35:1": "class StaticBlock declares its interfaces as a static interfaces, which is deprecated",
+                "legacy_interfaces.js:31:90": "an anonymous class has a static interfaces, which is ignored because NativeClass({ android: { interfaces } }) sets its interfaces",
+                "problems.js:9:56": "it has a NativeClass name that is not a string literal",
+                "problems.js:12:30": "it has members with computed names",
+                "problems.js:16:72": "the prebuilt class com.example.NamedComputed",
+                "problems.js:20:30": "it has an init() method",
+                "problems.js:24:27": "is decorated with NativeClass but extends Parent",
+                "problems.js:27:82": "it has android.interfaces the static binding generator cannot name (someInterface)",
+                "problems.js:30:91": "it has a top-level NativeClass interfaces option",
+            };
+            Object.keys(expected).forEach(site => {
+                const found = warningAt(site);
+                expect(found.length).withContext(site).toBe(1);
+                expect(found[0] || "").withContext(site).toContain(expected[site]);
+            });
+        });
+
+        it("generates the classes under the names the runtime looks them up by", function () {
+            expect(generated(/com\/example\/LegacyNamed\.java$/).length).toBe(1);
+            expect(generated(/com\/example\/SyntaxNamed\.java$/).length).toBe(1);
+            expect(generated(/com\/example\/Minified\.java$/).length).toBe(1);
+            const bare = generated(/com\/tns\/gen\/android\/view\/View_tsc_legacy_[0-9a-f]{6}_16_18_LegacyBare\.java$/);
+            expect(bare.length).toBe(1);
+            const source = bare.length ? fs.readFileSync(bare[0], "utf-8") : "";
+            expect(source).toContain("extends android.view.View");
+            expect(source).toContain("com.tns.Runtime.initInstance(this, \"");
+            const named = generated(/com\/example\/LegacyNamed\.java$/);
+            expect(named.length ? fs.readFileSync(named[0], "utf-8") : "").toContain("android.view.View.OnClickListener");
+        });
+
+        it("binds the options and interfaces nothing can change before the runtime reads them", function () {
+            const expected = {
+                ownProtoKeyDraw: ["com.example.OwnProtoKey", ""],
+                sharedOptionsDraw: ["com.example.SharedOptions", "android.view.View.OnClickListener"],
+                sharedAndroidDraw: ["com.example.SharedAndroid", "android.view.View.OnClickListener"],
+                eagerBeforeDraw: ["com.example.EagerBefore", "android.view.View.OnClickListener"],
+                lazyAfterDraw: ["com.example.LazyAfter", "android.view.View.OnClickListener"],
+                eagerInnerInterfacesDraw: ["com.example.EagerInnerInterfaces", "android.view.View.OnClickListener"],
+                eagerDecoratedDraw: ["com.example.EagerDecorated", "android.view.View.OnClickListener"],
+                sharedListDraw: ["com.example.SharedList", "android.view.View.OnClickListener"],
+                deepSharedDraw: ["com.example.DeepShared", "android.view.View.OnClickListener"],
+                ownListDraw: ["com.example.OwnList", "android.view.View.OnClickListener"],
+                ownPrototypeListDraw: ["com.example.OwnPrototypeList", "android.view.View.OnLongClickListener"],
+                ownDecoratedDraw: ["com.example.OwnDecorated", "android.view.View.OnClickListener"],
+                syntaxDecoratedDraw: ["com.example.SyntaxDecorated", "android.view.View.OnLongClickListener"],
+            };
+            Object.keys(expected).forEach(method => {
+                const found = rowsWithMethod(method);
+                expect(found.length).withContext(method).toBe(1);
+                const row = found[0] || [];
+                expect([row[6], row[8]]).withContext(method).toEqual(expected[method]);
+            });
+        });
+
+        it("does not prebuild a class whose interfaces or options may change before the runtime reads them", function () {
+            const eager = "it registers eagerly, and the static binding generator cannot tell whether its interfaces are set before that";
+            const expected = {
+                protoAndroidDraw: ["option_sources.js:2:147", "NativeClass android options that set their prototype with __proto__"],
+                protoOptionsDraw: ["option_sources.js:5:87", "NativeClass options that set their prototype with __proto__"],
+                mutatedAndroidDraw: ["option_sources.js:13:99", "NativeClass android options in a variable used for more than NativeClass options"],
+                mutatedOptionsDraw: ["option_sources.js:18:50", "NativeClass options in a variable used for more than NativeClass options"],
+                heldAndroidDraw: ["option_sources.js:24:90", "NativeClass android options in a variable used for more than NativeClass options"],
+                eagerAfterDraw: ["option_sources.js:35:1", eager],
+                eagerPrototypeAfterDraw: ["option_sources.js:50:1", eager],
+                eagerUnknownDraw: ["option_sources.js:55:1", eager],
+                eagerOuterInterfacesDraw: ["option_sources.js:62:1", eager],
+                eagerListOrderDraw: ["option_sources.js:76:22", eager],
+                protoTwiceDraw: ["option_sources.js:90:18", "an interfaces on its prototype assigned in more than one place"],
+                decoratedThenAssignedDraw: ["option_sources.js:96:1", "an interfaces on its prototype assigned in more than one place"],
+                heldListDraw: ["option_sources.js:105:97", "android.interfaces the static binding generator cannot name (heldList)"],
+                assignedListDraw: ["option_sources.js:118:109", "android.interfaces the static binding generator cannot name (assignedList)"],
+                fieldListDraw: ["option_sources.js:126:100", "android.interfaces the static binding generator cannot name (fieldList)"],
+                otherHeldDraw: ["option_sources.js:134:1", "interfaces the static binding generator cannot name (otherHeldList)"],
+                helperListDraw: ["option_sources.js:158:103", "android.interfaces the static binding generator cannot name (helperList)"],
+                decoratorListDraw: ["option_sources.js:166:112", "android.interfaces the static binding generator cannot name (decoratorList)"],
+            };
+            Object.keys(expected).forEach(method => {
+                const [site, reason] = expected[method];
+                expect(rowsWithMethod(method).length).withContext(method).toBe(0);
+                expect(warningAt(site).filter(warning => warning.indexOf("prebuilt: it has " + reason) > -1 ||
+                    warning.indexOf("prebuilt: " + reason) > -1).length).withContext(method + " " + site).toBe(1);
+            });
         });
     });
 

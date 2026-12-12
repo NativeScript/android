@@ -640,8 +640,16 @@ public class Dump {
             mv.visitMethodInsn(org.ow2.asmdex.Opcodes.INSN_INVOKE_DIRECT_RANGE, objectClass, "<init>", ctorSignature, args);
         }
 
+        // A generated base's constructor already initialized the instance, as the class Java
+        // created: a second initInstance would give the Java object a second JS instance.
+        // This class's own flag is still set, or its methods would initialize it again.
         if (!isApplicationClass(classTo)) {
-            generateInitializedBlock(mv, thisRegister, classSignature, tnsClassSignature);
+            ClassDescriptor binding = getNearestBindingClass(classTo);
+            if (binding != null && initializesInConstructor(binding)) {
+                generateMarkInitialized(mv, thisRegister, tnsClassSignature);
+            } else {
+                generateCtorInitializedBlock(mv, thisRegister, ctor, classSignature, tnsClassSignature);
+            }
         }
 
         if (hasOverridenCtor) {
@@ -672,6 +680,33 @@ public class Dump {
         mv.visitFieldInsn(org.ow2.asmdex.Opcodes.INSN_IPUT_BOOLEAN, tnsClassSignature, "__initialized", "Z", thisRegister - 1, thisRegister);  //set field to the value of 2
         mv.visitMethodInsn(org.ow2.asmdex.Opcodes.INSN_INVOKE_STATIC, LCOM_TNS_RUNTIME, "initInstance", "VLjava/lang/Object;", new int[] { thisRegister }); //call init instance passing this as arugment
         mv.visitLabel(label);
+    }
+
+    // As generateInitializedBlock, handing initInstance the superclass constructor that ran.
+    private void generateCtorInitializedBlock(MethodVisitor mv, int thisRegister, MethodDescriptor ctor, String classSignature, String tnsClassSignature) {
+        mv.visitFieldInsn(org.ow2.asmdex.Opcodes.INSN_IGET_BOOLEAN, tnsClassSignature, "__initialized", "Z", thisRegister - 2, thisRegister);
+        Label label = new Label();
+        mv.visitJumpInsn(org.ow2.asmdex.Opcodes.INSN_IF_NEZ, label, thisRegister - 2, 0);
+        mv.visitVarInsn(org.ow2.asmdex.Opcodes.INSN_CONST_4, thisRegister - 1, 1);
+        mv.visitFieldInsn(org.ow2.asmdex.Opcodes.INSN_IPUT_BOOLEAN, tnsClassSignature, "__initialized", "Z", thisRegister - 1, thisRegister);
+        // The arguments array (or null for none) in register 0; registers 1 and 2 are scratch.
+        generateArrayForCallJsArguments(mv, ctor.getParameterTypes(), thisRegister, classSignature, tnsClassSignature);
+        mv.visitStringInsn(org.ow2.asmdex.Opcodes.INSN_CONST_STRING, 1, getJniConstructorSignature(ctor));
+        mv.visitMethodInsn(org.ow2.asmdex.Opcodes.INSN_INVOKE_STATIC, LCOM_TNS_RUNTIME, "initInstance", "VLjava/lang/Object;Ljava/lang/String;[Ljava/lang/Object;", new int[] { thisRegister, 1, 0 });
+        mv.visitLabel(label);
+    }
+
+    private static String getJniConstructorSignature(MethodDescriptor ctor) {
+        StringBuffer signature = new StringBuffer("(");
+        for (ClassDescriptor parameter : ctor.getParameterTypes()) {
+            getAsmDescriptor(signature, parameter);
+        }
+        return signature.append(")V").toString();
+    }
+
+    private void generateMarkInitialized(MethodVisitor mv, int thisRegister, String tnsClassSignature) {
+        mv.visitVarInsn(org.ow2.asmdex.Opcodes.INSN_CONST_4, thisRegister - 1, 1);
+        mv.visitFieldInsn(org.ow2.asmdex.Opcodes.INSN_IPUT_BOOLEAN, tnsClassSignature, "__initialized", "Z", thisRegister - 1, thisRegister);
     }
 
     private void generateMethods(ClassVisitor cv, ClassDescriptor classTo, MethodDescriptor[] methods, String classSignature, String tnsClassSignature) {
@@ -764,6 +799,25 @@ public class Dump {
         mv.visitEnd();
     }
 
+    // The nearest NativeScript binding (a class generated for a JS class) among clazz and its superclasses.
+    private ClassDescriptor getNearestBindingClass(ClassDescriptor clazz) {
+        for (ClassDescriptor current = clazz; current != null; current = current.getSuperclass()) {
+            for (ClassDescriptor iface : current.getInterfaces()) {
+                if (iface.getName().equals("com.tns.NativeScriptRuntimeBound")) {
+                    return current;
+                }
+            }
+        }
+        return null;
+    }
+
+    // A Service binding the static binding generator built (one without the flag this class
+    // generates) initializes in its onCreate, which a generated subclass's onCreate does not
+    // call.
+    private boolean initializesInConstructor(ClassDescriptor binding) {
+        return !isServiceClass(binding) || binding.declaresField("__initialized");
+    }
+
     private boolean isApplicationClass(ClassDescriptor clazz) {
         boolean isApplicationClass = false;
         //TODO: plamen5kov: improve check for application class include MultidexApplication and other common scenarios
@@ -776,6 +830,15 @@ public class Dump {
             }
         }
         return isApplicationClass;
+    }
+
+    private boolean isServiceClass(ClassDescriptor clazz) {
+        for (ClassDescriptor current = clazz; current != null; current = current.getSuperclass()) {
+            if (current.getName().equals("android.app.Service")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void generateRuntimeInitializedBlock(MethodVisitor mv, MethodDescriptor method, int thisRegister, String classSignature, String tnsClassSignature, String superClassname) {
@@ -935,7 +998,13 @@ public class Dump {
                 //register 1 contains the value of the arrayIndex
                 //i is the register containing the value of the object reference
                 //0 register contains the reference to the array
-                mv.visitArrayOperationInsn(org.ow2.asmdex.Opcodes.INSN_APUT_OBJECT, argNumber, 0, 1);
+                if (argNumber > 0xff) {
+                    // aput-object encodes its registers in 8 bits.
+                    mv.visitVarInsn(org.ow2.asmdex.Opcodes.INSN_MOVE_OBJECT_FROM16, 2, argNumber);
+                    mv.visitArrayOperationInsn(org.ow2.asmdex.Opcodes.INSN_APUT_OBJECT, 2, 0, 1);
+                } else {
+                    mv.visitArrayOperationInsn(org.ow2.asmdex.Opcodes.INSN_APUT_OBJECT, argNumber, 0, 1);
+                }
             }
 
 
