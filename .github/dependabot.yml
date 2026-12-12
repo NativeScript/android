@@ -16,7 +16,7 @@ updates:
         update-types: ["version-update:semver-major"]
 
   - package-ecosystem: npm
-    directory: /test-app/build-tools/android-dts-generator/test/typecheck
+    directory: /test-app/build-tools/android-metadata-generator/typings/test/typecheck
     schedule:
       interval: monthly
       time: "23:00"

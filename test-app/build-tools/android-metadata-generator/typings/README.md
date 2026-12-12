@@ -1,7 +1,7 @@
 # Android d.ts Generator
 A tool that generates TypeScript declaration files (.d.ts) from Jars/Aars
 
-It is part of the NativeScript Android runtime and ships in `@nativescript/android` as `framework/build-tools/dts-generator.jar`. The commands below also build it on its own from this directory, with the library versions in the runtime's `test-app/gradle.properties`.
+It is part of the NativeScript Android runtime's metadata generator: the typings are written from the same reading of the classes as the metadata the runtime exposes them with, so they declare only what JavaScript can reach. It ships in `@nativescript/android` as `framework/build-tools/dts-generator.jar`. `make jar` builds it on its own from this directory, with the library versions in the runtime's `test-app/gradle.properties`.
 
 > Because there are certain incompatibilities between Java and TypeScript, definitions MAY NOT always be completely accurate. They will however compile and provide auto complete feature inside a modern text editor supporting typings.
 
@@ -13,37 +13,24 @@ It is part of the NativeScript Android runtime and ships in `@nativescript/andro
  - Classes implementing `java.util.Iterator`, `android.animation.TypeEvaluator`, `java.lang.Comparable` do not implement those interfaces in the generated definitions for compatibility-related issues
 
 
-## Prerequisites
-- [Gradle](https://docs.gradle.org/current/userguide/gradle_wrapper.html)
-- Built gradle wrapper. [Read more](https://docs.gradle.org/current/userguide/gradle_wrapper.html#sec:adding_wrapper)
-
-
-Generate definitions following any of the approaches described below. Once you have run any of the commands, you can find the generated typings in `dts-generator/out` directory.
+Generate definitions following any of the approaches described below, after `make jar`. Once you have run any of the commands, you can find the generated typings in the `out` directory.
 ## Generate definitions for Android SDK
 ```shell
-cd dts-generator
-./gradlew jar
-java -jar build/libs/dts-generator.jar --input %ANDROID_HOME%/platforms/android-<Platform Level (21/22/23/24)>/android.jar
+java -jar ../build/libs/dts-generator.jar --input %ANDROID_HOME%/platforms/android-<Platform Level (21/22/23/24)>/android.jar
 ```
 
 ## Generate definitions for any Jar/Aar
 ```shell
-cd dts-generator
-./gradlew jar
-java -jar build/libs/dts-generator.jar --input <Path to your Jar/Aar>
+java -jar ../build/libs/dts-generator.jar --input <Path to your Jar/Aar>
 ```
 
 ## Pass multiple jars/aars to generator
 ```shell
-cd dts-generator
-./gradlew jar
-java -jar build/libs/dts-generator.jar --input <jar1> <jar2> <jar3>
+java -jar ../build/libs/dts-generator.jar --input <jar1> <jar2> <jar3>
 ```
 Another option is to pass the folder containing the jars you want to pass
 ```shell
-cd dts-generator
-./gradlew jar
-java -jar build/libs/dts-generator.jar --input <jarFolder>
+java -jar ../build/libs/dts-generator.jar --input <jarFolder>
 ```
 
 > Note: Check the [Makefile](Makefile) for sample usage
@@ -53,7 +40,7 @@ java -jar build/libs/dts-generator.jar --input <jarFolder>
 `--ns-native-modules` writes the definitions as [`ns:native`](https://github.com/NativeScript/rfcs/discussions/58) modules instead of `android.d.ts`: one `ns:native/android/<package>` module per Java package.
 
 ```shell
-java -jar build/libs/dts-generator.jar --input <jars> --ns-native-modules
+java -jar ../build/libs/dts-generator.jar --input <jars> --ns-native-modules
 ```
 
 The output directory then holds:
@@ -126,40 +113,11 @@ There are two type of dependencies that can be passed:
 There is an option **all-generic-implements** which is disabled by default which controls whether to add implements for all interfaces (if they are more than one) to generic type declarations. The problem is that in most of the cases one of those interfaces is actually an extend, so it should be manually reviewed and fixed after generation.
 
 ## Finding package dependencies
-If you want to generate typings for a package but you are not sure how you can get all the needed dependencies you can follow the steps below:
-
-1. Open [dts-generator/build.gradle](dts-generator/build.gradle) file and locate `dependencies` part.
-2. Add as a `testCompileOnly` dependency the one that you want to generate typings for:
-
-    ```groovy
-    dependencies {
-        implementation 'org.apache.bcel:bcel:6.2'
-        implementation 'org.ow2.asm:asm:9.7'
-
-        // add your dependency below
-        testCompileOnly  "com.android.support:support-v4:27.0.1"
-    }
-    ```
-
-3. Open the [dts-generator](dts-generator) folder in your terminal
-4. Run the following command:
-
-    ```
-    ./gradlew extractAllJars
-    ```
-
-5. The command above will get the needed jar files for your dependency and will output them in the [dts-generator/jar-files](dts-generator/jar-files) folder (or you can optionally pass another output folder `-PjarsOutput=another-folder`)
-6. You can run the following command to check what are the dependencies between the packages:
-
-    ```
-    ./gradlew dependencies --configuration testCompileOnly
-    ```
-
-7. Run the dts-generator tool passing as **input** arguments the path to the output jars folder
+`ns typings android` in a NativeScript app picks a library's jars and aars from the Gradle cache and runs this tool on them. Building the app with `TNS_TYPESCRIPT_DECLARATIONS_PATH` set writes typings for every library the app depends on, and its own classes, to that directory.
 
 ## AndroidX specifics
 
-To get all the JAR files for AndroidX follow the steps above. You can find the **jar** files for AndroidX 1.0.0 in [the current repository](libs/androidx/1.0.0)
+You can find the **jar** files for AndroidX 1.0.0 in [the current repository](libs/androidx/1.0.0)
 As androidx needs the base android jar file to create its typings you need to pass the android.jar file as a **super** parameter to the generator. To avoid having typings for every different API level you can reuse typings built with API level 17 for all API levels until 23. It's quite easy to test this:
 
 1. Run the typings generator for androidx passing **android-17/android.jar** as a super jar

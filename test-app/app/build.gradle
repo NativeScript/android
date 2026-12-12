@@ -1625,10 +1625,10 @@ task buildMetadata(type: BuildToolTask) {
 
 task generateTypescriptDefinitions(type: BuildToolTask) {
     def rootPath = ""
-    if (!findProject(':dts-generator').is(null)) {
-        rootPath = Paths.get(project(':dts-generator').projectDir.path, "build/libs").toString()
-        dependsOn ':dts-generator:jar'
-        inputs.files(tasks.getByPath(':dts-generator:jar'))
+    if (!findProject(':android-metadata-generator').is(null)) {
+        rootPath = Paths.get(project(':android-metadata-generator').projectDir.path, "build/libs").toString()
+        dependsOn ':android-metadata-generator:dtsJar'
+        inputs.files(tasks.getByPath(':android-metadata-generator:dtsJar'))
     }
 
     def paramz = new ArrayList<String>()
