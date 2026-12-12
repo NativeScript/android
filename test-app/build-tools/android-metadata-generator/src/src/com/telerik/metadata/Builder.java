@@ -49,11 +49,25 @@ public class Builder {
 
     private static HashSet<String> packageNames = new HashSet<>();
 
+    // The node of every class a node was created for, by binary name.
+    private static final Map<String, TreeNode> classNodes = new HashMap<>();
+
+    static Map<String, TreeNode> getClassNodes() {
+        return classNodes;
+    }
+
+    // Stands in for a type the classes read do not include, when they are not a whole app's
+    // classpath: typings for a library alone still have to declare its methods that use the
+    // platform's types.
+    private static final TreeNode TYPE_OUTSIDE_CLASSES = new TreeNode();
+    private static boolean classesAreWholeClasspath = true;
+
     public static boolean getIsPackagePrivate(String packageName){
         return packageNames.contains(packageName);
     }
 
     static TreeNode build(List<String> paths, List<String> classes) throws Exception {
+        classesAreWholeClasspath = true;
         packageNames.clear();
         for (String clazz: classes) {
             try {
@@ -79,6 +93,25 @@ public class Builder {
             }
         }
 
+        return buildTree();
+    }
+
+    /**
+     * The tree of classes another reader has loaded, none of them the app's own. They need not be a
+     * whole classpath: a member is kept when a type it uses is missing from them altogether.
+     */
+    static TreeNode build(List<ClassMapProvider> providers) throws Exception {
+        classesAreWholeClasspath = false;
+        packageNames.clear();
+        for (ClassMapProvider provider : providers) {
+            SecuredClassRepository.INSTANCE.addToCache(provider);
+        }
+
+        return buildTree();
+    }
+
+    private static TreeNode buildTree() throws Exception {
+        classNodes.clear();
         TreeNode root = TreeNode.getRoot();
 
         String[] classNames = SecuredClassRepository.INSTANCE.getClassNames();
@@ -406,6 +439,9 @@ public class Builder {
 
             // if clazz is not found in the ClassRepo, the method/field being analyzed will be skipped
             if (!clazz.isUsageAllowed()) {
+                if (!classesAreWholeClasspath && SecuredClassRepository.INSTANCE.findClassIgnoringFilters(name) == null) {
+                    return TYPE_OUTSIDE_CLASSES;
+                }
                 return null;
             }
 
@@ -491,15 +527,20 @@ public class Builder {
             }
         }
         node = child;
+        classNodes.put(clazz.getClassName(), node);
         if (node.baseClassNode == null) {
             NativeClassDescriptor baseClass;
             if (predefinedSuperClassname != null) {
                 SecuredNativeClassDescriptor securedNativeClassDescriptor = SecuredClassRepository.INSTANCE.findNearestAllowedClass(predefinedSuperClassname);
                 baseClass = securedNativeClassDescriptor.isUsageAllowed() ? securedNativeClassDescriptor.getNativeDescriptor() : null;
             } else {
-                baseClass = clazz.isInterface()
-                        ? SecuredClassRepository.INSTANCE.findClass("java.lang.Object").getNativeDescriptor() // java.lang.Object should always be available
-                        : ClassUtil.getSuperclass(clazz);
+                if (clazz.isInterface()) {
+                    // Only missing when the classes read are a library's alone.
+                    SecuredNativeClassDescriptor object = SecuredClassRepository.INSTANCE.findClass("java.lang.Object");
+                    baseClass = object.isUsageAllowed() ? object.getNativeDescriptor() : null;
+                } else {
+                    baseClass = ClassUtil.getSuperclass(clazz);
+                }
             }
             if (baseClass != null) {
                 TreeNode baseClassNode = getOrCreateNode(root, baseClass, null);

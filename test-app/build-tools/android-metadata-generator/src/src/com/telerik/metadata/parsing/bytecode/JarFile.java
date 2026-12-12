@@ -1,21 +1,11 @@
 package com.telerik.metadata.parsing.bytecode;
 
-import com.telerik.metadata.Builder;
+import com.telerik.metadata.ClassDescriptors;
 import com.telerik.metadata.ClassMapProvider;
-import com.telerik.metadata.analytics.AnalyticsCollector;
-import com.telerik.metadata.analytics.AnalyticsCollectorProvider;
 import com.telerik.metadata.parsing.NativeClassDescriptor;
-import com.telerik.metadata.parsing.java.classes.JavaClassDescriptor;
-import com.telerik.metadata.parsing.kotlin.classes.KotlinClassDescriptor;
-import com.telerik.metadata.parsing.kotlin.metadata.ClassMetadataParser;
-import com.telerik.metadata.parsing.kotlin.metadata.MetadataAnnotation;
-import com.telerik.metadata.parsing.kotlin.metadata.bytecode.BytecodeClassMetadataParser;
-import com.telerik.metadata.parsing.kotlin.metadata.bytecode.BytecodeMetadataAnnotation;
 
-import org.apache.bcel.classfile.AnnotationEntry;
 import org.apache.bcel.classfile.ClassFormatException;
 import org.apache.bcel.classfile.ClassParser;
-import org.apache.bcel.classfile.JavaClass;
 
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -27,8 +17,6 @@ import java.util.zip.ZipEntry;
 public class JarFile implements ClassMapProvider {
     private final String path;
     private final Map<String, NativeClassDescriptor> classMap;
-    private static final ClassMetadataParser kotlinClassMetadataParser = new BytecodeClassMetadataParser();
-    private static final AnalyticsCollector analyticsCollector = AnalyticsCollectorProvider.getInstance().provideAnalyticsCollector();
     private static final String CLASS_EXT = ".class";
 
     private JarFile(String path) {
@@ -61,30 +49,7 @@ public class JarFile implements ClassMapProvider {
                             .substring(0, name.length() - CLASS_EXT.length())
                             .replace('/', '.');
 
-                    ClassParser cp = new ClassParser(jis, name);
-                    JavaClass javaClass = cp.parse();
-                    boolean isPackagePrivate = Builder.getIsPackagePrivate(javaClass.getPackageName());
-                    boolean isKotlinClass = false;
-
-                    AnnotationEntry[] annotationEntries = javaClass.getAnnotationEntries();
-                    if (annotationEntries != null) {
-                        for (AnnotationEntry annotationEntry : annotationEntries) {
-                            String annotationType = annotationEntry.getAnnotationType();
-                            if ("Lkotlin/Metadata;".equals(annotationType)) {
-                                MetadataAnnotation kotlinClassMetadataAnnotation = new BytecodeMetadataAnnotation(annotationEntry);
-                                NativeClassDescriptor kotlinClassDescriptor = new KotlinClassDescriptor(javaClass, kotlinClassMetadataAnnotation, isPackagePrivate);
-                                isKotlinClass = true;
-                                analyticsCollector.markHasKotlinRuntimeClassesIfNotMarkedAlready();
-                                jar.classMap.put(name, kotlinClassDescriptor);
-                            }
-                        }
-                    }
-
-                    if (!isKotlinClass) {
-                        NativeClassDescriptor javaClassDescriptor = new JavaClassDescriptor(javaClass, isPackagePrivate);
-                        jar.classMap.put(name, javaClassDescriptor);
-                    }
-
+                    jar.classMap.put(name, ClassDescriptors.describe(new ClassParser(jis, name).parse()));
                 }
             }
         } finally {
