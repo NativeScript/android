@@ -163,7 +163,8 @@ namespace tns {
          * the dexFactory generates the class
          */
         static jobjectArray
-        GetMethodOverrides(JEnv &env, const v8::Local<v8::Object> &implementationObject);
+        GetMethodOverrides(JEnv &env, const v8::Local<v8::Object> &implementationObject,
+                           std::vector<std::string> *valueMembers = nullptr);
 
         /*
          * Gets all interfaces declared in the 'interfaces' array inside the implementation object,

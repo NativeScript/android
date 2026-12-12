@@ -59,7 +59,7 @@ void CallbackHandlers::Init(Isolate *isolate) {
         NS_CHECK(RUNTIME_CLASS != nullptr);
 
         RESOLVE_CLASS_METHOD_ID = env.GetMethodID(RUNTIME_CLASS, "resolveClass",
-                                                  "(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;ZZ)Ljava/lang/Class;");
+                                                  "(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;ZZ)Ljava/lang/Class;");
         NS_CHECK(RESOLVE_CLASS_METHOD_ID != nullptr);
 
         HAS_COMPATIBLE_PREBUILT_CLASS_METHOD_ID = env.GetStaticMethodID(RUNTIME_CLASS, "hasCompatiblePrebuiltClass", "(Ljava/lang/Class;)Z");
@@ -403,9 +403,16 @@ jclass CallbackHandlers::ResolveClass(Isolate *isolate, const string &baseClassN
 
         // A content-keyed class must get the overrides the static binding generator
         // writes for its name, which are not only the function-valued members.
+        vector<string> valueMembers;
         jobjectArray methodOverrides = contentMemberNames != nullptr
                                        ? ToJavaStringArray(env, *contentMemberNames)
-                                       : GetMethodOverrides(env, implementationObject);
+                                       : GetMethodOverrides(env, implementationObject, &valueMembers);
+        // Not overrides, so not held to their limit.
+        JniLocalRef valueMemberNames(env.NewObjectArray(valueMembers.size(), JAVA_LANG_STRING, nullptr));
+        for (size_t i = 0; i < valueMembers.size(); i++) {
+            JniLocalRef valueMember(env.NewStringUTF(valueMembers[i].c_str()));
+            env.SetObjectArrayElement((jobjectArray) valueMemberNames, i, (jstring) valueMember);
+        }
 
         jobjectArray implementedInterfaces = interfaceNames != nullptr
                                              ? ToJavaStringArray(env, *interfaceNames)
@@ -420,6 +427,7 @@ jclass CallbackHandlers::ResolveClass(Isolate *isolate, const string &baseClassN
                                                               (jstring) javaFullClassName,
                                                               methodOverrides,
                                                               implementedInterfaces,
+                                                              (jobjectArray) valueMemberNames,
                                                               isInterface,
                                                               hasExplicitName);
 
@@ -994,7 +1002,8 @@ CallbackHandlers::CollectESClassMethodNames(Isolate *isolate, const Local<Object
 }
 
 jobjectArray
-CallbackHandlers::GetMethodOverrides(JEnv &env, const Local<Object> &implementationObject) {
+CallbackHandlers::GetMethodOverrides(JEnv &env, const Local<Object> &implementationObject,
+                                     vector<string> *valueMembers) {
     if (implementationObject.IsEmpty()) {
         return CallbackHandlers::GetJavaStringArray(env, 0);
     }
@@ -1017,6 +1026,8 @@ CallbackHandlers::GetMethodOverrides(JEnv &env, const Local<Object> &implementat
             String::Utf8Value stringValue(isolate, name);
             jstring value = env.NewStringUTF(*stringValue);
             methodNames.push_back(value);
+        } else if (valueMembers != nullptr) {
+            valueMembers->push_back(ArgConverter::ConvertToString(name));
         }
     }
 

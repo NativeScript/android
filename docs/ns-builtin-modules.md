@@ -539,7 +539,9 @@ constructor hook `extend()` classes use.
 
 The static binding generator prebuilds a decorated class into the APK when it
 can read it from the compiled script: the base a Java type it can name, the
-options literals, the methods plainly named. It warns about each native
+options as object and array literals (in place, held by constants, or spread
+from constants of the same file), the methods plainly named. The runtime checks the prebuilt class when the class
+registers and generates the class instead if it differs. It warns about each native
 subclass it does not prebuild and why; the runtime generates those classes
 when they are first used, which a class Java creates by name before any script
 runs cannot wait for. Classes extending another ES class are always generated
@@ -721,9 +723,12 @@ What the generator reads:
 
 The runtime checks a prebuilt class against the JavaScript class before using
 it: an anonymous class must have the base, the interfaces and the members the
-script gives it, and a named one (`.extend("a.b.C", {...})`, `@JavaProxy`) the
-base class and interfaces. When they differ it logs a warning and generates
-the class instead. A named class generated this way is named `a.b.C_runtime`:
+script gives it, and no other interfaces or overrides, and a named one
+(`.extend("a.b.C", {...})`, `@JavaProxy`) the base class and interfaces. When
+they differ it logs a warning and generates the class instead. A named class
+that implements interfaces the script does not list is still used, with a
+warning, since Android may create it by its name; Java calls to those
+interfaces' methods fail unless the script defines them. A named class generated this way is named `a.b.C_runtime`:
 the APK's `a.b.C` still answers every Java lookup of `a.b.C`, so Android keeps
 creating that class for a component the manifest names. Such an instance gets
 the JavaScript implementation only when the prebuilt class extends the

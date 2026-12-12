@@ -28,6 +28,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -52,6 +53,8 @@ public class DexFactory {
     private static final String PREBUILT_JS_MEMBERS_FIELD = "members__ns";
     // Functions __extends puts on a TypeScript class's prototype, which no Java method overrides.
     private static final Set<String> TS_HELPER_MEMBERS = new HashSet<String>(Arrays.asList("constructor", "__parent", "__child"));
+    // Every binding class implements these, whatever its JS class lists.
+    private static final Set<String> BINDING_INTERFACES = new HashSet<String>(Arrays.asList("com.tns.NativeScriptHashCodeProvider", "com.tns.NativeScriptRuntimeBound"));
 
     private static final HashSet<String> warnedPrebuiltMismatches = new HashSet<String>();
     private static final Set<String> warnedRuntimeGeneratedClasses = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
@@ -186,11 +189,12 @@ public class DexFactory {
     }
 
     /**
+     * @param valueMembers    members of the implementation object whose value is not a function
      * @param hasExplicitName className is the name the script passed to extend(), which
      *                        may itself start with com.tns.gen.
      */
-    public Class<?> resolveClass(String baseClassName, String name, String className, String[] methodOverrides, String[] implementedInterfaces, boolean isInterface, boolean hasExplicitName) throws ClassNotFoundException, IOException {
-        return resolveClass(baseClassName, name, className, methodOverrides, implementedInterfaces, isInterface, hasExplicitName, null);
+    public Class<?> resolveClass(String baseClassName, String name, String className, String[] methodOverrides, String[] implementedInterfaces, String[] valueMembers, boolean isInterface, boolean hasExplicitName) throws ClassNotFoundException, IOException {
+        return resolveClass(baseClassName, name, className, methodOverrides, implementedInterfaces, valueMembers, isInterface, hasExplicitName, null);
     }
 
     /**
@@ -198,11 +202,11 @@ public class DexFactory {
      * by that name: namedClass itself, or a class generated in its place when namedClass
      * has another base or lacks a listed interface.
      */
-    Class<?> resolveNamedClass(Class<?> namedClass, String baseClassName, String name, String className, String[] methodOverrides, String[] implementedInterfaces, boolean isInterface) throws ClassNotFoundException, IOException {
-        return resolveClass(baseClassName, name, className, methodOverrides, implementedInterfaces, isInterface, true, namedClass);
+    Class<?> resolveNamedClass(Class<?> namedClass, String baseClassName, String name, String className, String[] methodOverrides, String[] implementedInterfaces, String[] valueMembers, boolean isInterface) throws ClassNotFoundException, IOException {
+        return resolveClass(baseClassName, name, className, methodOverrides, implementedInterfaces, valueMembers, isInterface, true, namedClass);
     }
 
-    private Class<?> resolveClass(String baseClassName, String name, String className, String[] methodOverrides, String[] implementedInterfaces, boolean isInterface, boolean hasExplicitName,
+    private Class<?> resolveClass(String baseClassName, String name, String className, String[] methodOverrides, String[] implementedInterfaces, String[] valueMembers, boolean isInterface, boolean hasExplicitName,
                                   Class<?> namedClass) throws ClassNotFoundException, IOException {
         // The interface's class name plus this suffix asks for the class that also stubs its
         // default methods. A prebuilt class of the interface is used instead when there is one.
@@ -264,6 +268,12 @@ public class DexFactory {
                     mismatchedPrebuiltIsCompatible = isCompatibleNamedPrebuilt(pregeneratedClass, baseClassName, implementedInterfaces);
                 }
                 pregeneratedClass = null;
+            } else {
+                // Android may create the class by its name, so it is kept under that name.
+                String extra = extraInterfaces(pregeneratedClass, loadBaseClass(baseClassName), implementedInterfaces);
+                if (extra != null) {
+                    warnPrebuiltClassExtraInterfaces(pregeneratedClass.getName(), extra);
+                }
             }
         }
         if (pregeneratedClass == null && usesSharedInterfaceClass) {
@@ -283,7 +293,9 @@ public class DexFactory {
         // used when it was built from everything the script defines. The class generated instead
         // needs a name of its own: the APK's class would answer the prebuilt one first.
         if (pregeneratedClass != null && !hasExplicitName && !isNamedProxy) {
-            String mismatch = describePrebuiltMismatch(pregeneratedClass, methodOverrides, implementedInterfaces);
+            // `new Interface({...})` names the interface by the class it asks for.
+            String checkedBaseClassName = baseClassName.isEmpty() && isInterface ? this.getClassToProxyName(className) : baseClassName;
+            String mismatch = describePrebuiltMismatch(pregeneratedClass, checkedBaseClassName, methodOverrides, implementedInterfaces, valueMembers);
             if (mismatch != null) {
                 warnPrebuiltClassMismatch(pregeneratedClass.getName(), mismatch);
                 pregeneratedClass = null;
@@ -422,7 +434,7 @@ public class DexFactory {
         }
 
         if (bodies == DefaultMethodBodies.INVOKE_SUPER && !DefaultSuperCalls.verify(result)) {
-            return resolveClass(baseClassName, name, requestedClassName, methodOverrides, implementedInterfaces, isInterface, hasExplicitName, namedClass);
+            return resolveClass(baseClassName, name, requestedClassName, methodOverrides, implementedInterfaces, valueMembers, isInterface, hasExplicitName, namedClass);
         }
 
         generatedClassNames.add(result.getName());
@@ -524,33 +536,119 @@ public class DexFactory {
         }
     }
 
-    // Why prebuiltClass cannot stand for the JS class, or null when it can.
-    private static String describePrebuiltMismatch(Class<?> prebuiltClass, String[] methodOverrides, String[] implementedInterfaces) {
+    // Why prebuiltClass cannot stand for the JS class, or null when it can: it must have the
+    // JS class's base and its interfaces and no others. Where the static binding generator
+    // recorded the members it saw, those must include every function of the JS class, and the
+    // class must not override a Java method for a member the JS class lacks.
+    private String describePrebuiltMismatch(Class<?> prebuiltClass, String baseClassName, String[] methodOverrides, String[] implementedInterfaces, String[] valueMembers) throws InvalidClassException {
+        String base = describeBaseMismatch(prebuiltClass, baseClassName);
+        if (base != null) {
+            return base;
+        }
         String missing = missingInterfaces(prebuiltClass, implementedInterfaces);
         if (missing != null) {
             return "does not implement " + missing + ", which its JavaScript class lists";
         }
-        String unseen = unseenMembers(prebuiltClass, methodOverrides);
+        String extraInterfaces = extraInterfaces(prebuiltClass, loadBaseClass(baseClassName), implementedInterfaces);
+        if (extraInterfaces != null) {
+            return "implements " + extraInterfaces + ", which its JavaScript class does not list";
+        }
+        String[] seen = prebuiltMembers(prebuiltClass);
+        String unseen = unseenMembers(seen, methodOverrides);
         if (unseen != null) {
             return "was built without " + unseen + " of its JavaScript class (defined outside the class body, or by a getter)";
+        }
+        String extra = extraOverrides(prebuiltClass, seen, methodOverrides, valueMembers);
+        if (extra != null) {
+            return "overrides " + extra + ", which its JavaScript class does not define";
         }
         return null;
     }
 
-    // The JS functions the static binding generator did not see when it built prebuiltClass,
-    // joined, or null. Java could never call them through it.
-    private static String unseenMembers(Class<?> prebuiltClass, String[] methodOverrides) {
-        if (methodOverrides == null || methodOverrides.length == 0) {
-            return null;
-        }
-        String[] seen;
+    // The JS members the static binding generator saw when it built prebuiltClass, or null
+    // when it did not record them.
+    private static String[] prebuiltMembers(Class<?> prebuiltClass) {
         try {
             Field field = prebuiltClass.getDeclaredField(PREBUILT_JS_MEMBERS_FIELD);
             field.setAccessible(true);
-            seen = (String[]) field.get(null);
+            return (String[]) field.get(null);
         } catch (NoSuchFieldException e) {
             return null;
         } catch (IllegalAccessException e) {
+            return null;
+        }
+    }
+
+    // The members the static binding generator saw that prebuiltClass overrides a Java method
+    // for and that the JS class lacks, joined, or null. Java would call them on the JS class.
+    // The generator overrides every named member, whatever its value, so a member whose value
+    // is not a function still defines its override.
+    private static String extraOverrides(Class<?> prebuiltClass, String[] seen, String[] methodOverrides, String[] valueMembers) {
+        if (seen == null || seen.length == 0) {
+            return null;
+        }
+        HashSet<String> defined = new HashSet<String>();
+        if (methodOverrides != null) {
+            defined.addAll(Arrays.asList(methodOverrides));
+        }
+        if (valueMembers != null) {
+            defined.addAll(Arrays.asList(valueMembers));
+        }
+        HashSet<String> declared = new HashSet<String>();
+        for (Method method : prebuiltClass.getDeclaredMethods()) {
+            declared.add(method.getName());
+        }
+        StringBuilder extra = null;
+        for (String member : seen) {
+            if (defined.contains(member) || !declared.contains(member) || inheritsOnlyAbstract(prebuiltClass, member)) {
+                continue;
+            }
+            if (extra == null) {
+                extra = new StringBuilder(member);
+            } else {
+                extra.append(", ").append(member);
+            }
+        }
+        return extra == null ? null : extra.toString();
+    }
+
+    // Whether every method of that name clazz inherits is abstract. A class generated at runtime
+    // implements those too, whatever the JS class defines.
+    private static boolean inheritsOnlyAbstract(Class<?> clazz, String name) {
+        boolean inherited = false;
+        for (Class<?> current = clazz.getSuperclass(); current != null; current = current.getSuperclass()) {
+            for (Method method : current.getDeclaredMethods()) {
+                int modifiers = method.getModifiers();
+                if (!method.getName().equals(name) || Modifier.isPrivate(modifiers) || Modifier.isStatic(modifiers)) {
+                    continue;
+                }
+                if (!Modifier.isAbstract(modifiers)) {
+                    return false;
+                }
+                inherited = true;
+            }
+        }
+        for (Class<?> current = clazz; current != null; current = current.getSuperclass()) {
+            for (Class<?> implemented : current.getInterfaces()) {
+                for (Method method : implemented.getMethods()) {
+                    int modifiers = method.getModifiers();
+                    if (!method.getName().equals(name) || Modifier.isStatic(modifiers)) {
+                        continue;
+                    }
+                    if (!Modifier.isAbstract(modifiers)) {
+                        return false;
+                    }
+                    inherited = true;
+                }
+            }
+        }
+        return inherited;
+    }
+
+    // The JS functions the static binding generator did not see when it built prebuiltClass,
+    // joined, or null. Java could never call them through it.
+    private static String unseenMembers(String[] seen, String[] methodOverrides) {
+        if (seen == null || methodOverrides == null || methodOverrides.length == 0) {
             return null;
         }
         HashSet<String> seenMembers = new HashSet<String>(Arrays.asList(seen));
@@ -621,31 +719,74 @@ public class DexFactory {
                 + " changed since; otherwise, please report this with the class's source.");
     }
 
+    private static void warnPrebuiltClassExtraInterfaces(String prebuiltClassName, String extra) {
+        synchronized (warnedPrebuiltMismatches) {
+            if (!warnedPrebuiltMismatches.add(prebuiltClassName)) {
+                return;
+            }
+        }
+        Log.w("JS", "The prebuilt class " + prebuiltClassName + " implements " + extra
+                + ", which its JavaScript class does not list. It is used anyway, as Android may create it by its name;"
+                + " Java calls to those interfaces' methods fail unless the JavaScript class defines them."
+                + " Rebuild the app if its JavaScript changed since.");
+    }
+
     // Why namedClass, found by the name the script gave extend(), cannot stand for its JS
     // class, or null when it can. Unlike an anonymous class's, its members are not checked:
     // a named class is found by its name alone wherever it was built from.
     private String describeNamedPrebuiltMismatch(Class<?> namedClass, String baseClassName, String[] implementedInterfaces) throws InvalidClassException {
-        if (!baseClassName.isEmpty()) {
-            Class<?> base;
-            try {
-                base = Class.forName(getBaseClassName(baseClassName), false, classLoader);
-            } catch (ClassNotFoundException e) {
-                // Generating the class reports it.
-                base = null;
-            }
-            if (base != null && base.isInterface() && !base.isAssignableFrom(namedClass)) {
-                return "does not implement " + base.getName() + ", which its JavaScript class implements";
-            }
-            if (base != null && !base.isInterface() && namedClass.getSuperclass() != base) {
-                Class<?> superclass = namedClass.getSuperclass();
-                return "extends " + (superclass == null ? "no class" : superclass.getName()) + ", not " + base.getName() + " as its JavaScript class does";
-            }
+        String base = describeBaseMismatch(namedClass, baseClassName);
+        if (base != null) {
+            return base;
         }
         String missing = missingInterfaces(namedClass, implementedInterfaces);
-        if (missing != null) {
-            return "does not implement " + missing + ", which its JavaScript class lists";
+        return missing == null ? null : "does not implement " + missing + ", which its JavaScript class lists";
+    }
+
+    private String describeBaseMismatch(Class<?> prebuiltClass, String baseClassName) throws InvalidClassException {
+        Class<?> base = loadBaseClass(baseClassName);
+        if (base != null && base.isInterface() && !base.isAssignableFrom(prebuiltClass)) {
+            return "does not implement " + base.getName() + ", which its JavaScript class implements";
+        }
+        if (base != null && !base.isInterface() && prebuiltClass.getSuperclass() != base) {
+            Class<?> superclass = prebuiltClass.getSuperclass();
+            return "extends " + (superclass == null ? "no class" : superclass.getName()) + ", not " + base.getName() + " as its JavaScript class does";
         }
         return null;
+    }
+
+    // Null when there is no base class name, or it names no class: generating the class reports that.
+    private Class<?> loadBaseClass(String baseClassName) throws InvalidClassException {
+        if (baseClassName.isEmpty()) {
+            return null;
+        }
+        try {
+            return Class.forName(getBaseClassName(baseClassName), false, classLoader);
+        } catch (ClassNotFoundException e) {
+            return null;
+        }
+    }
+
+    // The interfaces prebuiltClass declares beyond the base interface it implements and the ones
+    // implementedInterfaces lists, joined, or null. Java would call their methods on the JS class.
+    private static String extraInterfaces(Class<?> prebuiltClass, Class<?> base, String[] implementedInterfaces) {
+        HashSet<String> listed = new HashSet<String>();
+        if (implementedInterfaces != null) {
+            listed.addAll(Arrays.asList(implementedInterfaces));
+        }
+        StringBuilder extra = null;
+        for (Class<?> declared : prebuiltClass.getInterfaces()) {
+            String name = declared.getName();
+            if (declared == base || listed.contains(name) || BINDING_INTERFACES.contains(name)) {
+                continue;
+            }
+            if (extra == null) {
+                extra = new StringBuilder(name);
+            } else {
+                extra.append(", ").append(name);
+            }
+        }
+        return extra == null ? null : extra.toString();
     }
 
     // Whether instances of namedClass can take the JavaScript implementation of the class

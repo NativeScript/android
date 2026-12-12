@@ -554,18 +554,8 @@ var es5_visitors = (function() {
             _addSiteRecord(["skip", base.name, site, "it has " + options.problem]);
             return;
         }
-        if (!options.hasInterfaces && legacy && legacy.ambiguous) {
-            _addSiteRecord(["skip", base.name, site, "it has " + legacy.form + " assigned in more than one place, " +
-                "and the static binding generator cannot tell which list the runtime reads"]);
-            return;
-        }
-        if (!options.hasInterfaces && legacy && options.eager && !_setBeforeRegistration(legacy, decoration)) {
-            _addSiteRecord(["skip", base.name, site, "it registers eagerly, and the static binding generator cannot tell " +
-                "whether its interfaces are set before that"]);
-            return;
-        }
         var interfaceList = options.hasInterfaces ? options.interfaces :
-            (legacy ? _resolveInterfaceList(legacy.node, legacy.scope, 0, true, legacy.node) : options.interfaces);
+            (legacy ? _resolveInterfaceList(legacy.node, legacy.scope) : options.interfaces);
         if (interfaceList.unresolved.length) {
             // One reached through ns:native that the parser cannot name is the runtime's to report.
             var unnamed = interfaceList.unresolved.filter(function (entry) { return !entry.fromNsNative; });
@@ -694,8 +684,6 @@ var es5_visitors = (function() {
         for (var i = 0; i < list.elements.length; i++) {
             var found = _nativeClassDecorator(list.elements[i], scope, config);
             if (found) {
-                found.list = list;
-                found.index = i;
                 return found;
             }
         }
@@ -723,8 +711,6 @@ var es5_visitors = (function() {
      *	syntax, the plain call `NativeClass(options)(class ...)`, TypeScript's and esbuild's
      *	`X = __decorate([NativeClass(...)], X)`, and TypeScript's standard decorators, which
      *	pass a `_classDecorators` list to `__esDecorate` in a static block.
-     *	`path` is the call that applies it, null when the class definition does; `list` and
-     *	`index` place it in the list of decorators applied with it.
      */
     function _findNativeClassDecoration(path, config) {
         var node = path.node;
@@ -734,9 +720,6 @@ var es5_visitors = (function() {
         for (var i = 0; i < decorators.length; i++) {
             found = _nativeClassDecorator(decorators[i].expression, path.scope, config);
             if (found) {
-                found.path = null;
-                found.list = decorators;
-                found.index = i;
                 return found;
             }
         }
@@ -748,7 +731,6 @@ var es5_visitors = (function() {
         if (parent && parent.isCallExpression() && parent.node.arguments[0] === (path.parentPath.isParenthesizedExpression() ? path.parentPath.node : node)) {
             found = _nativeClassApplication(parent.node.callee, parent.scope, config);
             if (found) {
-                found.path = parent;
                 return found;
             }
         }
@@ -765,9 +747,6 @@ var es5_visitors = (function() {
                     call.node.arguments[call.node.arguments.length - 1] === reference.node &&
                     DECORATE_HELPER.test(_helperName(call.node.callee) || "")) {
                     found = _nativeClassInList(call.node.arguments[0], call.scope, config);
-                }
-                if (found) {
-                    found.path = call;
                 }
             }
             if (found) {
@@ -792,9 +771,6 @@ var es5_visitors = (function() {
                 var list = listBinding && listBinding.path.isVariableDeclarator() ? listBinding.path.node.init : null;
                 found = _nativeClassInList(list, listBinding ? listBinding.path.scope : null, config);
                 if (found) {
-                    // Standard decorators register in addInitializer, once every decorator has run.
-                    found.path = null;
-                    found.list = null;
                     return found;
                 }
             }
@@ -884,11 +860,6 @@ var es5_visitors = (function() {
         return null;
     }
 
-    function _isStaticallyFalsy(node, scope) {
-        return _isNullish(node, scope) || types.isBooleanLiteral(node, { value: false }) ||
-            types.isNumericLiteral(node, { value: 0 }) || types.isStringLiteral(node, { value: "" });
-    }
-
     function _isNullish(node, scope) {
         return types.isNullLiteral(node) || types.isUnaryExpression(node, { operator: "void" }) ||
             (types.isIdentifier(node, { name: "undefined" }) && !(scope && scope.getBinding("undefined")));
@@ -910,8 +881,6 @@ var es5_visitors = (function() {
         for (var i = 0; i < list.elements.length; i++) {
             var found = _interfacesDecoratorList(list.elements[i], scope, config);
             if (found) {
-                found.list = list;
-                found.index = i;
                 return found;
             }
         }
@@ -932,18 +901,14 @@ var es5_visitors = (function() {
      *	An interfaces list declared the legacy way, which the runtime still reads when the
      *	NativeClass options have none: a static `interfaces` (in the class body, a static
      *	block, or assigned to the class), or the prototype `interfaces` that @Interfaces or an
-     *	assignment sets. The runtime prefers the static one, and reads the value it has when the
-     *	class registers. { form, node, scope, path, list, index }, { form, ambiguous } when the
-     *	static one is assigned both in and after the class body or more than once after it, or
-     *	the prototype one is set in more than one place, or null. `path` is the expression that
-     *	sets the list, null when the class definition does; `list` and `index` place an
-     *	@Interfaces in its list of decorators.
+     *	assignment sets. The runtime prefers the static one. Where several set it, the last in
+     *	the source is read: the runtime rejects the prebuilt class if another is in force when
+     *	the class registers. { form, node, scope }, or null.
      */
     function _legacyInterfaces(path, config) {
         var node = path.node;
         var binding = _classBinding(path);
         var className = node.id ? node.id.name : (binding ? binding.identifier.name : null);
-        var prototypeList = null;
 
         function isClass(object) {
             return types.isThisExpression(object) || (className !== null && types.isIdentifier(object, { name: className }));
@@ -952,47 +917,52 @@ var es5_visitors = (function() {
             return types.isMemberExpression(object) && !object.computed &&
                 types.isIdentifier(object.property, { name: "prototype" }) && isClass(object.object);
         }
-        function staticFound(value, scope, setter) {
-            return { form: "a static interfaces", node: value, scope: scope, path: setter };
+
+        var staticList = null;
+        var prototypeList = null;
+        function staticFound(value, scope) {
+            staticList = { form: "a static interfaces", node: value, scope: scope };
+        }
+        function prototypeFound(found) {
+            if (found) {
+                prototypeList = { form: "an interfaces on its prototype (what @Interfaces sets)", node: found.node, scope: found.scope };
+            }
         }
 
-        // Class elements are defined in order, so the last one in the body is in force.
-        var bodyStatic = null;
-        var bodyStaticCount = 0;
-        var outsideStatics = [];
         var body = node.body.body;
         for (var i = 0; i < body.length; i++) {
             var member = body[i];
             if (types.isClassProperty(member) && member.static && _staticKey(member) === "interfaces") {
-                bodyStatic = member.value ? staticFound(member.value, path.scope, null) : null;
-                bodyStaticCount++;
+                staticList = null;
+                if (member.value) {
+                    staticFound(member.value, path.scope);
+                }
             }
             if (types.isStaticBlock(member)) {
                 for (var st = 0; st < member.body.length; st++) {
                     var inBlock = types.isExpressionStatement(member.body[st]) ?
                         _interfacesAssignment(member.body[st].expression, isClass) : null;
                     if (inBlock) {
-                        bodyStatic = staticFound(inBlock, path.get("body.body." + i).scope, null);
-                        bodyStaticCount++;
+                        staticFound(inBlock, path.get("body.body." + i).scope);
                     }
                 }
-            }
-        }
-
-        // The runtime reads whichever of the prototype ones was set last.
-        var prototypeCount = 0;
-        function prototypeFound(found, setter, list, index) {
-            if (found) {
-                prototypeCount++;
-                if (!prototypeList) {
-                    prototypeList = { node: found.node, scope: found.scope, path: setter, list: list, index: index };
+                var statements = member.body;
+                for (var s = 0; s < statements.length; s++) {
+                    var expression = statements[s].expression;
+                    if (!types.isCallExpression(expression) || !ES_DECORATE_HELPER.test(_helperName(expression.callee) || "") ||
+                        !types.isIdentifier(expression.arguments[2])) {
+                        continue;
+                    }
+                    var listBinding = path.scope.getBinding(expression.arguments[2].name);
+                    var list = listBinding && listBinding.path.isVariableDeclarator() ? listBinding.path.node.init : null;
+                    prototypeFound(_interfacesDecoratorInList(list, listBinding ? listBinding.path.scope : null, config));
                 }
             }
         }
 
         var decorators = node.decorators || [];
         for (var d = 0; d < decorators.length; d++) {
-            prototypeFound(_interfacesDecoratorList(decorators[d].expression, path.scope, config), null, decorators, d);
+            prototypeFound(_interfacesDecoratorList(decorators[d].expression, path.scope, config));
         }
 
         if (binding) {
@@ -1003,80 +973,31 @@ var es5_visitors = (function() {
                     var statement = memberPath.parentPath;
                     var assigned = statement && _interfacesAssignment(statement.node, isClass);
                     if (assigned) {
-                        outsideStatics.push(staticFound(assigned, statement.scope, statement));
+                        staticFound(assigned, statement.scope);
                         continue;
                     }
                     var prototypeAssignment = statement && statement.parentPath;
                     var onPrototype = prototypeAssignment && _interfacesAssignment(prototypeAssignment.node, isPrototype);
                     if (onPrototype) {
-                        prototypeFound({ node: onPrototype, scope: prototypeAssignment.scope }, prototypeAssignment);
+                        prototypeFound({ node: onPrototype, scope: prototypeAssignment.scope });
                     }
                 }
                 var call = reference.parentPath;
                 if (call && call.isCallExpression() && call.node.arguments[0] === reference.node) {
-                    prototypeFound(_interfacesDecoratorList(call.node.callee, call.scope, config), call);
+                    prototypeFound(_interfacesDecoratorList(call.node.callee, call.scope, config));
                 }
                 if (call && call.isCallExpression() && call.node.arguments.length >= 2 &&
                     call.node.arguments[call.node.arguments.length - 1] === reference.node &&
                     DECORATE_HELPER.test(_helperName(call.node.callee) || "")) {
-                    var inList = _interfacesDecoratorInList(call.node.arguments[0], call.scope, config);
-                    prototypeFound(inList, call, inList && inList.list, inList && inList.index);
+                    prototypeFound(_interfacesDecoratorInList(call.node.arguments[0], call.scope, config));
                 }
             }
         }
 
-        if (outsideStatics.length > 1 || (outsideStatics.length && bodyStaticCount)) {
-            return { form: "a static interfaces", ambiguous: true };
-        }
-        if (outsideStatics.length || bodyStatic) {
-            return outsideStatics[0] || bodyStatic;
-        }
-
-        for (var b = 0; b < body.length; b++) {
-            if (!types.isStaticBlock(body[b])) {
-                continue;
-            }
-            var statements = body[b].body;
-            for (var s = 0; s < statements.length; s++) {
-                var expression = statements[s].expression;
-                if (!types.isCallExpression(expression) || !ES_DECORATE_HELPER.test(_helperName(expression.callee) || "") ||
-                    !types.isIdentifier(expression.arguments[2])) {
-                    continue;
-                }
-                var listBinding = path.scope.getBinding(expression.arguments[2].name);
-                var list = listBinding && listBinding.path.isVariableDeclarator() ? listBinding.path.node.init : null;
-                prototypeFound(_interfacesDecoratorInList(list, listBinding ? listBinding.path.scope : null, config), null, null);
-            }
-        }
-
-        if (prototypeCount > 1) {
-            return { form: "an interfaces on its prototype", ambiguous: true };
-        }
-        return prototypeList ? { form: "an interfaces on its prototype (what @Interfaces sets)", node: prototypeList.node,
-            scope: prototypeList.scope, path: prototypeList.path, list: prototypeList.list, index: prototypeList.index } : null;
+        return staticList || prototypeList;
     }
 
-    /*
-     *	Whether a legacy interfaces list is provably set before NativeClass registers the class
-     *	eagerly, which happens as NativeClass is applied, or for standard decorators once every
-     *	decorator has run. Decorators in one list apply last to first under the legacy proposal.
-     */
-    function _setBeforeRegistration(legacy, decoration) {
-        if (legacy.list && legacy.list === decoration.list) {
-            return legacy.index > decoration.index;
-        }
-        if (!legacy.path) {
-            return true;
-        }
-        if (!decoration.path) {
-            return false;
-        }
-        var setter = legacy.path.parentPath;
-        var application = decoration.path.getStatementParent();
-        return !!setter && !!application && setter.isExpressionStatement() &&
-            setter.container === application.container && setter.key < application.key;
-    }
-
+    // An object literal, written in place or held by a constant.
     function _staticObject(node, scope, depth) {
         depth = depth || 0;
         if (types.isObjectExpression(node)) {
@@ -1086,58 +1007,10 @@ var es5_visitors = (function() {
             var binding = scope && scope.getBinding(node.name);
             var value = _constantValue(binding, node.name);
             if (value && value.member === null) {
-                return _onlyReadAsOptions(binding, depth) ? _staticObject(value.init, binding.path.scope, depth + 1) : { escapes: true };
+                return _staticObject(value.init, binding.path.scope, depth + 1);
             }
         }
         return null;
-    }
-
-    /*
-     *	Whether every use of an options variable only hands it to NativeClass, directly or as the
-     *	`android` of options that are, so nothing can change the object before the runtime reads
-     *	it: `const` stops reassignment, not mutation.
-     *	Memoized: options variables shared at every level make the walk exponential.
-     */
-    var onlyReadAsOptionsResults = new WeakMap();
-
-    function _onlyReadAsOptions(binding, depth) {
-        var results = onlyReadAsOptionsResults.get(binding);
-        if (!results) {
-            results = [];
-            onlyReadAsOptionsResults.set(binding, results);
-        }
-        if (results[depth] === undefined) {
-            results[depth] = _checkOnlyReadAsOptions(binding, depth);
-        }
-        return results[depth];
-    }
-
-    function _checkOnlyReadAsOptions(binding, depth) {
-        var declaration = binding.path.parentPath;
-        if (depth >= MAX_ALIAS_DEPTH || (declaration && declaration.parentPath && declaration.parentPath.isExportNamedDeclaration())) {
-            return false;
-        }
-        return binding.referencePaths.every(function (reference) {
-            var parent = reference.parentPath;
-            if (parent.isObjectProperty() && parent.node.value === reference.node && _staticKey(parent.node) === "android") {
-                return _handedToNativeClass(parent.parentPath, depth);
-            }
-            return _handedToNativeClass(reference, depth);
-        });
-    }
-
-    // Whether an expression is NativeClass's options argument, or the initializer of a
-    // variable only read as such.
-    function _handedToNativeClass(path, depth) {
-        var parent = path.parentPath;
-        if (parent.isCallExpression() && parent.node.arguments[0] === path.node) {
-            return !!currentConfig && _isNativeClass(parent.node.callee, parent.scope, currentConfig);
-        }
-        if (parent.isVariableDeclarator() && parent.node.init === path.node && types.isIdentifier(parent.node.id)) {
-            var binding = parent.scope.getBinding(parent.node.id.name);
-            return !!binding && binding.constant && _onlyReadAsOptions(binding, depth + 1);
-        }
-        return false;
     }
 
     function _staticKey(property) {
@@ -1166,11 +1039,10 @@ var es5_visitors = (function() {
 
     /*
      *	The options of a NativeClass application that decide the Java class: `name` and
-     *	`android.interfaces`, and whether `eager` may register it as NativeClass is applied.
-     *	`problem` says why they cannot be read statically.
+     *	`android.interfaces`. `problem` says why they cannot be read statically.
      */
     function _readNativeClassOptions(node, scope) {
-        var result = { name: "", eager: false, hasInterfaces: false, interfaces: { names: [], unresolved: [] } };
+        var result = { name: "", hasInterfaces: false, interfaces: { names: [], unresolved: [] } };
         if (!node || _isNullish(node, scope)) {
             return result;
         }
@@ -1179,21 +1051,13 @@ var es5_visitors = (function() {
             result.problem = "NativeClass options that are not an object literal";
             return result;
         }
-        if (options.escapes) {
-            result.problem = "NativeClass options in a variable used for more than NativeClass options, which may change them";
-            return result;
-        }
-        if (_inheritsProperties(options.node)) {
-            result.problem = "NativeClass options that set their prototype with __proto__";
-            return result;
-        }
-        var properties = _lastProperties(options.node);
+        var properties = _lastProperties(options.node, options.scope);
         if (!properties) {
             result.problem = "NativeClass options built with a spread, a method or a computed key";
             return result;
         }
         if (properties.name) {
-            var name = _staticStringValue(properties.name.value, options.scope);
+            var name = _staticStringValue(properties.name.value, properties.name.scope);
             if (name === null) {
                 result.problem = "a NativeClass name that is not a string literal";
                 return result;
@@ -1205,60 +1069,92 @@ var es5_visitors = (function() {
             }
             result.name = name;
         }
-        if (properties.eager) {
-            result.eager = !_isStaticallyFalsy(properties.eager.value, options.scope);
-        }
         if (properties.interfaces) {
             result.problem = "a top-level NativeClass interfaces option, which the runtime rejects: " +
                 "pass it as { android: { interfaces } }";
             return result;
         }
-        if (properties.android && !_isNullish(properties.android.value, options.scope)) {
-            var android = _staticObject(properties.android.value, options.scope);
-            if (android && android.escapes) {
-                result.problem = "NativeClass android options in a variable used for more than NativeClass options, which may change them";
-                return result;
-            }
-            if (android && _inheritsProperties(android.node)) {
-                result.problem = "NativeClass android options that set their prototype with __proto__";
-                return result;
-            }
-            var androidProperties = android ? _lastProperties(android.node) : null;
+        if (properties.android && !_isNullish(properties.android.value, properties.android.scope)) {
+            var android = _staticObject(properties.android.value, properties.android.scope);
+            var androidProperties = android ? _lastProperties(android.node, android.scope) : null;
             if (!androidProperties) {
                 result.problem = android ? "NativeClass android options built with a spread, a method or a computed key" :
                     "NativeClass android options that are not an object literal";
                 return result;
             }
             var interfaces = androidProperties.interfaces;
-            if (interfaces && !_isNullish(interfaces.value, android.scope)) {
+            if (interfaces && !_isNullish(interfaces.value, interfaces.scope)) {
                 result.hasInterfaces = true;
-                result.interfaces = _resolveInterfaceList(interfaces.value, android.scope, 0, true);
+                result.interfaces = _resolveInterfaceList(interfaces.value, interfaces.scope);
             }
         }
         return result;
     }
 
-    // Whether an object literal has a prototype the runtime may read options through: a plain
-    // `__proto__: value` sets it, where a computed or shorthand `__proto__` is an own property.
-    function _inheritsProperties(objectNode) {
-        return objectNode.properties.some(function (property) {
-            return types.isObjectProperty(property) && !property.computed && !property.shorthand &&
-                (types.isIdentifier(property.key, { name: "__proto__" }) || types.isStringLiteral(property.key, { value: "__proto__" })) &&
-                !types.isNullLiteral(property.value);
+    // Read once per object literal and depth: constants can spread one another many times over.
+    var lastPropertiesByObject = new WeakMap();
+
+    /*
+     *	read()'s result for node at depth, computed once. How deep a literal is reached decides
+     *	where MAX_ALIAS_DEPTH cuts its read short, so the result is kept per depth. A node read
+     *	again while its own read is under way is part of a cycle, which onCycle() answers.
+     */
+    function _readOnce(cache, node, depth, read, onCycle) {
+        var entry = cache.get(node);
+        if (!entry) {
+            entry = { reading: false, byDepth: new Map() };
+            cache.set(node, entry);
+        }
+        if (entry.reading) {
+            return onCycle();
+        }
+        if (entry.byDepth.has(depth)) {
+            return entry.byDepth.get(depth);
+        }
+        entry.reading = true;
+        var result;
+        try {
+            result = read();
+        } finally {
+            entry.reading = false;
+        }
+        entry.byDepth.set(depth, result);
+        return result;
+    }
+
+    // The value that defines each key of an object literal, the last one with that key, and the
+    // scope to read it in. A spread of an object the parser can read contributes its keys. Null
+    // when the object has any other spread, a method or a computed key. Callers must not change
+    // the result, which is shared.
+    function _lastProperties(objectNode, scope, depth) {
+        depth = depth || 0;
+        return _readOnce(lastPropertiesByObject, objectNode, depth, function () {
+            return _readLastProperties(objectNode, scope, depth);
+        }, function () {
+            return null;
         });
     }
 
-    // The property that defines each key of an object literal: the last one with that key.
-    // Null when the object has a spread, a method or a computed key.
-    function _lastProperties(objectNode) {
+    function _readLastProperties(objectNode, scope, depth) {
         var result = Object.create(null);
         var properties = objectNode.properties;
         for (var i = 0; i < properties.length; i++) {
+            if (types.isSpreadElement(properties[i])) {
+                var spread = depth < MAX_ALIAS_DEPTH ? _staticObject(properties[i].argument, scope) : null;
+                var spreadProperties = spread ? _lastProperties(spread.node, spread.scope, depth + 1) : null;
+                if (!spreadProperties) {
+                    return null;
+                }
+                for (var spreadKey in spreadProperties) {
+                    result[spreadKey] = spreadProperties[spreadKey];
+                }
+                continue;
+            }
             var key = types.isObjectProperty(properties[i]) ? _staticKey(properties[i]) : null;
             if (key === null) {
                 return null;
             }
-            result[key] = properties[i];
+            result[key] = { value: properties[i].value, scope: scope };
         }
         return result;
     }
@@ -1792,42 +1688,28 @@ var es5_visitors = (function() {
     }
 
     /*
-     *	The Java names in an interfaces list (`@Interfaces([...])` or extend's `interfaces: [...]`).
-     *	`unresolved` lists the entries that could not be named statically: a class built from the
-     *	rest would not implement them. `legacyDeclaration` is the value of the class's own legacy
-     *	interfaces when that is what is resolved.
+     *	The Java names in an interfaces list (`@Interfaces([...])` or extend's `interfaces: [...]`),
+     *	each once. A spread contributes the list it spreads. `unresolved` lists the entries that
+     *	could not be named statically: a class built from the rest would not implement them.
      */
-    function _resolveInterfaceList(node, scope, depth, unsharedAliasesOnly, legacyDeclaration) {
+    function _resolveInterfaceList(node, scope, depth) {
         depth = depth || 0;
-        var result = { names: [], unresolved: [] };
 
         if (types.isArrayExpression(node)) {
-            node.elements.forEach(function (element) {
-                var nsType = types.isSpreadElement(element) ? null : _nsBase(element, scope, currentConfig);
-                if (nsType) {
-                    if (nsType.status === "type") {
-                        result.names.push(nsType.name);
-                    } else {
-                        result.unresolved.push({ fromNsNative: true });
-                    }
-                    return;
-                }
-                var name = types.isSpreadElement(element) ? null : _resolveJavaTypeName(element, scope);
-                // A Java interface always has a package; a bare name is an unknown global.
-                if (name && name.indexOf(".") > 0) {
-                    result.names.push(name);
-                } else {
-                    result.unresolved.push(_describeNode(element));
-                }
+            var list = _readOnce(interfaceListsByArray, node, depth, function () {
+                return _readInterfaceList(node, scope, depth);
+            }, function () {
+                return { names: [], unresolved: [_describeNode(node)] };
             });
-            return result;
+            return { names: list.names.slice(), unresolved: list.unresolved.slice() };
         }
 
+        var result = { names: [], unresolved: [] };
         if (types.isIdentifier(node) && depth < MAX_ALIAS_DEPTH) {
             var binding = scope && scope.getBinding(node.name);
             var value = _constantValue(binding, node.name);
-            if (value && value.member === null && (!unsharedAliasesOnly || _onlyReadAsInterfaces(binding, legacyDeclaration))) {
-                return _resolveInterfaceList(value.init, binding.path.scope, depth + 1, unsharedAliasesOnly);
+            if (value && value.member === null) {
+                return _resolveInterfaceList(value.init, binding.path.scope, depth + 1);
             }
         }
 
@@ -1835,46 +1717,50 @@ var es5_visitors = (function() {
         return result;
     }
 
-    /*
-     *	Whether every use of a list variable only hands it to an interfaces slot, so nothing can
-     *	change the array before the runtime reads it: `const` stops reassignment, not mutation.
-     *	A field, an assignment or @Interfaces exposes the list through its owner, so the only one
-     *	allowed is `legacyDeclaration`, the decorated class's own.
-     */
-    function _onlyReadAsInterfaces(binding, legacyDeclaration) {
-        var declaration = binding.path.parentPath;
-        if (declaration && declaration.parentPath && declaration.parentPath.isExportNamedDeclaration()) {
-            return false;
-        }
-        return binding.referencePaths.every(function (reference) {
-            var parent = reference.parent;
-            if (types.isObjectProperty(parent) && parent.value === reference.node) {
-                return _staticKey(parent) === "interfaces" && _interfacesOwner(reference.parentPath.parentPath);
+    // Read once per array literal and depth: constants can spread one another many times over.
+    var interfaceListsByArray = new WeakMap();
+
+    function _readInterfaceList(node, scope, depth) {
+        var result = { names: [], unresolved: [] };
+        node.elements.forEach(function (element) {
+            if (types.isSpreadElement(element)) {
+                var spread = _resolveInterfaceList(element.argument, scope, depth);
+                spread.names.forEach(function (name) {
+                    _pushUnique(result.names, name);
+                });
+                spread.unresolved.forEach(function (entry) {
+                    _addUnresolved(result.unresolved, entry);
+                });
+                return;
             }
-            if ((types.isClassProperty(parent) && parent.value === reference.node) ||
-                (types.isAssignmentExpression(parent, { operator: "=" }) && parent.right === reference.node)) {
-                return reference.node === legacyDeclaration;
+            var nsType = _nsBase(element, scope, currentConfig);
+            if (nsType) {
+                if (nsType.status === "type") {
+                    _pushUnique(result.names, nsType.name);
+                } else {
+                    _addUnresolved(result.unresolved, NS_NATIVE_UNRESOLVED);
+                }
+                return;
             }
-            return reference.node === legacyDeclaration && types.isCallExpression(parent) && parent.arguments[0] === reference.node &&
-                types.isIdentifier(parent.callee) && !!currentConfig && parent.callee.name === currentConfig.interfacesDecoratorName;
+            var name = _resolveJavaTypeName(element, scope);
+            // A Java interface always has a package; a bare name is an unknown global.
+            if (name && name.indexOf(".") > 0) {
+                _pushUnique(result.names, name);
+            } else {
+                _addUnresolved(result.unresolved, _describeNode(element));
+            }
         });
+        return result;
     }
 
-    // Whether an object literal is one whose `interfaces` is read as a class's interfaces:
-    // NativeClass options, their `android`, or the implementation object passed to the
-    // extend() of a Java type. Any other `extend` may change it.
-    function _interfacesOwner(objectPath) {
-        var parent = objectPath.parentPath;
-        if (parent.isObjectProperty() && parent.node.value === objectPath.node && _staticKey(parent.node) === "android") {
-            return _handedToNativeClass(parent.parentPath, 0);
+    // An interface reached through ns:native that the parser cannot name; the runtime reports it.
+    var NS_NATIVE_UNRESOLVED = { fromNsNative: true };
+
+    // Each unresolved entry is listed once, so the list stays as short as the source that names it.
+    function _addUnresolved(unresolved, entry) {
+        if (unresolved.indexOf(entry) === -1) {
+            unresolved.push(entry);
         }
-        if (parent.isCallExpression() && types.isMemberExpression(parent.node.callee) && !parent.node.callee.computed &&
-            types.isIdentifier(parent.node.callee.property, { name: "extend" }) &&
-            !!_classBase(parent.node.callee.object, parent.scope, currentConfig).name) {
-            var args = parent.node.arguments;
-            return args.length > 0 && args.length <= 2 && args[args.length - 1] === objectPath.node;
-        }
-        return _handedToNativeClass(objectPath, 0);
     }
 
     // A class built from part of its members would never call the others from Java; the
