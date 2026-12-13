@@ -2,6 +2,7 @@
 
 #include <android/log.h>
 
+#include <cmath>
 #include <vector>
 
 #include "ArgConverter.h"
@@ -221,6 +222,52 @@ void FindLeakCyclesCallback(const FunctionCallbackInfo<Value>& info) {
 #endif
 }
 
+// prepareHeapSnapshot(options?: { strict?: boolean; timeoutMs?: number }).
+// strict has no meaning here and is ignored.
+void PrepareHeapSnapshotCallback(const FunctionCallbackInfo<Value>& info) {
+    Isolate* isolate = info.GetIsolate();
+#ifndef APPLICATION_IN_DEBUG
+    isolate->ThrowException(Exception::Error(ArgConverter::ConvertToV8String(
+            isolate, "prepareHeapSnapshot is available in debug builds only")));
+#else
+    try {
+        Local<Context> context = isolate->GetCurrentContext();
+        double timeoutMs = 30000;
+        if (info.Length() > 0 && !info[0]->IsNullOrUndefined()) {
+            if (!info[0]->IsObject()) {
+                isolate->ThrowException(Exception::TypeError(ArgConverter::ConvertToV8String(
+                        isolate, "prepareHeapSnapshot: options must be an object")));
+                return;
+            }
+            Local<Value> timeout;
+            if (!info[0].As<Object>()
+                         ->Get(context, ArgConverter::ConvertToV8String(isolate, "timeoutMs"))
+                         .ToLocal(&timeout)) {
+                return;
+            }
+            if (!timeout->IsUndefined()) {
+                if (!timeout->IsNumber() || !std::isfinite(timeout.As<Number>()->Value()) ||
+                    timeout.As<Number>()->Value() <= 0) {
+                    isolate->ThrowException(Exception::TypeError(ArgConverter::ConvertToV8String(
+                            isolate, "prepareHeapSnapshot: timeoutMs must be a positive number")));
+                    return;
+                }
+                timeoutMs = timeout.As<Number>()->Value();
+            }
+        }
+        Local<Object> result;
+        if (LeakProbe::PrepareHeapSnapshot(isolate, timeoutMs).ToLocal(&result)) {
+            info.GetReturnValue().Set(result);
+        }
+    } catch (NativeScriptException& e) {
+        e.ReThrowToV8();
+    } catch (const std::exception& e) {
+        isolate->ThrowException(Exception::Error(ArgConverter::ConvertToV8String(
+                isolate, std::string("prepareHeapSnapshot: ") + e.what())));
+    }
+#endif
+}
+
 void GetWrapperClassCountsCallback(const FunctionCallbackInfo<Value>& info) {
     Isolate* isolate = info.GetIsolate();
     Local<Context> context = isolate->GetCurrentContext();
@@ -360,7 +407,7 @@ MaybeLocal<Object> NsRuntimeBinding(Local<Context> context) {
     Isolate* isolate = v8::Isolate::GetCurrent();
     Local<Object> binding = Object::New(isolate);
     Local<v8::Function> setConfig, getConfig, escapeException, getWrapperLifetimeStats,
-            getWrapperClassCounts, findLeakCycles;
+            getWrapperClassCounts, findLeakCycles, prepareHeapSnapshot;
     if (!v8::Function::New(context, SetConfigCallback).ToLocal(&setConfig) ||
         !v8::Function::New(context, GetConfigCallback).ToLocal(&getConfig) ||
         !v8::Function::New(context, GetWrapperLifetimeStatsCallback)
@@ -368,6 +415,7 @@ MaybeLocal<Object> NsRuntimeBinding(Local<Context> context) {
         !v8::Function::New(context, GetWrapperClassCountsCallback)
                  .ToLocal(&getWrapperClassCounts) ||
         !v8::Function::New(context, FindLeakCyclesCallback).ToLocal(&findLeakCycles) ||
+        !v8::Function::New(context, PrepareHeapSnapshotCallback).ToLocal(&prepareHeapSnapshot) ||
         !Interop::CreateEscapeException(context).ToLocal(&escapeException) ||
         !binding->Set(context, ArgConverter::ConvertToV8String(isolate, "setConfig"), setConfig)
                  .FromMaybe(false) ||
@@ -384,6 +432,9 @@ MaybeLocal<Object> NsRuntimeBinding(Local<Context> context) {
                  .FromMaybe(false) ||
         !binding->Set(context, ArgConverter::ConvertToV8String(isolate, "findLeakCycles"),
                       findLeakCycles)
+                 .FromMaybe(false) ||
+        !binding->Set(context, ArgConverter::ConvertToV8String(isolate, "prepareHeapSnapshot"),
+                      prepareHeapSnapshot)
                  .FromMaybe(false)) {
         return MaybeLocal<Object>();
     }

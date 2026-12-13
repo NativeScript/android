@@ -216,3 +216,68 @@ describe("Wrapper lifetime leak probe", function () {
         expect(runtime.findLeakCycles().leaked).toBeLessThanOrEqual(report.leaked);
     }, 20000);
 });
+
+// What the armed snapshot carries is only visible to a heap snapshot (the inspector's
+// HeapProfiler.takeHeapSnapshot), which JS cannot take: these check the arming.
+describe("Heap snapshot preparation", function () {
+    var runtime = require("ns:runtime");
+    var Holder = com.tns.tests.WrapperHolder;
+
+    afterEach(function () {
+        Holder.held = null;
+    });
+
+    it("arms the next snapshot with the Java heap the wrappers reach", function () {
+        // A wrapper alive across the dump, holding a Java collection.
+        var list = new java.util.ArrayList();
+        list.add(new java.lang.StringBuilder("prepared"));
+        Holder.held = list;
+        var result = runtime.prepareHeapSnapshot();
+        expect(result.armed).toBe(true);
+        expect(result.wrapped).toBeGreaterThan(0);
+        expect(result.javaNodes).toBeGreaterThan(result.wrapped);
+        expect(result.rooted).toBeGreaterThan(0);
+        expect(result.javaObjects).toBeGreaterThan(result.javaNodes);
+        expect(result.dumpBytes).toBeGreaterThan(0);
+        expect(result.durationMs).toBeGreaterThan(0);
+        expect(list.size()).toBe(1);
+    }, 20000);
+
+    it("re-arms cleanly when prepared again", function () {
+        expect(runtime.prepareHeapSnapshot().armed).toBe(true);
+        expect(runtime.prepareHeapSnapshot({ timeoutMs: 60000 }).armed).toBe(true);
+    }, 30000);
+
+    it("accepts strict and ignores it", function () {
+        expect(runtime.prepareHeapSnapshot({ strict: true }).armed).toBe(true);
+        expect(runtime.prepareHeapSnapshot({ strict: false }).armed).toBe(true);
+    }, 30000);
+
+    it("disarms at its timeout", function (done) {
+        expect(runtime.prepareHeapSnapshot({ timeoutMs: 1 }).armed).toBe(true);
+        setTimeout(function () {
+            // The disarm ran: preparing again and the leak probe's own snapshot both work.
+            expect(runtime.prepareHeapSnapshot({ timeoutMs: 1 }).armed).toBe(true);
+            expect(Array.isArray(runtime.findLeakCycles().cycles)).toBe(true);
+            done();
+        }, 50);
+    }, 30000);
+
+    it("leaves findLeakCycles working while armed", function () {
+        expect(runtime.prepareHeapSnapshot().armed).toBe(true);
+        var report = runtime.findLeakCycles();
+        expect(Array.isArray(report.cycles)).toBe(true);
+        expect(report.mode).toBe(runtime.getConfig("wrapperLifetimeMode"));
+    }, 30000);
+
+    it("rejects malformed options", function () {
+        expect(function () {
+            runtime.prepareHeapSnapshot(5);
+        }).toThrowError(TypeError, /options must be an object/);
+        [0, -1, Infinity, NaN, "1000"].forEach(function (timeoutMs) {
+            expect(function () {
+                runtime.prepareHeapSnapshot({ timeoutMs: timeoutMs });
+            }).toThrowError(TypeError, /timeoutMs must be a positive number/);
+        });
+    });
+});

@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -20,6 +21,7 @@
 #include "JniLocalRef.h"
 #include "ObjectManager.h"
 #include "Runtime.h"
+#include "RuntimeState.h"
 #include "WrapperLifetime.h"
 #include "v8-profiler.h"
 
@@ -93,6 +95,7 @@ size_t TypeSize(uint8_t type, uint32_t idSize) {
 struct JavaClass {
   uint64_t nameId = 0;
   uint64_t super = 0;
+  uint32_t instanceSize = 0;
   // Instance fields this class declares: name string id, type.
   std::vector<std::pair<uint64_t, uint8_t>> fields;
   // Object-typed static fields: name string id, value.
@@ -102,10 +105,34 @@ struct JavaClass {
 struct JavaObject {
   uint64_t id;
   uint64_t classId;  // the instance's class, the array's class, or the class itself
-  const uint8_t* data;
-  uint32_t length;   // instance: bytes; object array: element count
-  uint8_t kind;      // 0 instance, 1 object array, 2 class
+  const uint8_t* data;  // into the mapped dump; null once it is unmapped
+  uint32_t length;   // instance: bytes; object array: element count; primitive array: bytes
+  uint8_t kind;      // 0 instance, 1 object array, 2 class, 3 primitive array
+  uint8_t elementType = 0;  // primitive array: its HPROF basic type
 };
+
+const char* PrimitiveArrayName(uint8_t type) {
+  switch (type) {
+    case 4:
+      return "boolean[]";
+    case 5:
+      return "char[]";
+    case 6:
+      return "float[]";
+    case 7:
+      return "double[]";
+    case 8:
+      return "byte[]";
+    case 9:
+      return "short[]";
+    case 10:
+      return "int[]";
+    case 11:
+      return "long[]";
+    default:
+      return "<array>[]";
+  }
+}
 
 struct JavaHeap {
   uint32_t idSize = 4;
@@ -147,9 +174,41 @@ struct JavaHeap {
     auto it = indexOf.find(id);
     return it != indexOf.end() ? it->second : kNone;
   }
+
+  std::string ObjectLabel(uint32_t index) const {
+    const JavaObject& object = objects[index];
+    if (object.kind == 2) {
+      return "class " + ClassName(object.id);
+    }
+    if (object.kind == 3) {
+      return PrimitiveArrayName(object.elementType);
+    }
+    return ClassName(object.classId);
+  }
+
+  // ART's layout: an 8-byte header, and a 4-byte length for arrays. A class
+  // dump gives no size for the class object itself.
+  uint32_t ShallowSize(uint32_t index) const {
+    const JavaObject& object = objects[index];
+    auto align = [](uint64_t bytes) { return static_cast<uint32_t>((bytes + 7) & ~uint64_t{7}); };
+    switch (object.kind) {
+      case 0: {
+        auto it = classes.find(object.classId);
+        return it != classes.end() && it->second.instanceSize != 0 ? it->second.instanceSize
+                                                                   : align(8 + object.length);
+      }
+      case 1:
+        return align(12 + static_cast<uint64_t>(object.length) * idSize);
+      case 3:
+        return align(12 + static_cast<uint64_t>(object.length));
+      default:
+        return 0;
+    }
+  }
 };
 
-bool ParseRecords(Reader& in, JavaHeap& heap, std::string& error) {
+// primitiveArrays: parses primitive arrays as objects with no edges.
+bool ParseRecords(Reader& in, JavaHeap& heap, bool primitiveArrays, std::string& error) {
   while (in.ok && in.p < in.end) {
     uint8_t tag = in.U1();
     in.U4();  // time
@@ -217,7 +276,7 @@ bool ParseRecords(Reader& in, JavaHeap& heap, std::string& error) {
             JavaClass& cls = heap.classes[classId];
             cls.super = sub.Id();
             sub.Skip(5 * heap.idSize);  // loader, signers, protection domain, 2 reserved
-            sub.U4();                   // instance size
+            cls.instanceSize = sub.U4();
             uint16_t constants = sub.U2();
             for (uint16_t i = 0; i < constants && sub.ok; i++) {
               sub.U2();
@@ -264,18 +323,21 @@ bool ParseRecords(Reader& in, JavaHeap& heap, std::string& error) {
             heap.objects.push_back({id, classId, data, count, 1});
             break;
           }
-          case 0x23: {  // PRIMITIVE ARRAY DUMP
-            sub.Id();
+          case 0x23:     // PRIMITIVE ARRAY DUMP
+          case 0xC3: {  // PRIMITIVE ARRAY NODATA
+            uint64_t id = sub.Id();
             sub.U4();
             uint32_t count = sub.U4();
-            sub.Skip(static_cast<size_t>(count) * TypeSize(sub.U1(), heap.idSize));
-            break;
-          }
-          case 0xC3: {  // PRIMITIVE ARRAY NODATA
-            sub.Id();
-            sub.U4();
-            sub.U4();
-            sub.U1();
+            uint8_t type = sub.U1();
+            size_t bytes = static_cast<size_t>(count) * TypeSize(type, heap.idSize);
+            if (subtag == 0x23) {
+              sub.Skip(bytes);
+            }
+            if (primitiveArrays) {
+              heap.objects.push_back(
+                  {id, 0, nullptr, static_cast<uint32_t>(std::min<size_t>(bytes, UINT32_MAX)), 3,
+                   type});
+            }
             break;
           }
           default:
@@ -424,7 +486,7 @@ struct MappedFile {
   }
 };
 
-bool ParseHprof(const MappedFile& file, JavaHeap& heap, std::string& error) {
+bool ParseHprof(const MappedFile& file, JavaHeap& heap, bool primitiveArrays, std::string& error) {
   auto begin = static_cast<const uint8_t*>(file.data);
   Reader in{begin, begin + file.size};
   const uint8_t* nul = static_cast<const uint8_t*>(memchr(begin, 0, std::min<size_t>(file.size, 64)));
@@ -440,7 +502,154 @@ bool ParseHprof(const MappedFile& file, JavaHeap& heap, std::string& error) {
     error = "unsupported HPROF header";
     return false;
   }
-  return ParseRecords(in, heap, error);
+  return ParseRecords(in, heap, primitiveArrays, error);
+}
+
+struct ProbeMethods {
+  jclass clazz = nullptr;
+  jmethodID collectGarbage = nullptr;
+  jmethodID dump = nullptr;
+};
+
+// Null methods in a runtime without com.tns.LeakProbe.
+const ProbeMethods& Methods() {
+  static const ProbeMethods methods = [] {
+    JEnv env;
+    JNIEnv* raw = env;
+    ProbeMethods found;
+    found.clazz = env.FindClass("com/tns/LeakProbe");
+    if (found.clazz != nullptr) {
+      found.collectGarbage = raw->GetStaticMethodID(found.clazz, "collectGarbage", "()V");
+      found.dump = raw->GetStaticMethodID(found.clazz, "dump",
+                                          "([Ljava/lang/Object;)Ljava/lang/String;");
+    }
+    raw->ExceptionClear();
+    return found;
+  }();
+  return methods;
+}
+
+// V8 collects, then the runtime settles the wrappers that died: a wrapper a
+// snapshot's own collection finds dead would still read as holding its Java
+// object.
+void Settle(Isolate* isolate, ObjectManager* objectManager) {
+  isolate->LowMemoryNotification();
+  objectManager->FlushFinalizedBatchIfPending();
+}
+
+// Before the dump: objects only weak entries hold would otherwise read as held.
+bool CollectJavaGarbage(std::string& error) {
+  const ProbeMethods& methods = Methods();
+  if (methods.collectGarbage == nullptr || methods.dump == nullptr) {
+    error = "this runtime has no com.tns.LeakProbe";
+    return false;
+  }
+  JEnv env;
+  JNIEnv* raw = env;
+  raw->CallStaticVoidMethod(methods.clazz, methods.collectGarbage);
+  if (raw->ExceptionCheck()) {
+    raw->ExceptionClear();
+    error = "the Java collection failed";
+    return false;
+  }
+  return true;
+}
+
+struct JavaDump {
+  JavaHeap heap;
+  // Per entry, its Java object's index in heap, or kNone.
+  std::vector<uint32_t> javaOf;
+  size_t bytes = 0;
+};
+
+// The Java heap, with the entries' objects pinned in order: dumped, parsed
+// with its edges built, and the dump deleted. CollectJavaGarbage succeeded.
+bool DumpJavaHeap(ObjectManager* objectManager,
+                  const std::vector<ObjectManager::LeakProbeEntry>& entries, bool primitiveArrays,
+                  JavaDump& dump, std::string& error) {
+  const ProbeMethods& methods = Methods();
+  JEnv env;
+  JNIEnv* raw = env;
+  JniLocalRef objects(objectManager->LeakProbeObjects(entries));
+  if (objects.IsNull()) {
+    error = "out of memory";
+    return false;
+  }
+  JniLocalRef pathRef(
+      raw->CallStaticObjectMethod(methods.clazz, methods.dump, (jobjectArray) objects));
+  if (raw->ExceptionCheck()) {
+    raw->ExceptionClear();
+    error = "the Java heap dump failed";
+    return false;
+  }
+  if (pathRef.IsNull()) {
+    error = "the Java heap dump failed; see the log";
+    return false;
+  }
+  std::string path = ArgConverter::jstringToString((jstring) pathRef);
+  struct RemoveFile {
+    std::string path;
+    ~RemoveFile() { unlink(path.c_str()); }
+  } removeFile{path};
+
+  MappedFile file;
+  if (!file.Open(path)) {
+    error = "could not read the Java heap dump";
+    return false;
+  }
+  JavaHeap& java = dump.heap;
+  if (!ParseHprof(file, java, primitiveArrays, error)) {
+    return false;
+  }
+  uint64_t pinnedArray = FindPinnedArray(java);
+  BuildEdges(java, pinnedArray);
+
+  // The pinned array's elements, in the entries' order.
+  dump.javaOf.assign(entries.size(), kNone);
+  uint32_t pinnedIndex = java.IndexOf(pinnedArray);
+  if (pinnedIndex == kNone) {
+    error = "the heap dump has no LeakProbe.pinned array";
+    return false;
+  }
+  const JavaObject& pinned = java.objects[pinnedIndex];
+  Reader elements{pinned.data, pinned.data + static_cast<size_t>(pinned.length) * java.idSize,
+                  java.idSize};
+  for (uint32_t i = 0; i < pinned.length && i < entries.size(); i++) {
+    uint64_t id = elements.Id();
+    dump.javaOf[i] = id != 0 ? java.IndexOf(id) : kNone;
+  }
+  for (JavaObject& object : java.objects) {
+    object.data = nullptr;
+  }
+  dump.bytes = file.size;
+  return true;
+}
+
+// The Java objects a single Java collector would keep: those its GC roots
+// reach, minus what BuildEdges does not follow (the runtime's object table,
+// the probe's pinned array, Reference referents).
+std::vector<uint8_t> ReachFromJavaRoots(const JavaHeap& java) {
+  std::vector<uint8_t> reached(java.objects.size(), 0);
+  std::vector<uint32_t> stack;
+  for (uint64_t root : java.roots) {
+    uint32_t index = java.IndexOf(root);
+    if (index != kNone && !reached[index]) {
+      reached[index] = 1;
+      stack.push_back(index);
+    }
+  }
+  while (!stack.empty()) {
+    uint32_t index = stack.back();
+    stack.pop_back();
+    for (uint32_t e = java.edgeStart[index]; e < java.edgeStart[index + 1]; e++) {
+      uint32_t to = java.edgeTo[e];
+      if (!reached[to]) {
+        reached[to] = 1;
+        stack.push_back(to);
+      }
+    }
+  }
+  return reached;
 }
 
 // --- The joined graph -------------------------------------------------------
@@ -561,8 +770,7 @@ struct Graph {
 
   std::string NodeLabel(uint32_t node) const {
     if (IsJava(node)) {
-      const JavaObject& object = java.objects[node - jsCount];
-      return object.kind == 2 ? "class " + java.ClassName(object.id) : java.ClassName(object.classId);
+      return java.ObjectLabel(node - jsCount);
     }
     std::string name = ToUtf8(isolate, jsNodes[node]->GetName());
     // V8 names some nodes with their snapshot id ("system / Context / scope @123").
@@ -698,6 +906,274 @@ Local<Array> ToArray(Isolate* isolate, Local<Context> context,
   return array;
 }
 
+// --- The embedder graph -----------------------------------------------------
+
+// Java heap reachable from the wrapped objects, kept from prepareHeapSnapshot()
+// for the next heap snapshot. Plain data: no V8 handle, no snapshot id.
+struct PreparedHeap {
+  // Nodes, the wrapped objects first.
+  std::vector<uint32_t> name;  // into names
+  std::vector<uint32_t> size;
+  std::vector<uint8_t> root;
+  std::vector<int> id;  // the runtime's id of a wrapped object, or -1
+  std::vector<uint32_t> edgeStart;
+  std::vector<uint32_t> edgeTo;
+  std::vector<uint32_t> edgeLabel;  // into labels
+  std::vector<std::string> names;   // "Java <class>"
+  std::vector<std::string> labels;  // as findLeakCycles names Java edges
+  std::unordered_map<int, uint32_t> nodeOfId;
+  size_t roots = 0;
+};
+
+constexpr uint32_t kMaxPreparedDepth = 8;
+constexpr uint32_t kMaxPreparedObjects = 200'000;
+
+std::unique_ptr<PreparedHeap> Prepare(JavaDump& dump,
+                                      const std::vector<ObjectManager::LeakProbeEntry>& entries) {
+  const JavaHeap& java = dump.heap;
+  std::vector<uint8_t> rooted = ReachFromJavaRoots(java);
+  auto prepared = std::make_unique<PreparedHeap>();
+  std::unordered_map<uint32_t, uint32_t> nodeOf;  // java index -> node
+  std::vector<uint32_t> javaIndex;
+  std::vector<uint32_t> depth;
+  std::unordered_map<std::string, uint32_t> nameIndex;
+  auto add = [&](uint32_t index, uint32_t atDepth) -> uint32_t {
+    auto [it, added] = nodeOf.emplace(index, static_cast<uint32_t>(javaIndex.size()));
+    if (!added) {
+      return it->second;
+    }
+    javaIndex.push_back(index);
+    depth.push_back(atDepth);
+    std::string name = "Java " + java.ObjectLabel(index);
+    auto named = nameIndex.emplace(std::move(name), static_cast<uint32_t>(prepared->names.size()));
+    if (named.second) {
+      prepared->names.push_back(named.first->first);
+    }
+    prepared->name.push_back(named.first->second);
+    prepared->size.push_back(java.ShallowSize(index));
+    prepared->root.push_back(rooted[index]);
+    prepared->roots += rooted[index];
+    prepared->id.push_back(-1);
+    return it->second;
+  };
+  for (size_t i = 0; i < entries.size() && javaIndex.size() < kMaxPreparedObjects; i++) {
+    if (dump.javaOf[i] != kNone) {
+      uint32_t node = add(dump.javaOf[i], 0);
+      prepared->id[node] = entries[i].id;
+      prepared->nodeOfId.emplace(entries[i].id, node);
+    }
+  }
+  // Breadth first, so the limits cut the farthest objects.
+  for (uint32_t node = 0; node < javaIndex.size(); node++) {
+    if (depth[node] == kMaxPreparedDepth) {
+      continue;
+    }
+    uint32_t index = javaIndex[node];
+    for (uint32_t e = java.edgeStart[index];
+         e < java.edgeStart[index + 1] && javaIndex.size() < kMaxPreparedObjects; e++) {
+      add(java.edgeTo[e], depth[node] + 1);
+    }
+  }
+  prepared->edgeStart.reserve(javaIndex.size() + 1);
+  for (uint32_t node = 0; node < javaIndex.size(); node++) {
+    prepared->edgeStart.push_back(static_cast<uint32_t>(prepared->edgeTo.size()));
+    uint32_t index = javaIndex[node];
+    for (uint32_t e = java.edgeStart[index]; e < java.edgeStart[index + 1]; e++) {
+      auto target = nodeOf.find(java.edgeTo[e]);
+      if (target != nodeOf.end()) {
+        prepared->edgeTo.push_back(target->second);
+        prepared->edgeLabel.push_back(java.edgeLabel[e]);
+      }
+    }
+  }
+  prepared->edgeStart.push_back(static_cast<uint32_t>(prepared->edgeTo.size()));
+  prepared->labels = std::move(dump.heap.labels);
+  return prepared;
+}
+
+// Per runtime; touched only under the isolate's Locker.
+struct ProbeState {
+  // Consumed by the next snapshot's embedder graph, unless past deadline.
+  std::shared_ptr<const PreparedHeap> armed;
+  std::chrono::steady_clock::time_point deadline;
+  // Moves on every arm and disarm, so a timeout only disarms its own arming.
+  uint64_t generation = 0;
+  // findLeakCycles' own snapshot: no embedder graph, and the arming is kept.
+  bool suppressed = false;
+
+  void Disarm() {
+    armed.reset();
+    generation++;
+  }
+};
+
+struct SuppressEmbedderGraph {
+  ProbeState* state;
+  explicit SuppressEmbedderGraph(Isolate* isolate)
+      : state(RuntimeState::For<ProbeState>(isolate)) {
+    if (state != nullptr) {
+      state->suppressed = true;
+    }
+  }
+  ~SuppressEmbedderGraph() {
+    if (state != nullptr) {
+      state->suppressed = false;
+    }
+  }
+};
+
+// Outlives the callback: V8 reads node names, and copies edge names, after it
+// returns, until it frees the graph and with it the nodes holding this.
+struct GraphStrings {
+  std::shared_ptr<const PreparedHeap> prepared;
+  std::deque<std::string> names;
+};
+
+class JavaObjectNode final : public EmbedderGraph::Node {
+ public:
+  JavaObjectNode(std::shared_ptr<const GraphStrings> strings, const char* name, size_t size,
+                 const void* address, bool root)
+      : strings_(std::move(strings)), name_(name), size_(size), address_(address), root_(root) {}
+  const char* Name() override { return name_; }
+  size_t SizeInBytes() override { return size_; }
+  const void* GetAddress() override { return address_; }
+  bool IsRootNode() override { return root_; }
+
+ private:
+  std::shared_ptr<const GraphStrings> strings_;
+  const char* name_;
+  size_t size_;
+  const void* address_;
+  bool root_;
+};
+
+// Stable across snapshots as the runtime's ids are never reused. Never a V8
+// heap object's address, which is 4-aligned; never null.
+const void* AddressOfId(int id) {
+  return reinterpret_cast<const void*>((static_cast<uintptr_t>(static_cast<uint32_t>(id)) << 2) | 2);
+}
+
+// Class.getName() through raw JNI: it cannot call into the runtime, and a
+// failure must not throw. Nothing is called while an exception is pending.
+std::string DottedClassName(JNIEnv* env, jclass clazz) {
+  static jmethodID getName = [env] {
+    jclass classClass = env->FindClass("java/lang/Class");
+    jmethodID method =
+        classClass != nullptr ? env->GetMethodID(classClass, "getName", "()Ljava/lang/String;")
+                              : nullptr;
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+    }
+    if (classClass != nullptr) {
+      env->DeleteLocalRef(classClass);
+    }
+    return method;
+  }();
+  if (clazz == nullptr || getName == nullptr || env->ExceptionCheck()) {
+    return "<unknown>";
+  }
+  auto name = static_cast<jstring>(env->CallObjectMethod(clazz, getName));
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    return "<unknown>";
+  }
+  std::string result = "<unknown>";
+  if (name != nullptr) {
+    if (const char* chars = env->GetStringUTFChars(name, nullptr)) {
+      result = chars;
+      env->ReleaseStringUTFChars(name, chars);
+    }
+    env->DeleteLocalRef(name);
+  }
+  return result;
+}
+
+// Runs inside the snapshot, under DisallowGarbageCollection: no JS, nothing
+// allocated on the V8 heap, no JNI call that can reach the runtime, and no
+// C++ exception may leave it.
+void BuildGraph(Isolate* isolate, EmbedderGraph* graph) {
+  Runtime* runtime = Runtime::TryGetRuntime(isolate);
+  ProbeState* state = runtime != nullptr ? RuntimeState::For<ProbeState>(runtime) : nullptr;
+  ObjectManager* objectManager = runtime != nullptr ? runtime->GetObjectManager() : nullptr;
+  if (state == nullptr || state->suppressed || objectManager == nullptr) {
+    return;
+  }
+  auto strings = std::make_shared<GraphStrings>();
+  if (state->armed != nullptr && std::chrono::steady_clock::now() < state->deadline) {
+    strings->prepared = state->armed;
+  }
+  if (state->armed != nullptr) {
+    state->Disarm();
+  }
+  const PreparedHeap* prepared = strings->prepared.get();
+
+  std::vector<ObjectManager::LeakProbeEntry> entries = objectManager->GetLeakProbeEntries(false);
+  JEnv env;
+  JNIEnv* raw = env;
+  std::unordered_map<jclass, const char*> classNames;
+  auto nameOf = [&](jclass clazz) {
+    auto it = classNames.find(clazz);
+    if (it == classNames.end()) {
+      strings->names.push_back("Java " + DottedClassName(raw, clazz));
+      it = classNames.emplace(clazz, strings->names.back().c_str()).first;
+    }
+    return it->second;
+  };
+
+  std::vector<EmbedderGraph::Node*> preparedNodes;
+  if (prepared != nullptr) {
+    preparedNodes.reserve(prepared->name.size());
+    for (size_t node = 0; node < prepared->name.size(); node++) {
+      int id = prepared->id[node];
+      preparedNodes.push_back(graph->AddNode(std::make_unique<JavaObjectNode>(
+          strings, prepared->names[prepared->name[node]].c_str(), prepared->size[node],
+          id != -1 ? AddressOfId(id) : nullptr, prepared->root[node] != 0)));
+    }
+  }
+
+  for (const ObjectManager::LeakProbeEntry& entry : entries) {
+    EmbedderGraph::Node* java = nullptr;
+    if (prepared != nullptr) {
+      auto it = prepared->nodeOfId.find(entry.id);
+      if (it != prepared->nodeOfId.end()) {
+        java = preparedNodes[it->second];
+      }
+    }
+    if (java == nullptr) {
+      java = graph->AddNode(std::make_unique<JavaObjectNode>(strings, nameOf(entry.clazz), 0,
+                                                             AddressOfId(entry.id), false));
+    }
+    if (!entry.wrapper.IsEmpty()) {
+      EmbedderGraph::Node* wrapper = graph->V8Node(entry.wrapper.As<Value>());
+      if (entry.wrapperHoldsJava) {
+        graph->AddEdge(wrapper, java, "ns:retain");
+      }
+      if (entry.javaKeepsWrapper) {
+        graph->AddEdge(java, wrapper, "ns:kept");
+      }
+    }
+    for (size_t i = 0; i < entry.recordValues.size(); i++) {
+      graph->AddEdge(java, graph->V8Node(entry.recordValues[i]), entry.recordLabels[i]);
+    }
+  }
+
+  if (prepared != nullptr) {
+    for (size_t node = 0; node < preparedNodes.size(); node++) {
+      for (uint32_t e = prepared->edgeStart[node]; e < prepared->edgeStart[node + 1]; e++) {
+        graph->AddEdge(preparedNodes[node], preparedNodes[prepared->edgeTo[e]],
+                       prepared->labels[prepared->edgeLabel[e]].c_str());
+      }
+    }
+  }
+}
+
+void BuildEmbedderGraph(Isolate* isolate, EmbedderGraph* graph, void*) {
+  try {
+    BuildGraph(isolate, graph);
+  } catch (...) {
+  }
+}
+
 }  // namespace
 
 MaybeLocal<Object> LeakProbe::FindLeakCycles(Isolate* isolate) {
@@ -723,17 +1199,19 @@ MaybeLocal<Object> LeakProbe::FindLeakCycles(Isolate* isolate) {
   }
 
   // The snapshot first, before this call holds a handle to any wrapper or state:
-  // a handle would root it. Settled before it: a wrapper the snapshot's own
-  // collection finds dead would still read as holding its Java object.
-  isolate->LowMemoryNotification();
-  objectManager->FlushFinalizedBatchIfPending();
+  // a handle would root it.
+  Settle(isolate, objectManager);
   HeapProfiler* profiler = isolate->GetHeapProfiler();
   // A snapshot leaves V8 tracking object moves, at a cost on every scavenge,
   // until its object ids are cleared. DevTools relies on those ids, and while it
   // records allocations on the map behind them, so they are kept while it is
   // connected.
   bool clearIds = profiler->GetSnapshotCount() == 0 && !JsV8InspectorClient::IsConnected();
-  const HeapSnapshot* snapshot = profiler->TakeHeapSnapshot();
+  const HeapSnapshot* snapshot;
+  {
+    SuppressEmbedderGraph suppress(isolate);
+    snapshot = profiler->TakeHeapSnapshot();
+  }
   if (snapshot == nullptr) {
     return fail("could not take a heap snapshot");
   }
@@ -751,65 +1229,13 @@ MaybeLocal<Object> LeakProbe::FindLeakCycles(Isolate* isolate) {
 
   std::vector<ObjectManager::LeakProbeEntry> entries = objectManager->GetLeakProbeEntries();
 
-  // The Java heap, with the entries' objects pinned in order.
-  struct ProbeMethods {
-    jclass clazz = nullptr;
-    jmethodID collectGarbage = nullptr;
-    jmethodID dump = nullptr;
-  };
-  static const ProbeMethods methods = [] {
-    JEnv env;
-    JNIEnv* raw = env;
-    ProbeMethods found;
-    found.clazz = env.FindClass("com/tns/LeakProbe");
-    if (found.clazz != nullptr) {
-      found.collectGarbage = raw->GetStaticMethodID(found.clazz, "collectGarbage", "()V");
-      found.dump = raw->GetStaticMethodID(found.clazz, "dump",
-                                          "([Ljava/lang/Object;)Ljava/lang/String;");
-    }
-    raw->ExceptionClear();
-    return found;
-  }();
-  if (methods.collectGarbage == nullptr || methods.dump == nullptr) {
-    return fail("this runtime has no com.tns.LeakProbe");
-  }
-  JEnv env;
-  JNIEnv* raw = env;
-  raw->CallStaticVoidMethod(methods.clazz, methods.collectGarbage);
-  if (raw->ExceptionCheck()) {
-    raw->ExceptionClear();
-    return fail("the Java collection failed");
-  }
-  JniLocalRef objects(objectManager->LeakProbeObjects(entries));
-  if (objects.IsNull()) {
-    return fail("out of memory");
-  }
-  JniLocalRef pathRef(
-      raw->CallStaticObjectMethod(methods.clazz, methods.dump, (jobjectArray) objects));
-  if (raw->ExceptionCheck()) {
-    raw->ExceptionClear();
-    return fail("the Java heap dump failed");
-  }
-  if (pathRef.IsNull()) {
-    return fail("the Java heap dump failed; see the log");
-  }
-  std::string path = ArgConverter::jstringToString((jstring) pathRef);
-  struct RemoveFile {
-    std::string path;
-    ~RemoveFile() { unlink(path.c_str()); }
-  } removeFile{path};
-
-  MappedFile file;
-  if (!file.Open(path)) {
-    return fail("could not read the Java heap dump");
-  }
-  JavaHeap java;
   std::string error;
-  if (!ParseHprof(file, java, error)) {
+  JavaDump dump;
+  if (!CollectJavaGarbage(error) || !DumpJavaHeap(objectManager, entries, false, dump, error)) {
     return fail(error);
   }
-  uint64_t pinnedArray = FindPinnedArray(java);
-  BuildEdges(java, pinnedArray);
+  JavaHeap& java = dump.heap;
+  const std::vector<uint32_t>& javaOf = dump.javaOf;
 
   Graph graph{isolate, snapshot, java};
   graph.jsCount = static_cast<uint32_t>(snapshot->GetNodesCount());
@@ -834,22 +1260,6 @@ MaybeLocal<Object> LeakProbe::FindLeakCycles(Isolate* isolate) {
     auto it = graph.jsIndex.find(node);
     return it != graph.jsIndex.end() ? it->second : kNone;
   };
-
-  // The pinned array's elements, in the entries' order.
-  std::vector<uint32_t> javaOf(entries.size(), kNone);
-  uint32_t pinnedIndex = java.IndexOf(pinnedArray);
-  if (pinnedIndex == kNone) {
-    return fail("the heap dump has no LeakProbe.pinned array");
-  }
-  {
-    const JavaObject& pinned = java.objects[pinnedIndex];
-    Reader elements{pinned.data, pinned.data + static_cast<size_t>(pinned.length) * java.idSize,
-                    java.idSize};
-    for (uint32_t i = 0; i < pinned.length && i < entries.size(); i++) {
-      uint64_t id = elements.Id();
-      javaOf[i] = id != 0 ? java.IndexOf(id) : kNone;
-    }
-  }
 
   for (size_t i = 0; i < entries.size(); i++) {
     const auto& entry = entries[i];
@@ -972,9 +1382,91 @@ MaybeLocal<Object> LeakProbe::FindLeakCycles(Isolate* isolate) {
   Set(isolate, context, report, "jsNodes", Number::New(isolate, graph.jsCount));
   Set(isolate, context, report, "javaObjects",
       Number::New(isolate, static_cast<double>(java.objects.size())));
-  Set(isolate, context, report, "dumpBytes", Number::New(isolate, static_cast<double>(file.size)));
+  Set(isolate, context, report, "dumpBytes", Number::New(isolate, static_cast<double>(dump.bytes)));
   Set(isolate, context, report, "durationMs", Number::New(isolate, elapsed.count()));
   return scope.Escape(report);
+}
+
+MaybeLocal<Object> LeakProbe::PrepareHeapSnapshot(Isolate* isolate, double timeoutMs) {
+  auto started = std::chrono::steady_clock::now();
+  EscapableHandleScope scope(isolate);
+  Local<Context> context = isolate->GetCurrentContext();
+  Runtime* runtime = Runtime::GetRuntime(isolate);
+  ObjectManager* objectManager = runtime->GetObjectManager();
+  auto fail = [&](const std::string& message) -> MaybeLocal<Object> {
+    isolate->ThrowException(Exception::Error(ArgConverter::ConvertToV8String(
+        isolate, "prepareHeapSnapshot: " + message)));
+    return MaybeLocal<Object>();
+  };
+  ProbeState* state = RuntimeState::For<ProbeState>(runtime);
+  if (state == nullptr) {
+    return fail("the runtime is shutting down");
+  }
+  state->Disarm();
+
+  Settle(isolate, objectManager);
+  std::string error;
+  if (!CollectJavaGarbage(error)) {
+    return fail(error);
+  }
+  std::unique_ptr<PreparedHeap> prepared;
+  size_t javaObjects = 0;
+  size_t dumpBytes = 0;
+  {
+    HandleScope handles(isolate);
+    std::vector<ObjectManager::LeakProbeEntry> entries = objectManager->GetLeakProbeEntries(false);
+    JavaDump dump;
+    if (!DumpJavaHeap(objectManager, entries, true, dump, error)) {
+      return fail(error);
+    }
+    javaObjects = dump.heap.objects.size();
+    dumpBytes = dump.bytes;
+    prepared = Prepare(dump, entries);
+  }
+  size_t nodes = prepared->name.size();
+  size_t wrapped = prepared->nodeOfId.size();
+  size_t roots = prepared->roots;
+
+  // As setTimeout's: a longer delay would overflow the deadline.
+  timeoutMs = std::min(timeoutMs, 2147483647.0);
+  state->armed = std::move(prepared);
+  state->deadline = std::chrono::steady_clock::now() +
+                    std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                        std::chrono::duration<double, std::milli>(timeoutMs));
+  uint64_t generation = ++state->generation;
+  // Frees the arming at its deadline; the callback checks the deadline too, for
+  // a runtime with no event loop or a task that runs late.
+  if (auto eventLoop = runtime->GetEventLoop()) {
+    int runtimeId = runtime->GetId();
+    eventLoop->PostInternalDelayed(
+        [runtimeId, generation]() {
+          Runtime* current = Runtime::GetCurrentRuntime();
+          if (current == nullptr || current->GetId() != runtimeId) {
+            return;
+          }
+          v8::Locker locker(current->GetIsolate());
+          ProbeState* state = RuntimeState::For<ProbeState>(current);
+          if (state != nullptr && state->generation == generation) {
+            state->Disarm();
+          }
+        },
+        timeoutMs);
+  }
+
+  auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started);
+  Local<Object> result = Object::New(isolate);
+  Set(isolate, context, result, "armed", v8::True(isolate));
+  Set(isolate, context, result, "javaNodes", Number::New(isolate, static_cast<double>(nodes)));
+  Set(isolate, context, result, "wrapped", Number::New(isolate, static_cast<double>(wrapped)));
+  Set(isolate, context, result, "rooted", Number::New(isolate, static_cast<double>(roots)));
+  Set(isolate, context, result, "javaObjects", Number::New(isolate, static_cast<double>(javaObjects)));
+  Set(isolate, context, result, "dumpBytes", Number::New(isolate, static_cast<double>(dumpBytes)));
+  Set(isolate, context, result, "durationMs", Number::New(isolate, elapsed.count()));
+  return scope.Escape(result);
+}
+
+void LeakProbe::Attach(Isolate* isolate) {
+  isolate->GetHeapProfiler()->AddBuildEmbedderGraphCallback(BuildEmbedderGraph, nullptr);
 }
 
 }  // namespace tns

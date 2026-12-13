@@ -3,10 +3,10 @@ package com.tns;
 import java.io.File;
 
 /**
- * ns:runtime findLeakCycles()'s Java side, in debug runtimes only. During the heap dump,
- * {@link #pinned} holds the Java objects the analysis maps to JS wrappers and states; the
- * analysis finds that array through this static field by name and does not count it as a
- * reference.
+ * The Java side of ns:runtime's findLeakCycles() and prepareHeapSnapshot(), in debug runtimes
+ * only. During the heap dump, {@link #pinned} holds the Java objects the analysis maps to JS
+ * wrappers and states; the analysis finds that array through this static field by name and
+ * does not count it as a reference.
  */
 final class LeakProbe {
     static final String DUMP_PREFIX = "ns-leak-probe";
@@ -40,7 +40,7 @@ final class LeakProbe {
                 android.os.Debug.dumpHprofData(file.getAbsolutePath());
                 return file.getAbsolutePath();
             } catch (Throwable t) {
-                android.util.Log.w("JS", "findLeakCycles could not dump the Java heap", t);
+                android.util.Log.w("JS", "ns:runtime could not dump the Java heap", t);
                 if (file != null) {
                     file.delete();
                 }

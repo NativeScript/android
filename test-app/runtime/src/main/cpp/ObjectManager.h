@@ -324,11 +324,14 @@ class ObjectManager {
   std::map<std::string, ClassCounts> GetWrapperClassCounts();
 
 #ifdef APPLICATION_IN_DEBUG
-  // The runtime's cross-heap edges, for ns:runtime's findLeakCycles()
-  // (LeakProbe). One entry per id with a live wrapper or a canary record.
+  // The runtime's cross-heap edges, for ns:runtime's findLeakCycles() and the
+  // heap snapshot's embedder graph (LeakProbe). One entry per id with a live
+  // wrapper or a canary record.
   struct LeakProbeEntry {
     int id = -1;
-    // Dotted Java class name, or "<unknown>".
+    // The link's class, a global ref the class caches own; null if never recorded.
+    jclass clazz = nullptr;
+    // Dotted Java class name, or "<unknown>"; empty unless asked for.
     std::string className;
     // The live wrapper, or empty.
     v8::Local<v8::Object> wrapper;
@@ -337,12 +340,16 @@ class ObjectManager {
     // A resurrected wrapper: Java holds the object weakly, and the wrapper and what its
     // JS properties reference live as long as the object.
     bool javaKeepsWrapper = false;
-    // What the canary record keeps alive while Java holds the object.
+    // What the canary record keeps alive while Java holds the object, and each
+    // one's edge name ("ns:state", "ns:key", ...).
     std::vector<v8::Local<v8::Value>> recordValues;
+    std::vector<const char*> recordLabels;
   };
 
-  // In the caller's HandleScope.
-  std::vector<LeakProbeEntry> GetLeakProbeEntries();
+  // In the caller's HandleScope. Without classNames it makes no JNI call and
+  // allocates nothing on the V8 heap, so a heap snapshot's embedder graph
+  // callback may use it.
+  std::vector<LeakProbeEntry> GetLeakProbeEntries(bool classNames = true);
 
   // An Object[] of the entries' Java objects, in order, null where Java collected one.
   // Null, with any Java exception cleared, when it cannot be allocated.

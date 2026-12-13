@@ -67,6 +67,7 @@
 #ifdef APPLICATION_IN_DEBUG
 // #include "NetworkDomainCallbackHandlers.h"
 #include "JsV8InspectorClient.h"
+#include "LeakProbe.h"
 #endif
 
 using namespace v8;
@@ -1114,6 +1115,9 @@ Isolate* Runtime::PrepareV8Runtime(const string& filesPath,
   }
 
   m_objectManager->Init(isolate);
+#ifdef APPLICATION_IN_DEBUG
+  LeakProbe::Attach(isolate);
+#endif
 
   m_module.Init(isolate);
 
