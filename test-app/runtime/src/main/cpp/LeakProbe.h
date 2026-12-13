@@ -39,9 +39,10 @@ class LeakProbe {
 
   // Dumps and parses the Java heap now, for the next heap snapshot taken of
   // isolate within timeoutMs: its embedder graph then also has the Java
-  // objects the wrapped ones reach, with their fields, shallow sizes, and as
-  // roots those Java's GC roots reach other than through the runtime's object
-  // table. The result object, or empty with a JS exception pending.
+  // objects the wrapped ones reach, with their fields and shallow sizes. Of
+  // those Java's GC roots reach other than through the runtime's object table,
+  // as few are roots as let the snapshot reach all of them. The result object,
+  // or empty with a JS exception pending.
   static v8::MaybeLocal<v8::Object> PrepareHeapSnapshot(v8::Isolate* isolate, double timeoutMs);
 
   // Adds the embedder graph to isolate's heap snapshots.

@@ -914,7 +914,7 @@ struct PreparedHeap {
   // Nodes, the wrapped objects first.
   std::vector<uint32_t> name;  // into names
   std::vector<uint32_t> size;
-  std::vector<uint8_t> root;
+  std::vector<uint8_t> root;  // IsRootNode
   std::vector<int> id;  // the runtime's id of a wrapped object, or -1
   std::vector<uint32_t> edgeStart;
   std::vector<uint32_t> edgeTo;
@@ -922,6 +922,9 @@ struct PreparedHeap {
   std::vector<std::string> names;   // "Java <class>"
   std::vector<std::string> labels;  // as findLeakCycles names Java edges
   std::unordered_map<int, uint32_t> nodeOfId;
+  // Nodes Java's GC roots reach, and the fewest of them marked root that let
+  // the snapshot reach all of them through its own edges.
+  size_t rooted = 0;
   size_t roots = 0;
 };
 
@@ -951,8 +954,8 @@ std::unique_ptr<PreparedHeap> Prepare(JavaDump& dump,
     }
     prepared->name.push_back(named.first->second);
     prepared->size.push_back(java.ShallowSize(index));
-    prepared->root.push_back(rooted[index]);
-    prepared->roots += rooted[index];
+    prepared->root.push_back(0);
+    prepared->rooted += rooted[index];
     prepared->id.push_back(-1);
     return it->second;
   };
@@ -987,6 +990,38 @@ std::unique_ptr<PreparedHeap> Prepare(JavaDump& dump,
     }
   }
   prepared->edgeStart.push_back(static_cast<uint32_t>(prepared->edgeTo.size()));
+
+  // Roots: the wrapped objects Java's roots keep, then, nearest them first,
+  // each node Java's roots keep that no root yet reaches through the subset's
+  // edges. V8 types roots synthetic, which DevTools does not group by class,
+  // so the rest are left to be reached through those edges; each wrapped one
+  // a root keeps its retained size to itself.
+  std::vector<uint32_t> stack;
+  std::vector<uint8_t> shown(javaIndex.size(), 0);
+  auto show = [&](uint32_t from) {
+    stack.push_back(from);
+    shown[from] = 1;
+    while (!stack.empty()) {
+      uint32_t node = stack.back();
+      stack.pop_back();
+      for (uint32_t e = prepared->edgeStart[node]; e < prepared->edgeStart[node + 1]; e++) {
+        uint32_t to = prepared->edgeTo[e];
+        if (!shown[to]) {
+          shown[to] = 1;
+          stack.push_back(to);
+        }
+      }
+    }
+  };
+  for (uint32_t node = 0; node < javaIndex.size(); node++) {
+    if (rooted[javaIndex[node]] && (prepared->id[node] != -1 || !shown[node])) {
+      prepared->root[node] = 1;
+      show(node);
+    }
+  }
+  for (uint8_t root : prepared->root) {
+    prepared->roots += root;
+  }
   prepared->labels = std::move(dump.heap.labels);
   return prepared;
 }
@@ -1425,6 +1460,7 @@ MaybeLocal<Object> LeakProbe::PrepareHeapSnapshot(Isolate* isolate, double timeo
   }
   size_t nodes = prepared->name.size();
   size_t wrapped = prepared->nodeOfId.size();
+  size_t rooted = prepared->rooted;
   size_t roots = prepared->roots;
 
   // As setTimeout's: a longer delay would overflow the deadline.
@@ -1458,7 +1494,8 @@ MaybeLocal<Object> LeakProbe::PrepareHeapSnapshot(Isolate* isolate, double timeo
   Set(isolate, context, result, "armed", v8::True(isolate));
   Set(isolate, context, result, "javaNodes", Number::New(isolate, static_cast<double>(nodes)));
   Set(isolate, context, result, "wrapped", Number::New(isolate, static_cast<double>(wrapped)));
-  Set(isolate, context, result, "rooted", Number::New(isolate, static_cast<double>(roots)));
+  Set(isolate, context, result, "rooted", Number::New(isolate, static_cast<double>(rooted)));
+  Set(isolate, context, result, "roots", Number::New(isolate, static_cast<double>(roots)));
   Set(isolate, context, result, "javaObjects", Number::New(isolate, static_cast<double>(javaObjects)));
   Set(isolate, context, result, "dumpBytes", Number::New(isolate, static_cast<double>(dumpBytes)));
   Set(isolate, context, result, "durationMs", Number::New(isolate, elapsed.count()));

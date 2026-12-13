@@ -332,12 +332,15 @@ twice, then the Java heap is dumped with the wrapped objects pinned and parsed
 the wrapped ones reach, breadth first, up to 8 references away and 200,000
 objects, with their fields and array elements as edges named as in
 `findLeakCycles()` paths (`java.util.ArrayList.elementData`, `[]`), and
-shallow sizes from the dump (0 for class objects). A Java object is a root (`IsRootNode`) when Java's GC roots reach
-it other than through the runtime's object table, `Reference` referents
-skipped, so a JS ↔ Java cycle nothing else holds shows with no path from a
-Java root; its canary record's handles still show under V8's
-`(Global handles)`. V8 types root nodes `synthetic`, so DevTools' Summary
-groups those under `(synthetic)` rather than their class. The Java objects
+shallow sizes from the dump (0 for class objects). Of the Java objects
+Java's GC roots reach other than through the runtime's object table
+(`Reference` referents skipped), as few as possible are roots
+(`IsRootNode`): the wrapped ones, then, nearest them first, each one no root
+marked so far reaches through the snapshot's own edges. So
+every Java object a Java root keeps has a path from one, and a JS ↔ Java cycle
+nothing else holds has none; its canary record's handles still show under
+V8's `(Global handles)`. V8 types root nodes `synthetic`, so DevTools' Summary
+groups the roots under `(synthetic)` rather than their class. The Java objects
 the wrapped ones reach get snapshot ids of their own in that snapshot only,
 since ART moves objects. The dump and the snapshot are not atomic: an object
 wrapped since the dump is a plain `Java <class>` node, and one collected since
@@ -347,7 +350,8 @@ The arming is used by one snapshot and then freed; it is also freed after
 `timeoutMs` (default 30000), and replaced by a new `prepareHeapSnapshot()`.
 `findLeakCycles()` neither uses nor disarms it. Preparing returns
 `{ armed: true }` with `javaNodes` (Java objects the snapshot will have),
-`wrapped` (those the runtime wraps), `rooted`, `javaObjects` (in the dump),
+`wrapped` (those the runtime wraps), `rooted` (those Java's roots keep),
+`roots` (those marked root), `javaObjects` (in the dump),
 `dumpBytes` and `durationMs`, and throws `prepareHeapSnapshot: <reason>` when
 the dump fails. It does not clear V8's object ids. It works in either wrapper
 lifetime mode, and only the calling runtime's wrappers are modeled. In a

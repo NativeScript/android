@@ -237,6 +237,8 @@ describe("Heap snapshot preparation", function () {
         expect(result.wrapped).toBeGreaterThan(0);
         expect(result.javaNodes).toBeGreaterThan(result.wrapped);
         expect(result.rooted).toBeGreaterThan(0);
+        expect(result.roots).toBeGreaterThan(0);
+        expect(result.roots).toBeLessThanOrEqual(result.rooted);
         expect(result.javaObjects).toBeGreaterThan(result.javaNodes);
         expect(result.dumpBytes).toBeGreaterThan(0);
         expect(result.durationMs).toBeGreaterThan(0);
