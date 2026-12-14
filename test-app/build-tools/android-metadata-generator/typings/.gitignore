@@ -1,0 +1,4 @@
+/out
+/test/kotlin-fixture/build
+/test/kotlin-fixture/.gradle
+/test/typecheck/node_modules

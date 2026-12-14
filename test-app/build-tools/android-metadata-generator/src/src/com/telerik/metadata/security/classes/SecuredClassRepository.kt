@@ -21,6 +21,9 @@ object SecuredClassRepository {
         cachedProviders.add(classMapProvider)
     }
 
+    val providers: List<ClassMapProvider>
+        get() = cachedProviders
+
     private fun NativeClassDescriptor.getSimplifiedClassName() = this.className.substring(this.packageName.length).replace('$', '.').trimStart('.')
 
     fun findClass(className: String): SecuredNativeClassDescriptor {
@@ -37,6 +40,9 @@ object SecuredClassRepository {
 
         return SecuredNativeClassDescriptor(false, NativeClassDescriptor.Missing)
     }
+
+    /** For reading what a class declares on behalf of another, which the filters do not apply to. */
+    fun findClassIgnoringFilters(className: String): NativeClassDescriptor? = findClassFromProviders(className)
 
     fun findNearestAllowedClass(className: String): SecuredNativeClassDescriptor {
         var clazz: NativeClassDescriptor? = findClassFromProviders(className)

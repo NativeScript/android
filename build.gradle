@@ -127,17 +127,6 @@ task getCommitVersion {
     }
 }
 
-task generateDtsgJar(type: Exec) {
-    doFirst {
-        workingDir "$TEST_APP_PATH"
-        if (isWinOs) {
-            commandLine "cmd", "/c", "gradlew", ":dts-generator:jar", "--warning-mode", "all"
-        } else {
-            commandLine "./gradlew", ":dts-generator:jar", "--warning-mode", "all"
-        }
-    }
-}
-
 task jsParserNPMInstall(type: Exec) {
     doFirst {
         workingDir "$TEST_APP_PATH/build-tools/jsparser"
@@ -164,9 +153,9 @@ task generateMdgJar(type: Exec) {
     doFirst {
         workingDir "$TEST_APP_PATH"
         if (isWinOs) {
-            commandLine "cmd", "/c", "gradlew", ":android-metadata-generator:jar", "--warning-mode", "all"
+            commandLine "cmd", "/c", "gradlew", ":android-metadata-generator:jar", ":android-metadata-generator:dtsJar", "--warning-mode", "all"
         } else {
-            commandLine "./gradlew", ":android-metadata-generator:jar", "--warning-mode", "all"
+            commandLine "./gradlew", ":android-metadata-generator:jar", ":android-metadata-generator:dtsJar", "--warning-mode", "all"
         }
     }
 }
@@ -272,7 +261,7 @@ task copyFilesToProjectTemeplate {
             into "$DIST_FRAMEWORK_PATH/build-tools"
         }
         copy {
-            from "$BUILD_TOOLS_PATH/android-dts-generator/dts-generator/build/libs/dts-generator.jar"
+            from "$BUILD_TOOLS_PATH/android-metadata-generator/build/libs/dts-generator.jar"
             into "$DIST_FRAMEWORK_PATH/build-tools"
         }
         copy {
@@ -407,7 +396,6 @@ task createNpmPackage(type: Exec) {
     }
 }
 
-generateSbgJar.dependsOn(generateDtsgJar)
 generateSbgJar.dependsOn(jsParserNPMInstall)
 generateMdgJar.dependsOn(generateSbgJar)
 createDistDir.dependsOn(generateMdgJar)

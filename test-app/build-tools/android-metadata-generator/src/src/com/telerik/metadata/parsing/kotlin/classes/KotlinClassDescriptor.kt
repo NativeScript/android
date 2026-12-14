@@ -8,8 +8,9 @@ import com.telerik.metadata.parsing.NativePropertyDescriptor
 import com.telerik.metadata.parsing.bytecode.classes.NativeClassBytecodeDescriptor
 import com.telerik.metadata.parsing.kotlin.fields.KotlinCompanionFieldDescriptor
 import com.telerik.metadata.parsing.kotlin.fields.KotlinEnumFieldDescriptor
-import com.telerik.metadata.parsing.kotlin.fields.KotlinJvmFieldDescriptor
+import com.telerik.metadata.parsing.kotlin.KotlinTypeInfo
 import com.telerik.metadata.parsing.kotlin.fields.KotlinObjectInstanceFieldDescriptor
+import com.telerik.metadata.parsing.kotlin.fields.KotlinPropertyFieldDescriptor
 import com.telerik.metadata.parsing.kotlin.metadata.MetadataAnnotation
 import com.telerik.metadata.parsing.kotlin.metadata.bytecode.BytecodeClassMetadataParser
 import com.telerik.metadata.parsing.kotlin.methods.KotlinMethodDescriptor
@@ -19,7 +20,6 @@ import org.apache.bcel.classfile.JavaClass
 import java.util.*
 import java.util.stream.Collectors
 import kotlin.metadata.KmClass
-import kotlin.metadata.KmProperty
 import kotlin.metadata.Visibility
 import kotlin.metadata.jvm.KotlinClassMetadata
 import kotlin.metadata.jvm.Metadata
@@ -42,11 +42,9 @@ class KotlinClassDescriptor(nativeClass: JavaClass, private val metadataAnnotati
     override val fields: Array<NativeFieldDescriptor> by lazy {
         val fields = ArrayList<NativeFieldDescriptor>()
         val meta = kotlinMetadata
-        var kotlinMetadataProperties: Collection<KmProperty> = emptyList()
 
         if (meta is KotlinClassMetadata.Class) {
             val metaClass = meta.kmClass
-            kotlinMetadataProperties = metaClass.properties
 
             val possibleCompanionField = getCompanionFieldIfAny(nativeClass, metaClass)
             if (possibleCompanionField.isPresent) {
@@ -63,48 +61,36 @@ class KotlinClassDescriptor(nativeClass: JavaClass, private val metadataAnnotati
                 val enumFields = getEnumEntriesAsFields(nativeClass, enums)
                 fields.addAll(enumFields)
             }
-
-        } else if (meta is KotlinClassMetadata.FileFacade) {
-            kotlinMetadataProperties = meta.kmPackage.properties
-        } else if (meta is KotlinClassMetadata.MultiFileClassPart) {
-            kotlinMetadataProperties = meta.kmPackage.properties
         }
 
-
-        val jvmFields = getJvmFieldAnnotatedFields(nativeClass, kotlinMetadataProperties)
-        fields.addAll(jvmFields)
+        fields.addAll(getPropertyFields(nativeClass, fields.map { it.name }.toSet()))
 
         return@lazy fields.toTypedArray()
     }
 
-    private fun getJvmFieldAnnotatedFields(nativeClass: JavaClass, metadataProperties: Collection<KmProperty>): Collection<KotlinJvmFieldDescriptor> {
-        val jvmFields = nativeClass
-                .fields
-                .filter {
-                    it.annotationEntries.any { annotationEntry -> annotationEntry.annotationType == "Lkotlin/jvm/JvmField;" }
+    /** The shared Kotlin rules for this class, read from the metadata already parsed here. */
+    val kotlinInfo: KotlinTypeInfo by lazy {
+        kotlinMetadata?.let { KotlinTypeInfo.of(className, it) } ?: KotlinTypeInfo.NOT_KOTLIN
+    }
+
+    // The fields of const and @JvmField properties, the companion's included. An ordinary
+    // property's field is private, and a lateinit one's is left out: their accessors already give
+    // JavaScript the property.
+    private fun getPropertyFields(nativeClass: JavaClass, exposedNames: Set<String>): Collection<KotlinPropertyFieldDescriptor> {
+        return nativeClass.fields
+                .filter { (it.isPublic || it.isProtected) && !it.isSynthetic && it.name !in exposedNames }
+                .mapNotNull { field ->
+                    val property = kotlinInfo.backingProperty(field.name, field.signature, ::kotlinInfoOf)
+                    if (property == null || property.lateinit) {
+                        null
+                    } else {
+                        KotlinPropertyFieldDescriptor(field, property.internal, isPackagePrivate)
+                    }
                 }
+    }
 
-
-        val kotlinFields = ArrayList<KotlinJvmFieldDescriptor>()
-
-        for (field in jvmFields) {
-            for (prop in metadataProperties) {
-                if (field.name == prop.name) {
-                    val kotlinField = KotlinJvmFieldDescriptor(
-                            field = field,
-                            isPublic = prop.visibility == Visibility.PUBLIC,
-                            isInternal = prop.visibility == Visibility.INTERNAL,
-                            isProtected = prop.visibility == Visibility.PROTECTED,
-                            isPackagePrivate,
-                            isPrivate = prop.visibility == Visibility.PRIVATE,
-                    )
-
-                    kotlinFields.add(kotlinField)
-                }
-            }
-        }
-
-        return kotlinFields
+    private fun kotlinInfoOf(className: String): KotlinTypeInfo? {
+        return (SecuredClassRepository.findClassIgnoringFilters(className) as? KotlinClassDescriptor)?.kotlinInfo
     }
 
     private fun getCompanionFieldIfAny(nativeClass: JavaClass, kmClass: KmClass): Optional<KotlinCompanionFieldDescriptor> {

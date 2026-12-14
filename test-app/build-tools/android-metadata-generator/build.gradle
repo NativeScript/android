@@ -6,24 +6,21 @@ java {
     targetCompatibility = JavaVersion.VERSION_17
 }
 
-// todo: check if still needed
-// if(!project.hasProperty("loadedProjectDeps")){
-//     Properties projectDeps = new Properties()
-//     projectDeps.load(new FileInputStream("$project.rootDir/gradle.properties"))
-//     projectDeps.each { prop ->
-//         project.ext.set(prop.key, prop.value)
-//     }
-//     project.ext.loadedProjectDeps = true
-// }
-
+// Built on its own from this directory (see settings.gradle), nothing else puts the Kotlin plugin
+// on the classpath or reads the runtime's library versions.
 buildscript {
-    repositories {
-        google()
-        mavenCentral()
-    }
+    if (rootProject == project) {
+        def runtimeProperties = new Properties()
+        file("$projectDir/../../gradle.properties").withInputStream { runtimeProperties.load(it) }
+        runtimeProperties.each { key, value -> project.ext.set(key, value) }
 
-    dependencies {
-        classpath "com.android.tools.build:gradle:$NS_DEFAULT_ANDROID_BUILD_TOOLS_VERSION"
+        repositories {
+            mavenCentral()
+        }
+
+        dependencies {
+            classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:${runtimeProperties.ns_default_kotlin_version}"
+        }
     }
 }
 
@@ -34,6 +31,9 @@ sourceSets {
         }
         kotlin {
             srcDirs += 'src/src'
+        }
+        resources {
+            srcDirs = ['src/resources']
         }
     }
 }
@@ -70,6 +70,7 @@ dependencies {
     api "org.apache.bcel:bcel:${ns_default_bcel_version}"
     api "com.google.code.gson:gson:${ns_default_gson_version}"
     api group: 'org.jetbrains.kotlin', name: 'kotlin-metadata-jvm', version: "${ns_default_kotlinx_metadata_jvm_version}"
+    implementation "org.ow2.asm:asm:${ns_default_asm_version}"
     implementation files("./src/libs/dx.jar")
 
     testImplementation "junit:junit:${ns_default_junit_version}"
@@ -128,6 +129,25 @@ jar {
     }
 
     duplicatesStrategy = 'include'
+}
+
+// The typings generator: the same classes behind the command line the NativeScript CLI and the
+// @nativescript/types-android scripts call. It must stay self-contained, since those scripts take
+// this one file out of the published package.
+tasks.register('dtsJar', Jar) {
+    archiveFileName = 'dts-generator.jar'
+    from sourceSets.main.output
+    from {
+        configurations.runtimeClasspath.filter { it.name != 'dx.jar' }.collect { it.isDirectory() ? it : zipTree(it) }
+    }
+    manifest {
+        attributes 'Main-Class': 'com.telerik.Main', 'Specification-Version': '4.0.0'
+    }
+    duplicatesStrategy = 'include'
+}
+
+tasks.named('assemble') {
+    dependsOn 'dtsJar'
 }
 
 def copyMetadataFilters = tasks.findByPath(":app:copyMetadataFilters")
