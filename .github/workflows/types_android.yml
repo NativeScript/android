@@ -2,19 +2,13 @@ name: Android platform typings
 # Generates the platform typings @nativescript/types-android ships, with the generator from this
 # commit, and uploads them as two artifacts laid out like the package's src/lib directory:
 # types-android-modules (ns:native modules with global aliases) and types-android-global (global
-# namespaces only).
+# namespaces only). It only runs when dispatched from the Actions tab.
 on:
   workflow_dispatch:
     inputs:
       platforms:
         description: "SDK platforms to merge, by directory name; the newest also gets a set of its own"
         default: "android-21 android-22 android-23 android-24 android-25 android-26 android-27 android-28 android-29 android-30 android-31 android-32 android-33 android-34 android-35 android-36 android-36.1 android-37.0 android-37.1"
-  pull_request:
-    paths:
-      - "test-app/build-tools/android-metadata-generator/typings/platform-typings.sh"
-      - "test-app/build-tools/android-metadata-generator/typings/test/typecheck/check-platform.mjs"
-      - "test-app/build-tools/android-metadata-generator/typings/test/typecheck/platform-*usage.ts"
-      - ".github/workflows/types_android.yml"
 
 permissions:
   contents: read
@@ -29,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
-      PLATFORMS: ${{ inputs.platforms || 'android-21 android-22 android-23 android-24 android-25 android-26 android-27 android-28 android-29 android-30 android-31 android-32 android-33 android-34 android-35 android-36 android-36.1 android-37.0 android-37.1' }}
+      PLATFORMS: ${{ inputs.platforms }}
       OUT: ${{ github.workspace }}/types-android
       # The merged run holds every platform's classes at once.
       DTS_JAVA_OPTS: -Xmx10g
