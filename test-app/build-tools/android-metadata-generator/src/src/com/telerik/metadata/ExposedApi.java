@@ -8,6 +8,7 @@ import org.apache.bcel.classfile.Field;
 import org.apache.bcel.classfile.JavaClass;
 import org.apache.bcel.classfile.Method;
 
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -37,9 +38,9 @@ public final class ExposedApi {
         return fromLastBuild();
     }
 
-    /** What the tree Builder built last exposes. */
+    /** What the tree Builder built last exposes; a later build does not change it. */
     static ExposedApi fromLastBuild() {
-        return new ExposedApi(Builder.getClassNodes());
+        return new ExposedApi(new HashMap<>(Builder.getClassNodes()));
     }
 
     public boolean rejectsClass(String className) {

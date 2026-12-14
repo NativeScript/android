@@ -1133,7 +1133,8 @@ static def typingsLibrariesOf(variant) {
     variant.getCompileClasspathArtifacts(null).artifacts.each { artifact ->
         def id = artifact.id.componentIdentifier
         if (id instanceof ModuleComponentIdentifier) {
-            libraries[artifact.file] = ["${id.group}.${id.module}", "${id.group}:${id.module}:${id.version}"]
+            // flatDir aars (plugins, App_Resources/Android/libs) have neither a group nor a version.
+            libraries[artifact.file] = [[id.group, id.module].findAll { it }.join("."), [id.group, id.module, id.version].findAll { it }.join(":")]
         } else if (id instanceof ProjectComponentIdentifier) {
             libraries[artifact.file] = [id.projectPath.substring(id.projectPath.lastIndexOf(':') + 1), id.projectPath]
         }
