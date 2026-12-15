@@ -45,6 +45,7 @@ public class Generator {
     private String outFileName;
     private String declarationsFileName;
     private boolean nsNativeModules;
+    private boolean globalAliases;
     private boolean perLibrary;
 
     public void start(InputParameters inputParameters) throws Exception {
@@ -86,6 +87,7 @@ public class Generator {
         this.outFileName = FileHelper.DEFAULT_DTS_FILE_NAME;
         this.declarationsFileName = FileHelper.DEFAULT_DECLARATIONS_FILE_NAME;
         this.nsNativeModules = inputParameters.getNsNativeModules();
+        this.globalAliases = inputParameters.getGlobalAliases();
         this.perLibrary = inputParameters.getPerLibrary();
     }
 
@@ -177,15 +179,19 @@ public class Generator {
                     moduleFileName, false);
             moduleFiles.add(moduleFileName);
 
-            String globalFileName = NsNativeModules.globalFileName(unit.getKey());
-            this.fileHelper.writeToFile(NsNativeModules.globalFile(moduleFileName, declarations.get(unit.getKey()), knownPackages),
-                    globalFileName, false);
-            globalFiles.add(globalFileName);
+            if (this.globalAliases) {
+                String globalFileName = NsNativeModules.globalFileName(unit.getKey());
+                this.fileHelper.writeToFile(NsNativeModules.globalFile(moduleFileName, declarations.get(unit.getKey()), knownPackages),
+                        globalFileName, false);
+                globalFiles.add(globalFileName);
+            }
         }
 
         String serializedGenerics = DtsApi.serializeGenerics();
         this.fileHelper.writeToFile(NsNativeModules.indexFile(moduleFiles, serializedGenerics), "index.d.ts", false);
-        this.fileHelper.writeToFile(NsNativeModules.globalsFile(globalFiles), "globals.d.ts", false);
+        if (this.globalAliases) {
+            this.fileHelper.writeToFile(NsNativeModules.globalsFile(globalFiles), "globals.d.ts", false);
+        }
 
         if (!this.skipDeclarations) {
             writeDeclarations();

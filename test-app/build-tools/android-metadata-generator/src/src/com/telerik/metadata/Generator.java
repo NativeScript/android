@@ -23,6 +23,7 @@ public class Generator {
     private static final String WIDEN_FIELDS_FLAG_NAME = "widen-fields";
     private static final String ANALYTICS_ARGUMENT_BEGINNING = "analyticsFilePath=";
     private static final String TYPINGS_ARGUMENT_BEGINNING = "typings=";
+    private static final String TYPINGS_FORMAT_ARGUMENT_BEGINNING = "typings-format=";
     private static final String MDG_OUTPUT_DIR = "mdg-output-dir.txt";
     private static final String MDG_JAVA_DEPENDENCIES = "mdg-java-dependencies.txt";
     private static final String MDG_TYPINGS_LIBRARIES = "mdg-typings-libraries.txt";
@@ -33,6 +34,7 @@ public class Generator {
     private static boolean verbose_mode = false;
     private static boolean widen_fields = false;
     private static File typingsOutputDir = null;
+    private static AppTypings.Format typingsFormat = AppTypings.Format.MODULES;
 
     /**
      * @param args arguments
@@ -85,7 +87,7 @@ public class Generator {
             }
 
             if (typingsOutputDir != null) {
-                AppTypings.write(typingsOutputDir, new File(MDG_TYPINGS_LIBRARIES));
+                AppTypings.write(typingsOutputDir, new File(MDG_TYPINGS_LIBRARIES), typingsFormat);
             }
         } catch (Throwable ex) {
             System.err.println(String.format("Error executing Metadata Generator: %s", ex.getMessage()));
@@ -101,6 +103,8 @@ public class Generator {
                 AnalyticsConfiguration.enableAnalytics(filePath);
             } else if (arg.startsWith(TYPINGS_ARGUMENT_BEGINNING)) {
                 typingsOutputDir = new File(arg.substring(TYPINGS_ARGUMENT_BEGINNING.length()));
+            } else if (arg.startsWith(TYPINGS_FORMAT_ARGUMENT_BEGINNING)) {
+                typingsFormat = AppTypings.Format.parse(arg.substring(TYPINGS_FORMAT_ARGUMENT_BEGINNING.length()));
             } else if (VERBOSE_FLAG_NAME.equals(arg)) {
                 verbose_mode = true;
                 MetadataFilterConsoleLogger.INSTANCE.setEnabled(true);
