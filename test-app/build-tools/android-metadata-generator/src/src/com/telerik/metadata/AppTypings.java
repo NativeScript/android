@@ -22,6 +22,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Typings for every class of the app the metadata was just built for, the platform's included, a file
@@ -55,8 +57,11 @@ final class AppTypings {
     }
 
     private static final String ENTRY_FILE_NAME = "android.d.ts";
+    private static final List<String> ENTRY_FILE_NAMES = Arrays.asList(ENTRY_FILE_NAME, "index.d.ts", "globals.d.ts");
     private static final String LEGACY_PREFIX = "android!";
+    private static final String NS_PREFIX = "ns!";
     private static final String GLOBAL_PREFIX = "global!";
+    private static final Pattern REFERENCE_LINE = Pattern.compile("///\\s*<reference\\s+path=\"(?:\\./)?([^\"/]+)\"\\s*/>");
 
     // The runtime's classes, including the bindings it generates, and the HTTP server and dex writer
     // it embeds.
@@ -128,16 +133,27 @@ final class AppTypings {
         Files.write(file.toPath(), content.toString().getBytes(StandardCharsets.UTF_8));
     }
 
-    private static List<String> libraryFiles(File outputDir, String prefix) {
+    private static List<String> libraryFiles(File outputDir, String prefix) throws IOException {
         List<String> names = new ArrayList<>();
-        File[] files = outputDir.listFiles((dir, name) -> name.startsWith(prefix) && name.endsWith(".d.ts"));
-        if (files != null) {
-            for (File file : files) {
+        for (File file : list(outputDir)) {
+            if (isLibraryFile(file.getName(), prefix)) {
                 names.add(file.getName());
             }
         }
         Collections.sort(names);
         return names;
+    }
+
+    private static File[] list(File dir) throws IOException {
+        File[] files = dir.listFiles();
+        if (files == null) {
+            throw new IOException("Cannot list the typings directory " + dir);
+        }
+        return files;
+    }
+
+    private static boolean isLibraryFile(String name, String prefix) {
+        return name.startsWith(prefix) && name.endsWith(".d.ts");
     }
 
     private static Map<String, Library> readLibraries(File librariesFile) throws IOException {
@@ -171,20 +187,43 @@ final class AppTypings {
         return normalized.endsWith("/") ? normalized.substring(0, normalized.length() - 1) : normalized;
     }
 
-    // Files of libraries the app no longer depends on would otherwise stay and still be included, the
-    // global form clashes with the module form's global aliases, and the generator appends to the
-    // declarations file rather than replacing it.
+    // Files of libraries the app no longer depends on would otherwise stay and still be included, and
+    // one form's files clash with another's. The declarations file differs between forms and the
+    // generator only appends to it. The entry files have common names, so one is only removed when it
+    // holds nothing but references to generated files: the user may have written it.
     private static void removeGeneratedFiles(File outputDir) throws IOException {
-        List<String> generated = Arrays.asList(ENTRY_FILE_NAME, "index.d.ts", "globals.d.ts",
-                FileHelper.DEFAULT_DECLARATIONS_FILE_NAME);
-        File[] files = outputDir.listFiles((dir, name) -> generated.contains(name) || (name.endsWith(".d.ts")
-                && (name.startsWith("android!") || name.startsWith("ns!") || name.startsWith("global!"))));
-        if (files == null) {
-            return;
+        for (File file : list(outputDir)) {
+            String name = file.getName();
+            boolean generated = isGeneratedLibraryFile(name) || name.equals(FileHelper.DEFAULT_DECLARATIONS_FILE_NAME)
+                    || (ENTRY_FILE_NAMES.contains(name) && file.isFile() && referencesGeneratedFilesOnly(file));
+            if (generated) {
+                Files.delete(file.toPath());
+            }
         }
-        for (File file : files) {
-            Files.delete(file.toPath());
+    }
+
+    private static boolean isGeneratedLibraryFile(String name) {
+        return isLibraryFile(name, LEGACY_PREFIX) || isLibraryFile(name, NS_PREFIX) || isLibraryFile(name, GLOBAL_PREFIX);
+    }
+
+    private static boolean referencesGeneratedFilesOnly(File file) throws IOException {
+        for (String line : Files.readAllLines(file.toPath(), StandardCharsets.UTF_8)) {
+            String trimmed = line.trim();
+            // index.d.ts ends with the generics information, as `//<class>:<count>` comments.
+            if (trimmed.isEmpty() || (trimmed.startsWith("//") && !trimmed.startsWith("///"))) {
+                continue;
+            }
+            Matcher reference = REFERENCE_LINE.matcher(trimmed);
+            if (!reference.matches()) {
+                return false;
+            }
+            String referenced = reference.group(1);
+            if (!isGeneratedLibraryFile(referenced) && !ENTRY_FILE_NAMES.contains(referenced)
+                    && !referenced.equals(FileHelper.DEFAULT_DECLARATIONS_FILE_NAME)) {
+                return false;
+            }
         }
+        return true;
     }
 
     private static boolean isRuntime(String className) {
