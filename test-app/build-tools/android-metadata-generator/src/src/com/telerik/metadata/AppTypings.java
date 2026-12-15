@@ -12,6 +12,7 @@ import org.apache.bcel.classfile.JavaClass;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -101,7 +102,7 @@ final class AppTypings {
         if (!outputDir.isDirectory() && !outputDir.mkdirs()) {
             throw new IllegalStateException("Cannot create the typings directory " + outputDir);
         }
-        removeGeneratedFiles(outputDir);
+        removeGeneratedFiles(outputDir, format);
 
         InputParameters parameters = new InputParameters();
         parameters.setOutputDir(outputDir);
@@ -190,15 +191,37 @@ final class AppTypings {
     // Files of libraries the app no longer depends on would otherwise stay and still be included, and
     // one form's files clash with another's. The declarations file differs between forms and the
     // generator only appends to it. The entry files have common names, so one is only removed when it
-    // holds nothing but references to generated files: the user may have written it.
-    private static void removeGeneratedFiles(File outputDir) throws IOException {
-        for (File file : list(outputDir)) {
+    // holds nothing but references to generated files: the user may have written it, and a build
+    // that would write over such a file fails before changing anything.
+    private static void removeGeneratedFiles(File outputDir, Format format) throws IOException {
+        File[] files = list(outputDir);
+        List<File> generated = new ArrayList<>();
+        for (File file : files) {
             String name = file.getName();
-            boolean generated = isGeneratedLibraryFile(name) || name.equals(FileHelper.DEFAULT_DECLARATIONS_FILE_NAME)
-                    || (ENTRY_FILE_NAMES.contains(name) && file.isFile() && referencesGeneratedFilesOnly(file));
-            if (generated) {
-                Files.delete(file.toPath());
+            if (isGeneratedLibraryFile(name) || name.equals(FileHelper.DEFAULT_DECLARATIONS_FILE_NAME)) {
+                generated.add(file);
+            } else if (ENTRY_FILE_NAMES.contains(name) && file.isFile()) {
+                if (referencesGeneratedFilesOnly(file)) {
+                    generated.add(file);
+                } else if (entryFilesWritten(format).contains(name)) {
+                    throw new IllegalStateException(file + " was not generated, and this typings format writes "
+                            + name + ". Move it, or write the typings to another directory.");
+                }
             }
+        }
+        for (File file : generated) {
+            Files.delete(file.toPath());
+        }
+    }
+
+    private static List<String> entryFilesWritten(Format format) {
+        switch (format) {
+            case GLOBAL:
+                return Collections.singletonList(ENTRY_FILE_NAME);
+            case MODULE_GLOBAL_COMPAT:
+                return ENTRY_FILE_NAMES;
+            default:
+                return Collections.singletonList("index.d.ts");
         }
     }
 
@@ -207,7 +230,13 @@ final class AppTypings {
     }
 
     private static boolean referencesGeneratedFilesOnly(File file) throws IOException {
-        for (String line : Files.readAllLines(file.toPath(), StandardCharsets.UTF_8)) {
+        List<String> lines;
+        try {
+            lines = Files.readAllLines(file.toPath(), StandardCharsets.UTF_8);
+        } catch (CharacterCodingException e) {
+            return false;
+        }
+        for (String line : lines) {
             String trimmed = line.trim();
             // index.d.ts ends with the generics information, as `//<class>:<count>` comments.
             if (trimmed.isEmpty() || (trimmed.startsWith("//") && !trimmed.startsWith("///"))) {
