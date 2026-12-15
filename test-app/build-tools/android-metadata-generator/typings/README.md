@@ -20,14 +20,7 @@ java -jar ../build/libs/dts-generator.jar --input %ANDROID_HOME%/platforms/andro
 ```
 
 ## Typings for @nativescript/types-android
-`platform-typings.sh` writes what `@nativescript/types-android` ships, in two variants laid out like its `src/lib` directory: `modules` (`ns:native` modules with global aliases, so `android.widget.Button` keeps compiling) and `global` (global namespaces only). Each has every given platform merged into `android-<min>-<max>-merged`, which `android.d.ts` points at, and the newest platform alone in `android-<max>`. The entry files reference `android/<androidx>.d.ts` and `android/common.d.ts`, which the package keeps by hand.
-
-```shell
-./platform-typings.sh --jar ../build/libs/dts-generator.jar --sdk-root $ANDROID_HOME --out out/types-android android-21 android-22 ... android-37.1
-(cd test/typecheck && node check-platform.mjs ../../out/types-android)
-```
-
-The `Android platform typings` workflow does the same with a fresh SDK holding exactly the platforms it is given, and uploads the variants as the `types-android-modules` and `types-android-global` artifacts. Run it from the Actions tab.
+`@nativescript/types-android` is generated in the NativeScript repository, by `tools/scripts/typings-gen-android.sh` with the generator from a published `@nativescript/android`, or by its `Platform typings` workflow. The script writes the package's files into that checkout's `packages/types-android/src/lib`. To try a change before it is published, pass the generator from this directory as an absolute path, `--generator "$(realpath ../build/libs/dts-generator.jar)"`.
 
 ## Generate definitions for any Jar/Aar
 ```shell
