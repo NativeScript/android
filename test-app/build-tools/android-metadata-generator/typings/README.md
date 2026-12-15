@@ -20,7 +20,7 @@ java -jar ../build/libs/dts-generator.jar --input %ANDROID_HOME%/platforms/andro
 ```
 
 ## Typings for @nativescript/types-android
-`@nativescript/types-android` is generated in the NativeScript repository, by `tools/scripts/typings-gen-android.sh` with the generator from a published `@nativescript/android`, or by its `Platform typings` workflow. Pass the generator from this directory with `--generator ../build/libs/dts-generator.jar` to try a change before it is published.
+`@nativescript/types-android` is generated in the NativeScript repository, by `tools/scripts/typings-gen-android.sh` with the generator from a published `@nativescript/android`, or by its `Platform typings` workflow. The script writes the package's files into that checkout's `packages/types-android/src/lib`. To try a change before it is published, pass the generator from this directory as an absolute path, `--generator "$(realpath ../build/libs/dts-generator.jar)"`.
 
 ## Generate definitions for any Jar/Aar
 ```shell
