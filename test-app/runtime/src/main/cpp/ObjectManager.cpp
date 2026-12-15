@@ -1606,10 +1606,13 @@ jobject ObjectManager::JavaObjectOrNull(int javaObjectID) {
 }
 
 #ifdef APPLICATION_IN_DEBUG
-std::vector<ObjectManager::LeakProbeEntry> ObjectManager::GetLeakProbeEntries() {
+std::vector<ObjectManager::LeakProbeEntry> ObjectManager::GetLeakProbeEntries(bool classNames) {
   auto isolate = m_isolate;
   std::unordered_map<jclass, std::string> names;
-  auto nameOf = [&names](jclass clazz) -> std::string {
+  auto nameOf = [&names, classNames](jclass clazz) -> std::string {
+    if (!classNames) {
+      return std::string();
+    }
     auto it = names.find(clazz);
     if (it != names.end()) {
       return it->second;
@@ -1627,6 +1630,7 @@ std::vector<ObjectManager::LeakProbeEntry> ObjectManager::GetLeakProbeEntries() 
     }
     LeakProbeEntry entry;
     entry.id = static_cast<int>(state->javaObjectID);
+    entry.clazz = state->objectClazz;
     entry.className = nameOf(state->objectClazz);
     entry.wrapper = state->target->Get(isolate);
     // A resurrecting wrapper's object turns weak once its wrapper was first collected;
@@ -1642,29 +1646,27 @@ std::vector<ObjectManager::LeakProbeEntry> ObjectManager::GetLeakProbeEntries() 
     if (it == byId.end()) {
       LeakProbeEntry entry;
       entry.id = id;
+      entry.clazz = record->clazz;
       entry.className = nameOf(record->clazz);
       it = byId.emplace(id, entries.size()).first;
       entries.push_back(std::move(entry));
     }
     LeakProbeEntry& entry = entries[it->second];
-    if (const CanaryClass* cls = record->cls) {
-      const Global<Value>* kept[] = {&cls->prototype, &cls->callSuper, &cls->metadata,
-                                     &cls->implementationObject};
-      for (const Global<Value>* value : kept) {
-        if (!value->IsEmpty()) {
-          entry.recordValues.push_back(value->Get(isolate));
-        }
+    auto keep = [&](const auto& value, const char* label) {
+      if (!value.IsEmpty()) {
+        entry.recordValues.push_back(value.Get(isolate));
+        entry.recordLabels.push_back(label);
       }
+    };
+    if (const CanaryClass* cls = record->cls) {
+      keep(cls->prototype, "ns:prototype");
+      keep(cls->callSuper, "ns:callSuper");
+      keep(cls->metadata, "ns:metadata");
+      keep(cls->implementationObject, "ns:implementation");
     }
-    if (!record->shell.IsEmpty()) {
-      entry.recordValues.push_back(record->shell.Get(isolate));
-    }
-    if (!record->state.IsEmpty()) {
-      entry.recordValues.push_back(record->state.Get(isolate));
-    }
-    if (!record->key.IsEmpty()) {
-      entry.recordValues.push_back(record->key.Get(isolate));
-    }
+    keep(record->shell, "ns:shell");
+    keep(record->state, "ns:state");
+    keep(record->key, "ns:key");
   });
   return entries;
 }

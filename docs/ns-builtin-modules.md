@@ -106,6 +106,7 @@ wrapper.
 | `getWrapperLifetimeStats()` | Wrapper lifetime counters for the calling isolate (see [Wrapper lifetime](#wrapper-lifetime)). A fresh object on every call. |
 | `getWrapperClassCounts()` | Per Java class name (`<unknown>` for a link whose class was never recorded), the calling isolate's live `wrappers`, the `canaries` among them and the canary `states` (see [Wrapper lifetime](#wrapper-lifetime)). |
 | `findLeakCycles()` | Experimental and slow, debug builds only (release builds throw): joins a V8 heap snapshot and a Java heap dump to find the JS ↔ Java cycles canary mode keeps alive (see [Wrapper lifetime](#wrapper-lifetime)). |
+| `prepareHeapSnapshot(options?)` | Experimental and slow, debug builds only (release builds throw): dumps the Java heap now so that the next heap snapshot of the calling isolate also shows the Java objects its wrappers reach; returns `{ armed: true, ... }`. `options.timeoutMs` (default 30000) disarms it unused; `options.strict` is accepted and ignored (see [Wrapper lifetime](#wrapper-lifetime)). |
 | `escapeException(x)` | Returns an `Error` branded so that, when it is thrown back across a native callback boundary, the native caller receives the original native exception `x` carries rather than the runtime's wrapper exception. Idempotent: a branded error is returned unchanged. Throws `TypeError` when called with no argument. The global `interop.escapeException` is this same function (see [Legacy globals](#legacy-globals)). |
 
 *Platform note (Android):* the original exception is the Java throwable `x`
@@ -310,6 +311,52 @@ runtime's wrappers are modeled: an object held only through another runtime's
 one at a time. Cycles through JNI global references native code holds are
 missed, since those are roots. The V8 object ids the snapshot assigns are
 cleared afterwards, unless DevTools is connected and relies on them.
+
+**Java objects in heap snapshots (experimental, debug builds).** Every heap
+snapshot of a debug runtime's isolate, DevTools' Memory panel included,
+shows the runtime's side of the JS ↔ Java edges: a `Java <class>` node per Java
+object the isolate wraps or keeps a canary record for, `ns:retain` from a
+wrapper to the Java object it holds, `ns:kept` from a Java object to the
+resurrected wrapper it keeps, and from a Java object to what its canary record
+keeps: `ns:state`, `ns:key` (weak-collection key), `ns:shell`,
+`ns:prototype`, `ns:callSuper`, `ns:metadata` and `ns:implementation`. These
+nodes have no size, and a Java object keeps its snapshot id from one snapshot
+to the next. `findLeakCycles()`'s own snapshot has none of them.
+
+`prepareHeapSnapshot()` adds the Java heap to the next snapshot taken of the
+calling isolate, by anyone: DevTools proxies evaluate it and then send
+`HeapProfiler.takeHeapSnapshot`. It does the slow part up front, as
+`findLeakCycles()` does: V8 collects and the runtime settles, Java collects
+twice, then the Java heap is dumped with the wrapped objects pinned and parsed
+(the dump is deleted once parsed). That snapshot then also has the Java objects
+the wrapped ones reach, breadth first, up to 8 references away and 200,000
+objects, with their fields and array elements as edges named as in
+`findLeakCycles()` paths (`java.util.ArrayList.elementData`, `[]`), and
+shallow sizes from the dump (0 for class objects). Of the Java objects
+Java's GC roots reach other than through the runtime's object table
+(`Reference` referents skipped), as few as possible are roots
+(`IsRootNode`): the wrapped ones, then, nearest them first, each one no root
+marked so far reaches through the snapshot's own edges. So
+every Java object a Java root keeps has a path from one, and a JS ↔ Java cycle
+nothing else holds has none; its canary record's handles still show under
+V8's `(Global handles)`. V8 types root nodes `synthetic`, so DevTools' Summary
+groups the roots under `(synthetic)` rather than their class. The Java objects
+the wrapped ones reach get snapshot ids of their own in that snapshot only,
+since ART moves objects. The dump and the snapshot are not atomic: an object
+wrapped since the dump is a plain `Java <class>` node, and one collected since
+is not there.
+
+The arming is used by one snapshot and then freed; it is also freed after
+`timeoutMs` (default 30000), and replaced by a new `prepareHeapSnapshot()`.
+`findLeakCycles()` neither uses nor disarms it. Preparing returns
+`{ armed: true }` with `javaNodes` (Java objects the snapshot will have),
+`wrapped` (those the runtime wraps), `rooted` (those Java's roots keep),
+`roots` (those marked root), `javaObjects` (in the dump),
+`dumpBytes` and `durationMs`, and throws `prepareHeapSnapshot: <reason>` when
+the dump fails. It does not clear V8's object ids. It works in either wrapper
+lifetime mode, and only the calling runtime's wrappers are modeled. In a
+release build it throws `prepareHeapSnapshot is available in debug builds
+only`.
 
 **Weak collections.** What could notice a new canary is whatever keys on the
 old one without keeping it, so in canary mode a builtin

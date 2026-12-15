@@ -184,7 +184,8 @@ if (NOT OPTIMIZED_BUILD OR OPTIMIZED_WITH_INSPECTOR_BUILD)
         src/main/cpp/v8_inspector/Utils.cpp
     )
 
-    # ns:runtime findLeakCycles(); release builds keep a stub that throws.
+    # ns:runtime findLeakCycles() and prepareHeapSnapshot(), and the heap
+    # snapshots' embedder graph; release builds keep stubs that throw.
     set(
         DEBUG_TOOL_SOURCES
 
