@@ -22,6 +22,7 @@ public class InputParameters {
     private boolean mergeClassVersions;
     private boolean nullableUnknownTypes;
     private boolean nsNativeModules;
+    private boolean globalAliases = true;
     private boolean perLibrary;
     private boolean generics;
     private int ignoreObfuscatedNameLength;
@@ -88,6 +89,10 @@ public class InputParameters {
     public boolean getNsNativeModules() { return this.nsNativeModules; }
 
     public void setNsNativeModules(boolean nsNativeModules) { this.nsNativeModules = nsNativeModules; }
+
+    public boolean getGlobalAliases() { return this.globalAliases; }
+
+    public void setGlobalAliases(boolean globalAliases) { this.globalAliases = globalAliases; }
 
     public boolean getPerLibrary() { return this.perLibrary; }
 

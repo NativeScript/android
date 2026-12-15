@@ -80,8 +80,8 @@ if (PASSED_TYPINGS_PATH != null) {
 }
 def shouldGenerateTypings = PASSED_TYPINGS_PATH != null ||
         (project.hasProperty("generateTypings") && Boolean.parseBoolean(project.generateTypings))
-// modules: ns:native modules with their global aliases. global: the global declarations only. both:
-// modules, plus the global form's file names referencing the modules' global aliases.
+// modules: ns:native modules only. global: the global declarations only. both: the modules, plus
+// their global aliases and the global form's file names referencing those.
 def TYPINGS_FORMAT = (project.findProperty("typingsFormat") ?: System.getenv("NS_TYPESCRIPT_DECLARATIONS_FORMAT")
         ?: System.getenv("TNS_TYPESCRIPT_DECLARATIONS_FORMAT") ?: "modules").toString().toLowerCase()
 if (shouldGenerateTypings && !["modules", "global", "both"].contains(TYPINGS_FORMAT)) {

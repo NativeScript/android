@@ -29,13 +29,13 @@ import java.util.Map;
  */
 final class AppTypings {
     enum Format {
-        /** ns:native modules with their global aliases: ns!, global!, index.d.ts and globals.d.ts. */
+        /** ns:native modules only: {@code ns!<library>.d.ts} and index.d.ts. */
         MODULES,
         /** Global declarations only, {@code android!<library>.d.ts}, with android.d.ts referencing them all. */
         GLOBAL,
         /**
-         * MODULES, plus GLOBAL's file names referencing the module form's global aliases, so a project
-         * that references them gets both forms.
+         * MODULES, plus their global aliases ({@code global!<library>.d.ts}, globals.d.ts) and GLOBAL's file
+         * names referencing those aliases, so a project that references them gets both forms.
          */
         BOTH;
 
@@ -97,6 +97,7 @@ final class AppTypings {
         parameters.setOutputDir(outputDir);
         parameters.setPerLibrary(true);
         parameters.setNsNativeModules(format != Format.GLOBAL);
+        parameters.setGlobalAliases(format == Format.BOTH);
         new com.telerik.dts.Generator().start(parameters, inputs, supers, ExposedApi.fromLastBuild());
 
         if (format == Format.GLOBAL) {
