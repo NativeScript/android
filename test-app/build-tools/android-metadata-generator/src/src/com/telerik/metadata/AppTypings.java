@@ -2,6 +2,7 @@ package com.telerik.metadata;
 
 import com.telerik.InputParameters;
 import com.telerik.dts.ClassMap;
+import com.telerik.dts.FileHelper;
 import com.telerik.dts.Library;
 import com.telerik.metadata.parsing.NativeClassDescriptor;
 import com.telerik.metadata.parsing.bytecode.classes.NativeClassBytecodeDescriptor;
@@ -14,17 +15,44 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
- * Typings for every class of the app the metadata was just built for, the platform's included, as
- * ns:native modules a file per library, declaring only what that metadata exposes. The runtime's own
- * classes are referred to but not declared.
+ * Typings for every class of the app the metadata was just built for, the platform's included, a file
+ * per library, declaring only what that metadata exposes. The runtime's own classes are referred to
+ * but not declared.
  */
 final class AppTypings {
+    enum Format {
+        /** ns:native modules with their global aliases: ns!, global!, index.d.ts and globals.d.ts. */
+        MODULES,
+        /** Global declarations only, {@code android!<library>.d.ts}, with android.d.ts referencing them all. */
+        GLOBAL,
+        /**
+         * MODULES, plus GLOBAL's file names referencing the module form's global aliases, so a project
+         * that references them gets both forms.
+         */
+        BOTH;
+
+        static Format parse(String value) {
+            for (Format format : values()) {
+                if (format.name().equalsIgnoreCase(value)) {
+                    return format;
+                }
+            }
+            throw new IllegalArgumentException("Unknown typings format '" + value + "': use modules, global or both.");
+        }
+    }
+
+    private static final String ENTRY_FILE_NAME = "android.d.ts";
+    private static final String LEGACY_PREFIX = "android!";
+    private static final String GLOBAL_PREFIX = "global!";
+
     // The runtime's classes, including the bindings it generates, and the HTTP server and dex writer
     // it embeds.
     private static final String[] RUNTIME_PACKAGES = { "com.tns.", "fi.iki.elonen.", "org.ow2.asmdex." };
@@ -37,7 +65,7 @@ final class AppTypings {
      *                      the file's header shows, tab separated: a jar or class directory belongs to
      *                      the longest path it is under. Paths it lacks are named after their file.
      */
-    static void write(File outputDir, File librariesFile) throws Exception {
+    static void write(File outputDir, File librariesFile, Format format) throws Exception {
         Map<String, Library> libraries = readLibraries(librariesFile);
 
         List<com.telerik.dts.ClassMapProvider> inputs = new ArrayList<>();
@@ -63,13 +91,47 @@ final class AppTypings {
         if (!outputDir.isDirectory() && !outputDir.mkdirs()) {
             throw new IllegalStateException("Cannot create the typings directory " + outputDir);
         }
-        removeLibraryFiles(outputDir);
+        removeGeneratedFiles(outputDir);
 
         InputParameters parameters = new InputParameters();
         parameters.setOutputDir(outputDir);
         parameters.setPerLibrary(true);
-        parameters.setNsNativeModules(true);
+        parameters.setNsNativeModules(format != Format.GLOBAL);
         new com.telerik.dts.Generator().start(parameters, inputs, supers, ExposedApi.fromLastBuild());
+
+        if (format == Format.GLOBAL) {
+            writeEntry(outputDir, libraryFiles(outputDir, LEGACY_PREFIX));
+        } else if (format == Format.BOTH) {
+            writeEntry(outputDir, Collections.singletonList("globals.d.ts"));
+            for (String globalFile : libraryFiles(outputDir, GLOBAL_PREFIX)) {
+                String library = globalFile.substring(GLOBAL_PREFIX.length());
+                writeReferences(new File(outputDir, LEGACY_PREFIX + library), Collections.singletonList(globalFile));
+            }
+        }
+    }
+
+    private static void writeEntry(File outputDir, List<String> files) throws IOException {
+        writeReferences(new File(outputDir, ENTRY_FILE_NAME), files);
+    }
+
+    private static void writeReferences(File file, List<String> referenced) throws IOException {
+        StringBuilder content = new StringBuilder();
+        for (String name : referenced) {
+            content.append("/// <reference path=\"./").append(name).append("\" />\n");
+        }
+        Files.write(file.toPath(), content.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static List<String> libraryFiles(File outputDir, String prefix) {
+        List<String> names = new ArrayList<>();
+        File[] files = outputDir.listFiles((dir, name) -> name.startsWith(prefix) && name.endsWith(".d.ts"));
+        if (files != null) {
+            for (File file : files) {
+                names.add(file.getName());
+            }
+        }
+        Collections.sort(names);
+        return names;
     }
 
     private static Map<String, Library> readLibraries(File librariesFile) throws IOException {
@@ -103,11 +165,14 @@ final class AppTypings {
         return normalized.endsWith("/") ? normalized.substring(0, normalized.length() - 1) : normalized;
     }
 
-    // Files of libraries the app no longer depends on would otherwise stay and still be included, and
-    // android! files, the global form, clash with the module form's global aliases.
-    private static void removeLibraryFiles(File outputDir) throws IOException {
-        File[] files = outputDir.listFiles((dir, name) -> name.endsWith(".d.ts")
-                && (name.startsWith("android!") || name.startsWith("ns!") || name.startsWith("global!")));
+    // Files of libraries the app no longer depends on would otherwise stay and still be included, the
+    // global form clashes with the module form's global aliases, and the generator appends to the
+    // declarations file rather than replacing it.
+    private static void removeGeneratedFiles(File outputDir) throws IOException {
+        List<String> generated = Arrays.asList(ENTRY_FILE_NAME, "index.d.ts", "globals.d.ts",
+                FileHelper.DEFAULT_DECLARATIONS_FILE_NAME);
+        File[] files = outputDir.listFiles((dir, name) -> generated.contains(name) || (name.endsWith(".d.ts")
+                && (name.startsWith("android!") || name.startsWith("ns!") || name.startsWith("global!"))));
         if (files == null) {
             return;
         }

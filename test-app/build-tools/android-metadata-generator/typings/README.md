@@ -125,7 +125,19 @@ There is an option **all-generic-implements** which is disabled by default which
 ## Finding package dependencies
 `ns typings android` in a NativeScript app picks a library's jars and aars from the Gradle cache and runs this tool on them.
 
-Building the app with `TNS_TYPESCRIPT_DECLARATIONS_PATH` set (or with `-PgenerateTypings=true`, which writes to `platforms/android/build-tools/typings`) makes the metadata step write typings for everything the app can reach, from the metadata it just built, so the `.mdg` filters apply to the typings too. They are `ns:native` modules a file per library, as with `--per-library --ns-native-modules`: `ns!platform.d.ts` for the compile SDK's platform, `ns!<group>.<artifact>.d.ts` for each dependency, with its version in the file's header, and `ns!<project>.d.ts` for the app's own classes, each with a `global!` file next to it for the global spelling. `index.d.ts` references every module file and `globals.d.ts` every alias file. The platform's files repeat what `@nativescript/types-android` declares, so include one or the other. Files from an earlier build in the global form (`android!*.d.ts`) are removed. The runtime's own classes are referred to but not declared.
+Building the app with `TNS_TYPESCRIPT_DECLARATIONS_PATH` set (or with `-PgenerateTypings=true`, which writes to `platforms/android/build-tools/typings`) makes the metadata step write typings for everything the app can reach, from the metadata it just built, so the `.mdg` filters apply to the typings too. They are `ns:native` modules a file per library, as with `--per-library --ns-native-modules`: `ns!platform.d.ts` for the compile SDK's platform, `ns!<group>.<artifact>.d.ts` for each dependency, with its version in the file's header, and `ns!<project>.d.ts` for the app's own classes, each with a `global!` file next to it for the global spelling. `index.d.ts` references every module file and `globals.d.ts` every alias file. The platform's files repeat what `@nativescript/types-android` declares, so include one or the other. The runtime's own classes are referred to but not declared.
+
+A project can reference only the libraries it uses: `global!<library>.d.ts` gives both the global spelling and the `ns:native` module, `ns!<library>.d.ts` the module alone.
+
+`NS_TYPESCRIPT_DECLARATIONS_FORMAT` (or `-PtypingsFormat=`) picks the form:
+
+| Value | Writes |
+| --- | --- |
+| `modules` (default) | The module form above. |
+| `global` | The global form only, as with `--per-library` alone: `android!<library>.d.ts` per library, and `android.d.ts` referencing them all. |
+| `both` | The module form, plus the global form's file names as references to it: `android!<library>.d.ts` references `global!<library>.d.ts`, and `android.d.ts` references `globals.d.ts`. A project that references the global form's files then gets the modules as well, so it can move to them one file at a time. |
+
+Each build first removes the typings an earlier build wrote, in any form.
 
 ## One file per library
 `--per-library` writes `android!<library>.d.ts` for each input instead of `android.d.ts`, named after the jar or aar without its version, so that a project's references keep working across upgrades.

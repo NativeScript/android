@@ -73,13 +73,20 @@ if (onlyX86) {
 
 //common
 def BUILD_TOOLS_PATH = "$rootDir/build-tools"
-def PASSED_TYPINGS_PATH = System.getenv("TNS_TYPESCRIPT_DECLARATIONS_PATH")
+def PASSED_TYPINGS_PATH = System.getenv("NS_TYPESCRIPT_DECLARATIONS_PATH") ?: System.getenv("TNS_TYPESCRIPT_DECLARATIONS_PATH")
 def TYPINGS_PATH = "$BUILD_TOOLS_PATH/typings"
 if (PASSED_TYPINGS_PATH != null) {
     TYPINGS_PATH = PASSED_TYPINGS_PATH
 }
 def shouldGenerateTypings = PASSED_TYPINGS_PATH != null ||
         (project.hasProperty("generateTypings") && Boolean.parseBoolean(project.generateTypings))
+// modules: ns:native modules with their global aliases. global: the global declarations only. both:
+// modules, plus the global form's file names referencing the modules' global aliases.
+def TYPINGS_FORMAT = (project.findProperty("typingsFormat") ?: System.getenv("NS_TYPESCRIPT_DECLARATIONS_FORMAT")
+        ?: System.getenv("TNS_TYPESCRIPT_DECLARATIONS_FORMAT") ?: "modules").toString().toLowerCase()
+if (shouldGenerateTypings && !["modules", "global", "both"].contains(TYPINGS_FORMAT)) {
+    throw new GradleException("Unknown typings format '$TYPINGS_FORMAT': use modules, global or both.")
+}
 
 def PACKAGE_JSON = "package.json"
 
@@ -1564,6 +1571,7 @@ task buildMetadata(type: BuildToolTask) {
 
     inputs.property("widenMetadataFields", widenMetadataFields)
     inputs.property("typingsPath", shouldGenerateTypings ? TYPINGS_PATH.toString() : "")
+    inputs.property("typingsFormat", shouldGenerateTypings ? TYPINGS_FORMAT : "")
 
     outputs.files("$METADATA_OUT_PATH/treeNodeStream.dat", "$METADATA_OUT_PATH/treeStringsStream.dat", "$METADATA_OUT_PATH/treeValueStream.dat")
     if (shouldGenerateTypings) {
@@ -1670,6 +1678,7 @@ task buildMetadata(type: BuildToolTask) {
 
         if (shouldGenerateTypings) {
             paramz.add("typings=$TYPINGS_PATH")
+            paramz.add("typings-format=$TYPINGS_FORMAT")
         }
 
         args paramz.toArray()
