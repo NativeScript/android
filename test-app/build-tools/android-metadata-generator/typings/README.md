@@ -133,7 +133,7 @@ Building the app with `TNS_TYPESCRIPT_DECLARATIONS_PATH` set (or with `-Pgenerat
 | --- | --- |
 | `modules` (default) | The modules above only. A project references `index.d.ts`, or just the `ns!<library>.d.ts` files of the libraries it uses. |
 | `global` | The global form only, as with `--per-library` alone: `android!<library>.d.ts` per library, and `android.d.ts` referencing them all. |
-| `both` | The modules, plus the global aliases over them, the compatibility layer, as with `--ns-native-modules` alone: `global!<library>.d.ts` (which references its `ns!` file) per library and `globals.d.ts` referencing them all. The global form's file names reference those aliases: `android!<library>.d.ts` references `global!<library>.d.ts`, and `android.d.ts` references `globals.d.ts`. A project that references the global form's files then gets the modules as well, so it can move to them one file at a time. |
+| `moduleGlobalCompat` | The modules, plus the global aliases over them, the compatibility layer, as with `--ns-native-modules` alone: `global!<library>.d.ts` (which references its `ns!` file) per library and `globals.d.ts` referencing them all. The global form's file names reference those aliases: `android!<library>.d.ts` references `global!<library>.d.ts`, and `android.d.ts` references `globals.d.ts`. A project that references the global form's files then gets the modules as well, so it can move to them one file at a time. |
 
 Each build first removes the typings an earlier build wrote, in any form.
 

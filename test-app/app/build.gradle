@@ -80,12 +80,12 @@ if (PASSED_TYPINGS_PATH != null) {
 }
 def shouldGenerateTypings = PASSED_TYPINGS_PATH != null ||
         (project.hasProperty("generateTypings") && Boolean.parseBoolean(project.generateTypings))
-// modules: ns:native modules only. global: the global declarations only. both: the modules, plus
+// modules: ns:native modules only. global: the global declarations only. moduleGlobalCompat: the modules, plus
 // their global aliases and the global form's file names referencing those.
 def TYPINGS_FORMAT = (project.findProperty("typingsFormat") ?: System.getenv("NS_TYPESCRIPT_DECLARATIONS_FORMAT")
-        ?: System.getenv("TNS_TYPESCRIPT_DECLARATIONS_FORMAT") ?: "modules").toString().toLowerCase()
-if (shouldGenerateTypings && !["modules", "global", "both"].contains(TYPINGS_FORMAT)) {
-    throw new GradleException("Unknown typings format '$TYPINGS_FORMAT': use modules, global or both.")
+        ?: System.getenv("TNS_TYPESCRIPT_DECLARATIONS_FORMAT") ?: "modules").toString()
+if (shouldGenerateTypings && !["modules", "global", "moduleglobalcompat"].contains(TYPINGS_FORMAT.toLowerCase())) {
+    throw new GradleException("Unknown typings format '$TYPINGS_FORMAT': use modules, global or moduleGlobalCompat.")
 }
 
 def PACKAGE_JSON = "package.json"

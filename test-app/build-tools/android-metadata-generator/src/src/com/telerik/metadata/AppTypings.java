@@ -20,6 +20,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -37,15 +38,19 @@ final class AppTypings {
          * MODULES, plus their global aliases ({@code global!<library>.d.ts}, globals.d.ts) and GLOBAL's file
          * names referencing those aliases, so a project that references them gets both forms.
          */
-        BOTH;
+        MODULE_GLOBAL_COMPAT;
 
         static Format parse(String value) {
-            for (Format format : values()) {
-                if (format.name().equalsIgnoreCase(value)) {
-                    return format;
-                }
+            switch (value.toLowerCase(Locale.ROOT)) {
+                case "modules":
+                    return MODULES;
+                case "global":
+                    return GLOBAL;
+                case "moduleglobalcompat":
+                    return MODULE_GLOBAL_COMPAT;
+                default:
+                    throw new IllegalArgumentException("Unknown typings format '" + value + "': use modules, global or moduleGlobalCompat.");
             }
-            throw new IllegalArgumentException("Unknown typings format '" + value + "': use modules, global or both.");
         }
     }
 
@@ -97,12 +102,12 @@ final class AppTypings {
         parameters.setOutputDir(outputDir);
         parameters.setPerLibrary(true);
         parameters.setNsNativeModules(format != Format.GLOBAL);
-        parameters.setGlobalAliases(format == Format.BOTH);
+        parameters.setGlobalAliases(format == Format.MODULE_GLOBAL_COMPAT);
         new com.telerik.dts.Generator().start(parameters, inputs, supers, ExposedApi.fromLastBuild());
 
         if (format == Format.GLOBAL) {
             writeEntry(outputDir, libraryFiles(outputDir, LEGACY_PREFIX));
-        } else if (format == Format.BOTH) {
+        } else if (format == Format.MODULE_GLOBAL_COMPAT) {
             writeEntry(outputDir, Collections.singletonList("globals.d.ts"));
             for (String globalFile : libraryFiles(outputDir, GLOBAL_PREFIX)) {
                 String library = globalFile.substring(GLOBAL_PREFIX.length());
