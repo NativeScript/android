@@ -246,13 +246,17 @@ void PrepareHeapSnapshotCallback(const FunctionCallbackInfo<Value>& info) {
                 return;
             }
             if (!timeout->IsUndefined()) {
-                if (!timeout->IsNumber() || !std::isfinite(timeout.As<Number>()->Value()) ||
-                    timeout.As<Number>()->Value() <= 0) {
+                if (!timeout->IsNumber()) {
                     isolate->ThrowException(Exception::TypeError(ArgConverter::ConvertToV8String(
-                            isolate, "prepareHeapSnapshot: timeoutMs must be a positive number")));
+                            isolate, "prepareHeapSnapshot: timeoutMs must be a number")));
                     return;
                 }
                 timeoutMs = timeout.As<Number>()->Value();
+                if (!std::isfinite(timeoutMs) || timeoutMs <= 0) {
+                    isolate->ThrowException(Exception::RangeError(ArgConverter::ConvertToV8String(
+                            isolate, "prepareHeapSnapshot: timeoutMs must be positive and finite")));
+                    return;
+                }
             }
         }
         Local<Object> result;

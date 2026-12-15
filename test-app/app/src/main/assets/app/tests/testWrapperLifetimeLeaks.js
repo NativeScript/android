@@ -276,10 +276,13 @@ describe("Heap snapshot preparation", function () {
         expect(function () {
             runtime.prepareHeapSnapshot(5);
         }).toThrowError(TypeError, /options must be an object/);
-        [0, -1, Infinity, NaN, "1000"].forEach(function (timeoutMs) {
+        expect(function () {
+            runtime.prepareHeapSnapshot({ timeoutMs: "1000" });
+        }).toThrowError(TypeError, /timeoutMs must be a number/);
+        [0, -1, Infinity, NaN].forEach(function (timeoutMs) {
             expect(function () {
                 runtime.prepareHeapSnapshot({ timeoutMs: timeoutMs });
-            }).toThrowError(TypeError, /timeoutMs must be a positive number/);
+            }).toThrowError(RangeError, /timeoutMs must be positive and finite/);
         });
     });
 });
