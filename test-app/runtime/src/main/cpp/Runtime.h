@@ -155,6 +155,13 @@ class Runtime {
 
         static ObjectManager* GetObjectManager(v8::Isolate* isolate);
 
+        /*
+         * Gives every uncaught exception a stack trace, which the runtime's
+         * error reporting relies on. The inspector turns this off when its
+         * last Runtime agent is disabled, so it is turned on again then.
+         */
+        static void CaptureUncaughtExceptionStackTraces(v8::Isolate* isolate);
+
         static void Init(JavaVM* vm, void* reserved);
 
         // The com.tns.AppConfig values initNativeScript passes by name.

@@ -876,6 +876,11 @@ void Runtime::UnwindFailedInit() {
   }
 }
 
+void Runtime::CaptureUncaughtExceptionStackTraces(Isolate* isolate) {
+  isolate->SetCaptureStackTraceForUncaughtExceptions(true, 100,
+                                                     StackTrace::kOverview);
+}
+
 Isolate* Runtime::PrepareV8Runtime(const string& filesPath,
                                    const string& nativeLibDir,
                                    const string& packageName, bool isDebuggable,
@@ -951,8 +956,7 @@ Isolate* Runtime::PrepareV8Runtime(const string& filesPath,
                    ? std::move(setup.loaderConfig)
                    : nativescript::common::platform::LoaderSnapshot());
 
-  isolate->SetCaptureStackTraceForUncaughtExceptions(true, 100,
-                                                     StackTrace::kOverview);
+  CaptureUncaughtExceptionStackTraces(isolate);
 
   nativescript::common::loader::InstallHostCallbacks(isolate);
 
