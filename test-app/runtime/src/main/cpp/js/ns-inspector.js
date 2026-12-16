@@ -621,6 +621,14 @@ function dispatchEnable(connectionId, id, domain, enable, params) {
 
 const router = ObjectFreeze({
   __proto__: null,
+  // A legacy enable succeeded, maybe one this module loaded during. Idempotent.
+  enabled(connectionId, domain) {
+    if (SetPrototypeHas(departed, connectionId)) {
+      return;
+    }
+    SetPrototypeAdd(setFor(recorded, domain), connectionId);
+    activate(domain, connectionId, undefined);
+  },
   // Whether JS answers the command or takes it over; false passes it on.
   dispatch(connectionId, id, domain, command, params, message) {
     try {

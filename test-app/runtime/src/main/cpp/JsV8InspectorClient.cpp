@@ -795,6 +795,13 @@ void JsV8InspectorClient::SettleJsDomainEnable(const std::string& domain, uint64
     it->second.succeeded = it->second.succeeded || succeeded;
     if (it->second.unanswered == 0 && !it->second.succeeded) {
         domainIt->second.erase(it);
+        return;
+    }
+    // Looking the handler up (a getter) or running it, or a nested enable
+    // during a pause in it, may have loaded ns:inspector, whose router then
+    // missed this enable. Telling it again is harmless.
+    if (succeeded && !jsDomainRouter_.IsEmpty() && sessions_->Has(connectionId)) {
+        this->NotifyJsDomainEnabled(isolate_->GetCurrentContext(), connectionId, domain);
     }
 }
 
@@ -1102,10 +1109,11 @@ std::vector<std::pair<std::string, uint64_t>> JsV8InspectorClient::SetJsDomainRo
         }
     }
     rememberedEnables_.clear();
-    // A successful legacy enable returns before it is remembered.
+    // A legacy enable is never remembered; one still unanswered tells the
+    // router once it succeeds.
     for (const auto& entry : jsDomainEnablers_) {
         for (const auto& enabler : entry.second) {
-            if (enabler.second) {
+            if (enabler.second.succeeded) {
                 enabled.emplace(entry.first, enabler.first);
             }
         }
@@ -1344,6 +1352,22 @@ bool JsV8InspectorClient::DispatchToJsDomain(uint64_t connectionId, Local<Contex
         isolate->PerformMicrotaskCheckpoint();
     }
     return answered;
+}
+
+void JsV8InspectorClient::NotifyJsDomainEnabled(Local<Context> context, uint64_t connectionId,
+                                                const std::string& domain) {
+    Isolate* isolate = isolate_;
+    Local<Object> router = jsDomainRouter_.Get(isolate);
+    Local<Value> enabled;
+    if (!router->Get(context, ArgConverter::ConvertToV8String(isolate, "enabled")).ToLocal(&enabled) ||
+            !enabled->IsFunction()) {
+        return;
+    }
+    Local<Value> args[] = {Number::New(isolate, static_cast<double>(connectionId)),
+                           ArgConverter::ConvertToV8String(isolate, domain)};
+    TryCatch tc(isolate);
+    std::ignore = enabled.As<v8::Function>()->Call(context, router, 2, args);
+    LogRouterException(isolate, tc);
 }
 
 void JsV8InspectorClient::NotifyJsDomainsClosed(uint64_t connectionId) {
@@ -1913,13 +1937,14 @@ void JsV8InspectorClient::inspectorSendEventCallback(const FunctionCallbackInfo<
                 return;
             }
             parsed["id"] = it->second.id;
-            uint64_t connectionId = it->second.connectionId;
-            if (!it->second.enableDomain.empty()) {
-                client->SettleJsDomainEnable(it->second.enableDomain, connectionId,
-                                             it->second.enableGeneration, !parsed.contains("error"));
-            }
+            PendingJsReply pending = std::move(it->second);
             client->pendingJsReplies_.erase(it);
-            client->SendToConnection(connectionId, JsonDump(parsed));
+            // Erased first: settling may call into the router's JS.
+            if (!pending.enableDomain.empty()) {
+                client->SettleJsDomainEnable(pending.enableDomain, pending.connectionId,
+                                             pending.enableGeneration, !parsed.contains("error"));
+            }
+            client->SendToConnection(pending.connectionId, JsonDump(parsed));
             return;
         }
     }
