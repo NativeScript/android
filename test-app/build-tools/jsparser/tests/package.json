@@ -10,8 +10,7 @@
   "author": "",
   "license": "ISC",
   "devDependencies": {
-    "jasmine": "3.99.0",
-    "jasmine-reporters": "2.5.2",
-    "jasmine-xml-reporter": "1.2.1"
+    "jasmine": "7.1.0",
+    "jasmine-reporters": "2.5.2"
   }
 }
