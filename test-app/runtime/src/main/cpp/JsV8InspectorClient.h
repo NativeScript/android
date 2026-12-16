@@ -263,8 +263,11 @@ class JsV8InspectorClient : V8InspectorClient {
             std::set<std::string> announced;
         };
         // Both guarded by workerTargetsMutex_, which is taken before
-        // frontendsMutex_ and is never held while writing to a socket. A
-        // frontend has a TargetState exactly while it is connected, so nothing
+        // frontendsMutex_. Worker attach and detach events are sent under it,
+        // so a frontend never sees a worker's detach before its attach; a
+        // frontend that stopped reading can hold it for up to the writer's
+        // stall timeout. A frontend has a TargetState exactly while it is
+        // connected, so nothing
         // reaches a worker on its behalf after the worker was told it
         // disconnected.
         std::map<std::string, WorkerTarget> workerTargets_;

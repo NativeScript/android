@@ -140,8 +140,11 @@ Some commands never reach a JavaScript domain or V8:
 - `Network.loadNetworkResource`, `IO.read` and `IO.close` read the app's
   files, such as source maps.
 - `Tracing.start` and `Tracing.end` record a V8 trace.
-- `Target.*` attaches frontends to workers. A message with a `sessionId` goes
-  to that worker.
+- `Target.setAutoAttach` attaches frontends to workers, and
+  `Target.setDiscoverTargets`, `Target.setRemoteLocations` and
+  `Target.detachFromTarget` are acknowledged.
+
+A message with a `sessionId` goes to that worker's V8 inspector.
 
 `Network.setCacheDisabled` and `Network.clearBrowserCache` are applied by
 the runtime first, then passed to a `Network` domain if the app registered

@@ -180,8 +180,9 @@ void InspectorSessions::DispatchTo(Session* session, const std::string& message)
     // Destroy never runs while this is above zero, so `session` stays valid
     // across the call even if the frontend disconnects inside it.
     session->dispatchDepth++;
+    std::unique_ptr<int, void (*)(int*)> dispatched(&session->dispatchDepth,
+                                                     [](int* depth) { --*depth; });
     session->session->dispatchProtocolMessage(Make8BitStringView(message));
-    session->dispatchDepth--;
 }
 
 void InspectorSessions::Disconnect(uint64_t connectionId) {

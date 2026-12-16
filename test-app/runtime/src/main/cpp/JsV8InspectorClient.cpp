@@ -702,8 +702,18 @@ void JsV8InspectorClient::Enqueue(InspectorQueue::Item item) {
     }
 
     bool interrupting = item.interrupting;
-    messages_.Push(std::move(item));
-    this->ScheduleMessageDrain();
+    bool waitDrains;
+    {
+        // The debug-brk wait drains the queue itself. A drain posted meanwhile
+        // would stay queued until the looper runs, and a queued entry no pump
+        // can take turns the boot pumps' waits into 10 ms sleeps.
+        std::lock_guard<std::mutex> lock(debuggerWaitMutex_);
+        waitDrains = debuggerWait_.waiting;
+        messages_.Push(std::move(item));
+    }
+    if (!waitDrains) {
+        this->ScheduleMessageDrain();
+    }
 
     // Whichever comes first dispatches it: the drain, or JS that keeps the
     // runtime's thread too busy to drain. The main isolate lives as long as
@@ -759,11 +769,6 @@ void JsV8InspectorClient::DrainQueued() {
             break;
         }
         v8::Locker locker(isolate_);
-        // The Locker may have been lost to a thread that paused and then let
-        // go of it, e.g. in a native call evaluated while paused.
-        if (runningPauseLoop_) {
-            break;
-        }
         sessions_->DestroyClosed();
         if (!messages_.Take(item)) {
             break;
@@ -1369,6 +1374,8 @@ void JsV8InspectorClient::waitForDebugger(bool shouldBreak) {
         this->DrainQueued();
         messages_.Wait(std::chrono::milliseconds(50));
     }
+    // What arrived while the wait was on scheduled no drain.
+    this->DrainQueued();
 
     bool pauseBeforeApp;
     {
