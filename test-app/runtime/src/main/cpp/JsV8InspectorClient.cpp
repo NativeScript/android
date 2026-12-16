@@ -919,11 +919,13 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId, const s
         size_t dot = method.find('.');
         std::string domain = method.substr(0, dot);
         std::string command = dot == std::string::npos ? std::string() : method.substr(dot + 1);
+        // The legacy dispatcher no longer hears from this frontend, whoever
+        // answers. Before the router runs: a listener may pause, and an enable
+        // the frontend sends meanwhile must stand.
+        if (command == "disable") {
+            jsDomainEnablers_[domain].erase(connectionId);
+        }
         if (this->DispatchToJsDomain(connectionId, context, arg.As<Object>(), domain, command, message)) {
-            // The legacy dispatcher no longer hears from this frontend.
-            if (command == "disable") {
-                jsDomainEnablers_[domain].erase(connectionId);
-            }
             return;
         }
         // A handler may have paused, and the frontend left meanwhile.

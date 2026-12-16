@@ -762,9 +762,15 @@ function on(event, domainOrListener, listener) {
   const entry = { listener, active: true };
   const result = addEntry(listFor(event === "enable" ? enableListeners : disableListeners, domain), entry);
   if (event === "enable") {
+    // Taken before the first call: a client whose transition moves on
+    // meanwhile was told by the activation that moved it.
     const ids = setValues(setFor(active, domain));
+    const marks = [];
     for (let i = 0; i < ids.length; i++) {
-      fire([entry], () => isActive(domain, ids[i]), sessionFor(ids[i]), undefined);
+      ArrayPrototypePush(marks, transitionOf(domain, ids[i]));
+    }
+    for (let i = 0; i < ids.length; i++) {
+      fire([entry], () => transitionOf(domain, ids[i]) === marks[i], sessionFor(ids[i]), undefined);
     }
   }
   return result;
