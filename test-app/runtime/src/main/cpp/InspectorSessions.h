@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "v8-inspector.h"
@@ -79,7 +80,8 @@ class InspectorSessions {
         static void OnCallCompleted(v8::Isolate* isolate);
         static void OnMicrotasksCompleted(v8::Isolate* isolate, void* data);
         void FinishStep();
-        void TrackPause(uint64_t connectionId, Session* session, const std::string& method);
+        void TrackPause(uint64_t connectionId, Session* session, const std::string& method,
+                        const std::string& message);
 
         void DispatchTo(Session* session, const std::string& message);
         void Destroy(uint64_t connectionId);

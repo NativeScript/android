@@ -5,6 +5,7 @@
 
 #include "Runtime.h"
 #include "RuntimeState.h"
+#include "third_party/json.hpp"
 
 using namespace v8;
 using namespace v8_inspector;
@@ -111,27 +112,61 @@ void InspectorSessions::FinishStep() {
     }
 }
 
-void InspectorSessions::TrackPause(uint64_t connectionId, Session* session, const std::string& method) {
+void InspectorSessions::TrackPause(uint64_t connectionId, Session* session, const std::string& method,
+                                   const std::string& message) {
+    // V8 rejects a command without an integer id and changes nothing for it.
+    // Parsed only for the commands tracked here, which are rare.
+    std::optional<nlohmann::json> parsed;
+    auto accepted = [&]() -> const nlohmann::json* {
+        if (!parsed) {
+            parsed = nlohmann::json::parse(message, nullptr, false);
+        }
+        const nlohmann::json& m = *parsed;
+        return m.is_object() && m.contains("id") && m["id"].is_number_integer() ? &m : nullptr;
+    };
+    auto boolParam = [](const nlohmann::json& m, const char* name) -> std::optional<bool> {
+        if (m.contains("params") && m["params"].is_object() && m["params"].contains(name) &&
+                m["params"][name].is_boolean()) {
+            return m["params"][name].get<bool>();
+        }
+        return std::nullopt;
+    };
+
     if (method == "Runtime.enable") {
-        session->runtimeEnabled = true;
+        if (accepted()) {
+            session->runtimeEnabled = true;
+        }
     } else if (method == "Debugger.enable") {
-        session->debuggerEnabled = true;
+        if (accepted()) {
+            session->debuggerEnabled = true;
+        }
     } else if (method == "Debugger.disable") {
-        session->debuggerEnabled = false;
-        session->pausePending = false;
-    } else if (method == "Debugger.setSkipAllPauses" || method == "Debugger.setBreakpointsActive") {
-        // Either can cancel the pause.
-        session->pausePending = false;
+        if (accepted()) {
+            session->debuggerEnabled = false;
+            session->pausePending = false;
+        }
+    } else if (method == "Debugger.setSkipAllPauses") {
+        const nlohmann::json* m = accepted();
+        if (m != nullptr && boolParam(*m, "skip") == true) {
+            session->pausePending = false;
+        }
+    } else if (method == "Debugger.setBreakpointsActive") {
+        const nlohmann::json* m = accepted();
+        if (m != nullptr && boolParam(*m, "active") == false) {
+            session->pausePending = false;
+        }
     } else if (method == "Debugger.pause") {
-        session->pausePending = session->debuggerEnabled && !paused_;
+        if (accepted()) {
+            session->pausePending = session->debuggerEnabled && !paused_;
+        }
     } else if (paused_ && (method == "Debugger.stepInto" || method == "Debugger.stepOver" ||
-                           method == "Debugger.stepOut")) {
+                           method == "Debugger.stepOut") && accepted()) {
         stepping_ = true;
         // Like V8, whose step over or into a return pauses in the next
         // function called.
         stepper_ = method == "Debugger.stepOut" ? 0 : connectionId;
     } else if (paused_ && (method == "Debugger.resume" || method == "Debugger.continueToLocation" ||
-                           method == "Debugger.restartFrame")) {
+                           method == "Debugger.restartFrame") && accepted()) {
         // The pause goes on after a step only if V8 rejected it.
         stepping_ = false;
         stepper_ = 0;
@@ -162,7 +197,7 @@ void InspectorSessions::Dispatch(uint64_t connectionId, const std::string& metho
 
     Session* session = it->second.get();
     // Before the dispatch, which can pause.
-    this->TrackPause(connectionId, session, method);
+    this->TrackPause(connectionId, session, method, message);
     this->DispatchTo(session, message);
     if (method == "Runtime.disable" && session->runtimeEnabled) {
         session->runtimeEnabled = false;

@@ -384,7 +384,9 @@ void JsV8InspectorClient::onFrontendConnected(uint64_t connectionId, jobject soc
     {
         std::lock_guard<std::mutex> lock(debuggerWaitMutex_);
         debuggerWait_.connected.insert(connectionId);
-        if (debuggerWait_.waiting) {
+        // Past the deadline the wait only lets earlier frontends finish.
+        if (debuggerWait_.waiting && !debuggerWait_.deadlinePassed &&
+                Clock::now() < debuggerWait_.deadline) {
             this->HoldForDebuggerLocked(connectionId);
         }
     }
