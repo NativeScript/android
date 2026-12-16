@@ -916,7 +916,7 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId, const s
         int64_t handlerId = 0;
         if (hasHandler) {
             handlerId = ++lastJsRequestId_;
-            pendingJsReplies_[handlerId] = {connectionId, requestId};
+            pendingJsReplies_[handlerId] = {connectionId, requestId, enabling ? domain : std::string()};
             argObject->Set(context, tns::ArgConverter::ConvertToV8String(isolate, "id"),
                            v8::Number::New(isolate, static_cast<double>(handlerId)))
                     .Check();
@@ -1534,6 +1534,9 @@ void JsV8InspectorClient::inspectorSendEventCallback(const FunctionCallbackInfo<
             }
             parsed["id"] = it->second.id;
             uint64_t connectionId = it->second.connectionId;
+            if (parsed.contains("error") && !it->second.enabledDomain.empty()) {
+                client->jsDomainEnablers_[it->second.enabledDomain].erase(connectionId);
+            }
             client->pendingJsReplies_.erase(it);
             client->SendToConnection(connectionId, JsonDump(parsed));
             return;

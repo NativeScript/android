@@ -224,6 +224,9 @@ class JsV8InspectorClient : V8InspectorClient {
         struct PendingJsReply {
             uint64_t connectionId;
             nlohmann::json id;
+            // The domain this reply's enable made the frontend an owner of; a
+            // deferred error reply takes that back.
+            std::string enabledDomain;
         };
         std::map<int64_t, PendingJsReply> pendingJsReplies_;
         int64_t lastJsRequestId_ = 0;
