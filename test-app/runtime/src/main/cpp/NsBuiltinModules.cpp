@@ -10,6 +10,7 @@
 #include "BuiltinLoader.h"
 #include "CallbackHandlers.h"
 #include "HttpLoader.h"
+#include "InspectorModule.h"
 #include "Interop.h"
 #ifdef APPLICATION_IN_DEBUG
 #include "LeakProbe.h"
@@ -73,6 +74,7 @@ struct Registration {
  * standard module never carries compatibility code.
  */
 constexpr Registration kRegistry[] = {
+        {"ns:inspector", BuiltinId::kNsInspector, NsInspectorBinding},
         {"ns:interop", BuiltinId::kNsInterop, NsInteropBinding},
         {"ns:interop/android", BuiltinId::kNsInteropAndroid, NsInteropAndroidBinding},
         {"ns:module", BuiltinId::kNsModule, NsModuleBinding},

@@ -182,7 +182,7 @@ void WorkerInspectorClient::HandleIncoming(const InspectorQueue::Item& item) {
     sessions_->Connect(inspector_.get(), item.connectionId);
     sessions_->Dispatch(item.connectionId, item.method, item.message);
 
-    // Not while paused; see JsV8InspectorClient::DispatchFrontendMessage.
+    // Not while paused; see JsV8InspectorClient::DispatchPastJsDomains.
     if (runningPauseLoop_) {
         return;
     }

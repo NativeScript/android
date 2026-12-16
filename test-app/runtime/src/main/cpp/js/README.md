@@ -82,6 +82,11 @@ module.exports = somethingTheCallSiteNeeds;
 - `ns-native.js` is `ns:native` (`namespace`/`resolve`/`tryResolve`). The
   `ns:native/<platform>/<package>` namespace modules it reads are no files of
   their own: `NativeNamespaces.cpp` serves that whole specifier family.
+- `ns-inspector.js` is `ns:inspector`, inspector protocol domains served
+  from JavaScript. Its natives (`InspectorModule.cpp`) exist in every build;
+  where no frontend can attach (release builds, workers, apps that are not
+  debuggable) `binding.available` is false and the natives that need the
+  inspector are stubs.
 - Destructure `binding` and `primordials` once, at the top of the file, so the
   file's dependencies are visible and greppable.
 

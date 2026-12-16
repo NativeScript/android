@@ -117,6 +117,7 @@ set(RUNTIME_BUILTIN_JS
         ${RUNTIME_BUILTIN_JS_DIR}/node-url.js
         ${RUNTIME_BUILTIN_JS_DIR}/node-util.js
         ${RUNTIME_BUILTIN_JS_DIR}/node-worker-threads.js
+        ${RUNTIME_BUILTIN_JS_DIR}/ns-inspector.js
         ${RUNTIME_BUILTIN_JS_DIR}/ns-interop-android.js
         ${RUNTIME_BUILTIN_JS_DIR}/ns-interop.js
         ${RUNTIME_BUILTIN_JS_DIR}/ns-module.js
@@ -248,6 +249,7 @@ add_library(
         src/main/cpp/FrameCallbacks.cpp
         src/main/cpp/FieldAccessor.cpp
         src/main/cpp/File.cpp
+        src/main/cpp/InspectorModule.cpp
         src/main/cpp/Interop.cpp
         src/main/cpp/IsolateTracked.cpp
         src/main/cpp/JEnv.cpp

@@ -55,6 +55,9 @@ class InspectorSessions {
 
         bool Has(uint64_t connectionId) const;
 
+        // The frontend's session, or null once it is gone or closing.
+        v8_inspector::V8InspectorSession* Find(uint64_t connectionId) const;
+
     private:
         class Channel;
         struct Session {

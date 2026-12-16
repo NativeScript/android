@@ -9,6 +9,7 @@
 // captured Array.prototype.slice directly instead of a property of whatever
 // `list.slice` resolves to at call time.
 
+const FunctionPrototypeApply = Function.prototype.apply;
 const FunctionPrototypeCall = Function.prototype.call;
 const FunctionPrototypeBind = Function.prototype.bind;
 
@@ -42,6 +43,7 @@ const intrinsics = {
   WeakSet,
 
   // Well-known symbols.
+  SymbolDispose: Symbol.dispose,
   SymbolFor: Symbol.for,
   SymbolIterator: Symbol.iterator,
   SymbolKeyFor: Symbol.keyFor,
@@ -87,6 +89,7 @@ const intrinsics = {
   DatePrototypeToJSON: uncurryThis(Date.prototype.toJSON),
   FinalizationRegistryPrototypeRegister: uncurryThis(FinalizationRegistry.prototype.register),
   FinalizationRegistryPrototypeUnregister: uncurryThis(FinalizationRegistry.prototype.unregister),
+  FunctionPrototypeApply: uncurryThis(FunctionPrototypeApply),
   FunctionPrototypeCall: uncurryThis(FunctionPrototypeCall),
   FunctionPrototypeToString: uncurryThis(Function.prototype.toString),
   MapPrototypeDelete: uncurryThis(Map.prototype.delete),

@@ -318,6 +318,11 @@ bool InspectorSessions::Has(uint64_t connectionId) const {
     return it != sessions_.end() && !it->second->closing;
 }
 
+V8InspectorSession* InspectorSessions::Find(uint64_t connectionId) const {
+    auto it = sessions_.find(connectionId);
+    return it != sessions_.end() && !it->second->closing ? it->second->session.get() : nullptr;
+}
+
 void InspectorSessions::Destroy(uint64_t connectionId) {
     auto node = sessions_.extract(connectionId);
     if (node.empty()) {

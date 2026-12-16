@@ -9,6 +9,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 #include <src/inspector/v8-console-message.h>
 #include "v8.h"
@@ -80,6 +81,31 @@ class JsV8InspectorClient : V8InspectorClient {
 
         void registerModules();
 
+        // For ns:inspector (InspectorModule.cpp). All need the isolate's
+        // Locker.
+        // The client debugging `isolate`, which only the main isolate has,
+        // once init() has created the inspector.
+        static JsV8InspectorClient* ForIsolate(v8::Isolate* isolate);
+        // Receives every command V8 does not implement, and the departures of
+        // frontends: dispatch(connectionId, id, domain, command, params,
+        // message) returns whether JS answers the command; closed(connectionId).
+        // Returns the frontends that enabled a domain before, which the router
+        // keeps from then.
+        std::vector<std::pair<std::string, uint64_t>> SetJsDomainRouter(v8::Local<v8::Object> router);
+        // Continues a command the router passed on after it returned: to a
+        // __registerDomainDispatcher handler, the runtime's own answer, or V8.
+        void PassOnFromJsDomain(uint64_t connectionId, const std::string& message);
+        std::vector<uint64_t> Connections();
+        // Null once the frontend is gone or leaving.
+        V8InspectorSession* SessionFor(uint64_t connectionId);
+        V8Inspector* Inspector() { return inspector_.get(); }
+        // Instances of `prototype` (it on their prototype chain, or on their
+        // target's for a Proxy) are mirrored with `subtype`, described by
+        // `describe(instance)` when it returns a string.
+        uint64_t AddSubtype(v8::Local<v8::Object> prototype, const std::string& subtype,
+                            v8::Local<v8::Value> describe);
+        void RemoveSubtype(uint64_t id);
+
         static void consoleLogCallback(v8::Isolate* isolate, ConsoleAPIType method, const std::vector<v8::Local<v8::Value>>& args);
         static void inspectorSendEventCallback(const v8::FunctionCallbackInfo<v8::Value>& args);
         static void registerDomainDispatcherCallback(const v8::FunctionCallbackInfo<v8::Value>& args);
@@ -106,6 +132,16 @@ class JsV8InspectorClient : V8InspectorClient {
         void HandleQueued(const InspectorQueue::Item& item);
         void DispatchInterrupting();
         void DispatchFrontendMessage(uint64_t connectionId, const std::string& message);
+        // Whether the JS domain router answers the command.
+        bool DispatchToJsDomain(uint64_t connectionId, v8::Local<v8::Context> context,
+                                v8::Local<v8::Object> message, const std::string& domain,
+                                const std::string& command, const std::string& raw);
+        // Everything after the router: __registerDomainDispatcher handlers, the
+        // runtime's own answers, and V8.
+        void DispatchPastJsDomains(uint64_t connectionId, const std::string& message,
+                                   const nlohmann::json& jsonMessage, v8::Local<v8::Value> arg,
+                                   v8::Local<v8::Context> context, bool checkpoint);
+        void NotifyJsDomainsClosed(uint64_t connectionId);
         void SendToAll(const std::string& message);
 
         void StartDebuggerWait();
@@ -240,6 +276,35 @@ class JsV8InspectorClient : V8InspectorClient {
         };
         std::map<int64_t, PendingJsReply> pendingJsReplies_;
         int64_t lastJsRequestId_ = 0;
+
+        // ns:inspector state; needs the isolate's Locker.
+        v8::Global<v8::Object> jsDomainRouter_;
+        // Until the router is attached: frontends that sent <Domain>.enable
+        // for a domain V8 does not implement.
+        std::map<std::string, std::set<uint64_t>> rememberedEnables_;
+
+        struct Subtype {
+            uint64_t id;
+            v8::Global<v8::Object> prototype;
+            std::string name;
+            v8::Global<v8::Function> describe;
+        };
+        // Newest last; the newest registration wins among those on the same
+        // prototype. Needs the isolate's Locker.
+        std::vector<Subtype> subtypes_;
+        uint64_t lastSubtypeId_ = 0;
+        // Set while a describe function runs: a value it logs is described by
+        // its constructor's name instead of calling describe again.
+        bool describing_ = false;
+        // The registration `value` belongs to, or null. `instance` receives
+        // the object it was matched on: the target of a Proxy. Runs no JS.
+        const Subtype* MatchSubtype(v8::Local<v8::Value> value, v8::Local<v8::Object>* instance);
+        // V8 calls valueSubtype for every object it mirrors, preview
+        // properties included, so it runs no JS; only the description calls
+        // `describe`. V8 drops a subtype that has no description.
+        std::unique_ptr<StringBuffer> valueSubtype(v8::Local<v8::Value> value) override;
+        std::unique_ptr<StringBuffer> descriptionForValueSubtype(v8::Local<v8::Context> context,
+                                                                 v8::Local<v8::Value> value) override;
 
         // The process-global trace controller serves one frontend at a time.
         std::unique_ptr<tns::inspector::TracingAgentImpl> tracing_agent_;
