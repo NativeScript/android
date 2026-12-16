@@ -3,6 +3,8 @@
 #include <src/debug/debug-interface.h>
 #include <src/inspector/string-util.h>
 
+#include <limits>
+
 #include "Runtime.h"
 #include "RuntimeState.h"
 #include "third_party/json.hpp"
@@ -28,6 +30,35 @@ InspectorSessions* SessionsFor(Isolate* isolate) {
 }
 
 constexpr const char* kDisableDebugger = "{\"id\":0,\"method\":\"Debugger.disable\"}";
+
+// The envelope V8 dispatches; it answers any other message with an error and
+// changes nothing. An id is any number with an int32 value, so 5.0 counts.
+bool IsDispatchedEnvelope(const nlohmann::json& m) {
+    if (!m.is_object()) {
+        return false;
+    }
+    for (const auto& item : m.items()) {
+        const std::string& key = item.key();
+        const nlohmann::json& value = item.value();
+        bool valid = key == "id" || (key == "method" && value.is_string()) ||
+                     (key == "params" && (value.is_object() || value.is_null())) ||
+                     (key == "sessionId" && value.is_string());
+        if (!valid) {
+            return false;
+        }
+    }
+    auto id = m.find("id");
+    if (id == m.end() || !id->is_number()) {
+        return false;
+    }
+    double value = id->get<double>();
+    return value >= std::numeric_limits<int32_t>::min() &&
+           value <= std::numeric_limits<int32_t>::max() && static_cast<int32_t>(value) == value;
+}
+
+bool IsDispatched(const std::string& message) {
+    return IsDispatchedEnvelope(nlohmann::json::parse(message, nullptr, false));
+}
 }  // namespace
 
 class InspectorSessions::Channel final : public V8Inspector::Channel {
@@ -114,15 +145,13 @@ void InspectorSessions::FinishStep() {
 
 void InspectorSessions::TrackPause(uint64_t connectionId, Session* session, const std::string& method,
                                    const std::string& message) {
-    // V8 rejects a command without an integer id and changes nothing for it.
     // Parsed only for the commands tracked here, which are rare.
     std::optional<nlohmann::json> parsed;
     auto accepted = [&]() -> const nlohmann::json* {
         if (!parsed) {
             parsed = nlohmann::json::parse(message, nullptr, false);
         }
-        const nlohmann::json& m = *parsed;
-        return m.is_object() && m.contains("id") && m["id"].is_number_integer() ? &m : nullptr;
+        return IsDispatchedEnvelope(*parsed) ? &*parsed : nullptr;
     };
     auto boolParam = [](const nlohmann::json& m, const char* name) -> std::optional<bool> {
         if (m.contains("params") && m["params"].is_object() && m["params"].contains(name) &&
@@ -199,7 +228,7 @@ void InspectorSessions::Dispatch(uint64_t connectionId, const std::string& metho
     // Before the dispatch, which can pause.
     this->TrackPause(connectionId, session, method, message);
     this->DispatchTo(session, message);
-    if (method == "Runtime.disable" && session->runtimeEnabled) {
+    if (method == "Runtime.disable" && session->runtimeEnabled && IsDispatched(message)) {
         session->runtimeEnabled = false;
         this->RestoreStackCaptureIfUnused();
     }
