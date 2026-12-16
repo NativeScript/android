@@ -31,17 +31,27 @@ InspectorSessions* SessionsFor(Isolate* isolate) {
 
 constexpr const char* kDisableDebugger = "{\"id\":0,\"method\":\"Debugger.disable\"}";
 
+// Of the commands tracked here, those js_protocol.pdl gives no parameters. V8
+// never reads their params, so it runs them even with array params.
+bool TakesNoParams(const nlohmann::json& method) {
+    return method == "Runtime.enable" || method == "Runtime.disable" || method == "Debugger.disable" ||
+           method == "Debugger.pause" || method == "Debugger.stepOut";
+}
+
 // The envelope V8 dispatches; it answers any other message with an error and
 // changes nothing. An id is any number with an int32 value, so 5.0 counts.
 bool IsDispatchedEnvelope(const nlohmann::json& m) {
     if (!m.is_object()) {
         return false;
     }
+    auto method = m.find("method");
+    bool paramsMayBeArray = method != m.end() && TakesNoParams(*method);
     for (const auto& item : m.items()) {
         const std::string& key = item.key();
         const nlohmann::json& value = item.value();
         bool valid = key == "id" || (key == "method" && value.is_string()) ||
-                     (key == "params" && (value.is_object() || value.is_null())) ||
+                     (key == "params" && (value.is_object() || value.is_null() ||
+                                          (value.is_array() && paramsMayBeArray))) ||
                      (key == "sessionId" && value.is_string());
         if (!valid) {
             return false;
