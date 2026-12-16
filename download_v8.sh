@@ -103,7 +103,8 @@ remove_legacy_install() {
 remove_legacy_install
 
 headers_installed() {
-    [ -f "$DEST/include/v8.h" ] && [ -d "$DEST/v8_inspector/src" ]
+    [ -f "$DEST/include/v8.h" ] && [ -d "$DEST/v8_inspector/src" ] \
+        && [ -f "$DEST/v8_inspector/third_party/inspector_protocol/crdtp/json.h" ]
 }
 
 MISSING_ABIS=()

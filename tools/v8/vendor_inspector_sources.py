@@ -23,6 +23,7 @@ ROOTS = [
     "src/inspector/v8-console-message.h",
     "src/inspector/v8-inspector-session-impl.h",
     "src/inspector/string-util.h",
+    "third_party/inspector_protocol/crdtp/json.h",
 ]
 
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
