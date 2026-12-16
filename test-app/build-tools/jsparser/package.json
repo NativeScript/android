@@ -12,7 +12,7 @@
   "license": "ISC",
   "dependencies": {
     "@babel/parser": "~7.29.19",
-    "@babel/plugin-proposal-decorators": "~7.28.0",
+    "@babel/plugin-proposal-decorators": "~7.29.17",
     "@babel/traverse": "~7.29.18",
     "@babel/types": "~7.28.4",
     "split": "1.0.1"
