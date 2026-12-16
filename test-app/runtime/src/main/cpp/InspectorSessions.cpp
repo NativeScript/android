@@ -174,7 +174,7 @@ void InspectorSessions::TrackPause(uint64_t connectionId, Session* session, cons
 }
 
 void InspectorSessions::Connect(V8Inspector* inspector, uint64_t connectionId) {
-    if (sessions_.count(connectionId) != 0) {
+    if (sessions_.count(connectionId) != 0 || departed_.count(connectionId) != 0) {
         return;
     }
 
@@ -221,6 +221,7 @@ void InspectorSessions::DispatchTo(Session* session, const std::string& message)
 }
 
 void InspectorSessions::Disconnect(uint64_t connectionId) {
+    departed_.insert(connectionId);
     auto it = sessions_.find(connectionId);
     if (it == sessions_.end()) {
         return;

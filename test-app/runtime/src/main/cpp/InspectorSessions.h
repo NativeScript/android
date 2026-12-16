@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 
 #include "v8-inspector.h"
@@ -94,6 +95,9 @@ class InspectorSessions {
         Output output_;
         bool callbacksAdded_ = false;
         std::map<uint64_t, std::unique_ptr<Session>> sessions_;
+        // Connection ids are never reused, so work for a frontend that runs
+        // after its disconnect, in whatever order, must not open a session.
+        std::set<uint64_t> departed_;
         bool paused_ = false;
         // A step was requested and nothing has paused since.
         bool stepping_ = false;
