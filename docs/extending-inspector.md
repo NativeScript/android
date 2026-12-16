@@ -110,6 +110,10 @@ replies reach the right frontend even when two use the same id. The runtime
 puts the frontend's id back before sending the reply. A reply to a frontend
 that left, or to a command already answered, is dropped.
 
+`Network.setCacheDisabled` and `Network.clearBrowserCache` cannot be
+answered later: when the method returns `false`, the runtime answers them
+with `{}` at once, and the later reply is dropped.
+
 Commands also run while the app is paused, but promise callbacks do not:
 they run only after the resume. A command that must work at a breakpoint
 answers synchronously.

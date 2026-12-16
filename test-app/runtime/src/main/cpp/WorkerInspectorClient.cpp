@@ -212,6 +212,9 @@ void WorkerInspectorClient::runMessageLoopOnPause(int contextGroupId) {
         // isolate whose runtime is already gone.
         auto eventLoop = tns::NativeScriptPlatform::Instance()->LookupEventLoop(isolate_);
         if (eventLoop != nullptr) {
+            // A task's microtask checkpoint would run promise callbacks
+            // while paused.
+            v8::Isolate::SuppressMicrotaskExecutionScope noMicrotasks(isolate_);
             eventLoop->RunNestableV8Tasks();
         }
         if (shouldWait && !pauseTerminated_ && !dying_) {
