@@ -48,8 +48,9 @@ waits before running any app code. Frontends connected during the wait are
 waited for until each sends `Runtime.runIfWaitingForDebugger`, or leaves.
 One that never sends it is waited for 3 seconds. The app then pauses in a
 script named `nativescript-debug-brk.js`, before the first line of the app,
-so breakpoints can still be set. If no frontend is ready within 30 seconds,
-the app continues without pausing.
+so breakpoints can still be set. After 30 seconds, the app stops waiting for
+frontends to connect: one that connected in time still gets its wait and the
+pause, and with none, the app continues without pausing.
 
 The wait blocks the app's startup, so Android may report the app as not
 responding before the 30 seconds are up.
