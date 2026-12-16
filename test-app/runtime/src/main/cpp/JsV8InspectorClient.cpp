@@ -916,7 +916,18 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId, const s
         int64_t handlerId = 0;
         if (hasHandler) {
             handlerId = ++lastJsRequestId_;
-            pendingJsReplies_[handlerId] = {connectionId, requestId, enabling ? domain : std::string()};
+            // Only the latest enable's outcome decides; an earlier one still
+            // unanswered hands its claim on.
+            bool claims = enabling;
+            if (command == "enable") {
+                for (auto& pending : pendingJsReplies_) {
+                    if (pending.second.connectionId == connectionId && pending.second.enabledDomain == domain) {
+                        pending.second.enabledDomain.clear();
+                        claims = true;
+                    }
+                }
+            }
+            pendingJsReplies_[handlerId] = {connectionId, requestId, claims ? domain : std::string()};
             argObject->Set(context, tns::ArgConverter::ConvertToV8String(isolate, "id"),
                            v8::Number::New(isolate, static_cast<double>(handlerId)))
                     .Check();
