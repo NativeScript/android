@@ -967,7 +967,14 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId, const s
             }
             return;
         }
-        pendingJsReplies_.erase(handlerId);
+        // A failed enable that holds the claim takes the ownership back.
+        auto failed = pendingJsReplies_.find(handlerId);
+        if (failed != pendingJsReplies_.end()) {
+            if (!failed->second.enabledDomain.empty()) {
+                jsDomainEnablers_[failed->second.enabledDomain].erase(connectionId);
+            }
+            pendingJsReplies_.erase(failed);
+        }
 
         // The handler owns the command, so V8, which does not know the domain,
         // must not answer it instead.
