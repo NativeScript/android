@@ -781,21 +781,21 @@ void JsV8InspectorClient::DrainQueued() {
     }
 }
 
-void JsV8InspectorClient::SettleJsDomainEnable(const std::string& domain, uint64_t connectionId,
+bool JsV8InspectorClient::SettleJsDomainEnable(const std::string& domain, uint64_t connectionId,
                                                uint64_t generation, bool succeeded) {
     auto domainIt = jsDomainEnablers_.find(domain);
     if (domainIt == jsDomainEnablers_.end()) {
-        return;
+        return false;
     }
     auto it = domainIt->second.find(connectionId);
     if (it == domainIt->second.end() || it->second.generation != generation) {
-        return;
+        return false;
     }
     it->second.unanswered--;
     it->second.succeeded = it->second.succeeded || succeeded;
     if (it->second.unanswered == 0 && !it->second.succeeded) {
         domainIt->second.erase(it);
-        return;
+        return true;
     }
     // Looking the handler up (a getter) or running it, or a nested enable
     // during a pause in it, may have loaded ns:inspector, whose router then
@@ -803,6 +803,7 @@ void JsV8InspectorClient::SettleJsDomainEnable(const std::string& domain, uint64
     if (succeeded && !jsDomainRouter_.IsEmpty() && sessions_->Has(connectionId)) {
         this->NotifyJsDomainEnabled(isolate_->GetCurrentContext(), connectionId, domain);
     }
+    return true;
 }
 
 void JsV8InspectorClient::HandleQueued(const InspectorQueue::Item& item) {
@@ -976,6 +977,9 @@ void JsV8InspectorClient::DispatchPastJsDomains(uint64_t connectionId, const std
     std::string domain = method.substr(0, dot);
     std::string command = dot == std::string::npos ? std::string() : method.substr(dot + 1);
 
+    // An enable a disable sent meanwhile overtook, which must leave no trace.
+    bool overtaken = false;
+
     // Pass incoming message to a registered domain handler if any
     if (arg->IsObject()) {
         // Counted before the handler is looked up: the lookup may run a getter
@@ -983,10 +987,14 @@ void JsV8InspectorClient::DispatchPastJsDomains(uint64_t connectionId, const std
         // meanwhile must win over this enable.
         bool jsDomain = !V8InspectorSession::canDispatchMethod(stringToStringView(method));
         bool counting = command == "enable" && jsDomain;
-        // Forgotten before any handler code runs: it may load ns:inspector,
-        // which must not take this frontend's enable over.
-        bool forgotten = command == "disable" && jsDomain &&
-                         rememberedEnables_[domain].erase(connectionId) != 0;
+        // A disable forgets the frontend's enables before any handler code
+        // runs: that code may load ns:inspector, which takes over whatever
+        // enables it finds.
+        bool forgotten = false;
+        if (command == "disable" && jsDomain) {
+            forgotten = rememberedEnables_[domain].erase(connectionId) != 0;
+            jsDomainEnablers_[domain].erase(connectionId);
+        }
         uint64_t generation = 0;
         if (counting) {
             auto& enablers = jsDomainEnablers_[domain];
@@ -1005,13 +1013,11 @@ void JsV8InspectorClient::DispatchPastJsDomains(uint64_t connectionId, const std
         bool hasHandler = !domainMethodFunc.IsEmpty() && domainMethodFunc->IsFunction();
         bool enabling = counting && hasHandler;
         if (counting && !hasHandler) {
-            this->SettleJsDomainEnable(domain, connectionId, generation, false);
+            overtaken = !this->SettleJsDomainEnable(domain, connectionId, generation, false);
         }
 
         if (hasHandler && command == "disable") {
-            auto& enablers = jsDomainEnablers_[domain];
-            enablers.erase(connectionId);
-            if (!enablers.empty()) {
+            if (!jsDomainEnablers_[domain].empty()) {
                 json response = {{"id", requestId}, {"result", json::object()}};
                 this->SendRawToConnection(connectionId, JsonDump(response));
                 return;
@@ -1073,16 +1079,15 @@ void JsV8InspectorClient::DispatchPastJsDomains(uint64_t connectionId, const std
 
     // An enable no legacy handler took: kept for ns:inspector until it loads,
     // and from then recorded by its router, which passed it on unanswered.
-    if ((command == "enable" || command == "disable") &&
+    // A disable forgot it before any handler code ran.
+    if (command == "enable" && !overtaken &&
             !V8InspectorSession::canDispatchMethod(stringToStringView(method))) {
         if (!jsDomainRouter_.IsEmpty()) {
-            if (command == "enable" && sessions_->Has(connectionId)) {
+            if (sessions_->Has(connectionId)) {
                 this->NotifyJsDomainEnabled(context, connectionId, domain);
             }
-        } else if (command == "enable") {
-            rememberedEnables_[domain].insert(connectionId);
         } else {
-            rememberedEnables_[domain].erase(connectionId);
+            rememberedEnables_[domain].insert(connectionId);
         }
     }
 
