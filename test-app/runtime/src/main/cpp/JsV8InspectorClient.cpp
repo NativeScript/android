@@ -892,6 +892,36 @@ v8::Local<v8::Context> JsV8InspectorClient::ensureDefaultContextInGroup(int cont
     return context_.Get(isolate_);
 }
 
+void JsV8InspectorClient::installAdditionalCommandLineAPI(Local<Context> context,
+                                                          Local<Object> commandLineAPI) {
+    InstallConsoleRequire(context, commandLineAPI);
+}
+
+void JsV8InspectorClient::InstallConsoleRequire(Local<Context> context, Local<Object> commandLineAPI) {
+    Isolate* isolate = Isolate::GetCurrent();
+    // Not LoaderConfigFor: it aborts when the loader isn't installed yet, and the console can be
+    // attached before that.
+    const std::shared_ptr<const nativescript::common::LoaderConfig> config =
+            nativescript::common::loader::CaptureLoaderConfig(isolate);
+    if (config == nullptr || nativescript::common::loader::IsClosing(isolate)) {
+        return;
+    }
+    Context::Scope contextScope(context);
+    TryCatch tc(isolate);
+    // V8 calls this from its own frames: nothing may unwind out of it.
+    try {
+        Local<v8::Function> require = nativescript::common::loader::RequireFunctionFor(
+                context, config->appRoot,
+                nativescript::common::loader::ModuleEvaluationOptions::Require(
+                        nativescript::common::loader::ModuleEvaluationPolicy::kSyncStrict));
+        commandLineAPI->CreateDataProperty(context, ArgConverter::ConvertToV8String(isolate, "require"),
+                                           require).FromMaybe(false);
+    } catch (NativeScriptException&) {
+    } catch (nativescript::common::JsError&) {
+    } catch (nativescript::common::Terminated&) {
+    }
+}
+
 void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId, const std::string& message) {
     // The frontend disconnected (or is disconnecting) after sending this.
     if (!sessions_->Has(connectionId)) {

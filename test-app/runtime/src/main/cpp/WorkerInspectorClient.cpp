@@ -236,6 +236,11 @@ double WorkerInspectorClient::currentTimeMS() {
             std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+void WorkerInspectorClient::installAdditionalCommandLineAPI(Local<Context> context,
+                                                            Local<Object> commandLineAPI) {
+    JsV8InspectorClient::InstallConsoleRequire(context, commandLineAPI);
+}
+
 void WorkerInspectorClient::NotifyTerminating() {
     dying_ = true;
     pauseTerminated_ = true;
