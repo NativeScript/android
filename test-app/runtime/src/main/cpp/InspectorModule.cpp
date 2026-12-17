@@ -33,6 +33,18 @@ StringView Make8BitStringView(const std::string& value) {
     return StringView(reinterpret_cast<const uint8_t*>(value.data()), value.size());
 }
 
+// V8 reads an 8-bit StringView as Latin-1, so text that may hold any
+// character goes in as UTF-16.
+std::vector<uint16_t> Utf16Units(Isolate* isolate, Local<Value> value) {
+    std::vector<uint16_t> units;
+    Local<v8::String> text;
+    if (value->ToString(isolate->GetCurrentContext()).ToLocal(&text)) {
+        units.resize(text->Length());
+        text->WriteV2(isolate, 0, text->Length(), units.data());
+    }
+    return units;
+}
+
 void ThrowError(Isolate* isolate, const std::string& message) {
     isolate->ThrowException(Exception::Error(ArgConverter::ConvertToV8String(isolate, message)));
 }
@@ -227,12 +239,12 @@ void WrapObjectCallback(const FunctionCallbackInfo<Value>& info) {
         return;
     }
     Local<Context> context = isolate->GetCurrentContext();
-    std::string group = info.Length() > 2 && info[2]->IsString()
-                        ? ArgConverter::ToString(isolate, info[2])
-                        : std::string();
+    std::vector<uint16_t> group = info.Length() > 2 && info[2]->IsString()
+                                  ? Utf16Units(isolate, info[2])
+                                  : std::vector<uint16_t>();
     bool preview = info.Length() > 3 && info[3]->BooleanValue(isolate);
     std::unique_ptr<protocol::Runtime::API::RemoteObject> remote =
-            session->wrapObject(context, info[1], Make8BitStringView(group), preview);
+            session->wrapObject(context, info[1], StringView(group.data(), group.size()), preview);
     if (remote == nullptr) {
         ThrowError(isolate, "The value cannot be wrapped");
         return;
@@ -283,7 +295,8 @@ void ReleaseObjectGroupCallback(const FunctionCallbackInfo<Value>& info) {
     if (session == nullptr) {
         return;
     }
-    session->releaseObjectGroup(Make8BitStringView(ArgConverter::ToString(isolate, info[1])));
+    std::vector<uint16_t> group = Utf16Units(isolate, info[1]);
+    session->releaseObjectGroup(StringView(group.data(), group.size()));
 }
 
 void AddInspectedObjectCallback(const FunctionCallbackInfo<Value>& info) {

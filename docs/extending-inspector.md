@@ -73,7 +73,7 @@ on("enable", "MyDomain", (session) => {
 handle("MyDomain.getThing", ({ name }, session, next) =>
     things.has(name) ? { thing: things.get(name) } : next());
 
-emit("MyDomain.thingChanged", { name });
+emit("MyDomain.thingChanged", { name: "second" });
 ```
 
 The section below describes the older global, `__registerDomainDispatcher`,
