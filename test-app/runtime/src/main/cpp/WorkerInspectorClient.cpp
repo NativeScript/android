@@ -29,13 +29,16 @@ StringView Make8BitStringView(const std::string& value) {
 }  // namespace
 
 WorkerInspectorClient::WorkerInspectorClient(int workerId, Isolate* isolate, ALooper* workerLooper,
-                                             const std::string& url)
+                                             const std::string& url,
+                                             std::shared_ptr<WorkerInspectorInbox> inbox)
     : workerId_(workerId),
       sessionId_("NS_WORKER_" + std::to_string(workerId)),
       targetId_("ns-worker-" + std::to_string(workerId)),
       url_(url),
       isolate_(isolate),
-      workerLooper_(workerLooper) {
+      workerLooper_(workerLooper),
+      inbox_(std::move(inbox)),
+      incoming_(inbox_->Queue()) {
     // Wakes the worker looper when CDP messages arrive on the socket thread;
     // same mechanism as the worker's message inbox (ConcurrentQueue).
     eventFd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -73,7 +76,7 @@ WorkerInspectorClient::WorkerInspectorClient(int workerId, Isolate* isolate, ALo
 }
 
 WorkerInspectorClient::~WorkerInspectorClient() {
-    dying_ = true;
+    inbox_->Terminate();
 
     if (eventFd_ != -1) {
         // Runs on the worker thread, so unregistering from its own looper is
@@ -106,7 +109,7 @@ void WorkerInspectorClient::PushMessage(uint64_t connectionId, const std::string
     InspectorQueue::Item item = InspectorQueue::Message(connectionId, method, message);
     bool interrupting = item.interrupting;
     this->PushIncoming(std::move(item));
-    if (!interrupting || dying_) {
+    if (!interrupting || this->Dying()) {
         return;
     }
 
@@ -128,7 +131,7 @@ void WorkerInspectorClient::PushDisconnect(uint64_t connectionId) {
 }
 
 void WorkerInspectorClient::PushIncoming(InspectorQueue::Item item) {
-    if (dying_) {
+    if (this->Dying()) {
         return;
     }
     incoming_.Push(std::move(item));
@@ -148,7 +151,7 @@ void WorkerInspectorClient::WakeWorker() {
 
 void WorkerInspectorClient::DrainIncoming() {
     InspectorQueue::Item item;
-    while (!dying_) {
+    while (!this->Dying()) {
         // A pause loop pumps the queue itself, and wakes the drain when it
         // exits.
         if (runningPauseLoop_) {
@@ -192,14 +195,14 @@ void WorkerInspectorClient::HandleIncoming(const InspectorQueue::Item& item) {
 }
 
 void WorkerInspectorClient::runMessageLoopOnPause(int contextGroupId) {
-    if (runningPauseLoop_ || dying_) {
+    if (runningPauseLoop_ || this->Dying()) {
         return;
     }
     runningPauseLoop_ = true;
     pauseTerminated_ = false;
     sessions_->PauseStarted();
 
-    while (!pauseTerminated_ && !dying_) {
+    while (!pauseTerminated_ && !this->Dying()) {
         InspectorQueue::Item item;
         bool shouldWait = !incoming_.Take(item);
         if (!shouldWait) {
@@ -217,7 +220,7 @@ void WorkerInspectorClient::runMessageLoopOnPause(int contextGroupId) {
             v8::Isolate::SuppressMicrotaskExecutionScope noMicrotasks(isolate_);
             eventLoop->RunNestableV8Tasks();
         }
-        if (shouldWait && !pauseTerminated_ && !dying_) {
+        if (shouldWait && !pauseTerminated_ && !this->Dying()) {
             incoming_.Wait();
         }
     }
@@ -239,12 +242,6 @@ double WorkerInspectorClient::currentTimeMS() {
 void WorkerInspectorClient::installAdditionalCommandLineAPI(Local<Context> context,
                                                             Local<Object> commandLineAPI) {
     JsV8InspectorClient::InstallConsoleRequire(context, commandLineAPI);
-}
-
-void WorkerInspectorClient::NotifyTerminating() {
-    dying_ = true;
-    pauseTerminated_ = true;
-    incoming_.Wake();
 }
 
 void WorkerInspectorClient::SendWrapped(uint64_t connectionId, const std::string& message) {

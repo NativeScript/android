@@ -28,6 +28,7 @@ class EventLoop;
 class Runtime;
 #ifdef APPLICATION_IN_DEBUG
 class WorkerInspectorClient;
+class WorkerInspectorInbox;
 #endif
 
 /*
@@ -282,10 +283,12 @@ private:
     // Held across consoleLog, which allocates and runs user JS while it
     // stringifies the arguments; releasing it there would let the worker
     // thread delete the client under a __runOnMainThread caller. Recursive
-    // because that call re-enters on the same thread: a nested console call
-    // from a getter, or a near-heap-limit callback raised by an allocation,
-    // which calls Terminate().
+    // because a console call from a getter re-enters on the same thread.
+    // Terminate() must never take it: a breakpoint hit in that user JS pauses
+    // with it held, until the debugger resumes.
     std::recursive_mutex inspectorMutex_;
+    // Terminate()'s only way into the inspector.
+    const std::shared_ptr<WorkerInspectorInbox> inspectorInbox_;
 #endif
 
     static std::mutex registryMutex_;

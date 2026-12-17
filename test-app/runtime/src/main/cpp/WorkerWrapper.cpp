@@ -195,7 +195,11 @@ WorkerWrapper::WorkerWrapper(Isolate* parentIsolate, int workerId, std::string w
           isDisposed_(false),
           messagesEnabled_(false),
           heapLimitExceeded_(false),
-          javaLooperRef_(nullptr) {
+          javaLooperRef_(nullptr)
+#ifdef APPLICATION_IN_DEBUG
+          , inspectorInbox_(std::make_shared<WorkerInspectorInbox>())
+#endif
+{
     heapLimitMessage_ = "Worker JS heap out of memory";
     if (limits_.maxOldGenerationSizeBytes.has_value()) {
         heapLimitMessage_ += " (maxOldGenerationSizeMb: " +
@@ -267,15 +271,10 @@ void WorkerWrapper::Terminate() {
     }
 
 #ifdef APPLICATION_IN_DEBUG
-    {
-        // A worker paused at a breakpoint sits in the inspector's nested pause
-        // loop, not in Looper.loop() - kick it loose so TerminateExecution and
-        // the looper quit below can take effect.
-        std::lock_guard<std::recursive_mutex> lock(inspectorMutex_);
-        if (inspector_ != nullptr) {
-            inspector_->NotifyTerminating();
-        }
-    }
+    // A worker paused at a breakpoint sits in the inspector's nested pause
+    // loop, not in Looper.loop() - kick it loose so TerminateExecution and
+    // the looper quit below can take effect.
+    inspectorInbox_->Terminate();
 #endif
 
     QuitLooper();
@@ -983,7 +982,8 @@ void WorkerWrapper::CreateInspector(Isolate* isolate) {
     std::string url = nativescript::common::loader::ReportedModuleUrl(
             workerPath_, nativescript::common::loader::LoaderConfigFor(isolate));
 
-    auto* client = new WorkerInspectorClient(workerId_, isolate, ALooper_forThread(), url);
+    auto* client = new WorkerInspectorClient(workerId_, isolate, ALooper_forThread(), url,
+                                             inspectorInbox_);
     {
         std::lock_guard<std::recursive_mutex> lock(inspectorMutex_);
         inspector_ = client;
