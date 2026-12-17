@@ -439,15 +439,23 @@ function listFor(map, key) {
 // Listeners are user code that may throw, or pause, during which the client
 // may leave or change the domain. Each runs from a copy of the list taken
 // before the first one, skips those disposed meanwhile, and stops once
-// `stillTrue` no longer holds.
-function fire(list, stillTrue, ...args) {
+// `stillTrue` no longer holds. With a `connectionId`, the listeners get its
+// session first, exposed only once one of them is about to run.
+function fire(list, stillTrue, connectionId, ...rest) {
   if (list === undefined || list.length === 0) {
     return;
   }
   const entries = ArrayPrototypeSlice(list);
+  let args;
   for (let i = 0; i < entries.length && stillTrue(); i++) {
     if (!entries[i].active) {
       continue;
+    }
+    if (args === undefined) {
+      args = connectionId === undefined ? rest : [exposedSession(connectionId)];
+      for (let j = 0; connectionId !== undefined && j < rest.length; j++) {
+        ArrayPrototypePush(args, rest[j]);
+      }
     }
     try {
       FunctionPrototypeApply(entries[i].listener, undefined, args);
@@ -502,8 +510,7 @@ function activate(domain, connectionId, params) {
   if (list === undefined || list.length === 0) {
     return;
   }
-  fire(list, () => transitionOf(domain, connectionId) === transition,
-    exposedSession(connectionId), params);
+  fire(list, () => transitionOf(domain, connectionId) === transition, connectionId, params);
 }
 
 function deactivate(domain, connectionId) {
@@ -519,10 +526,10 @@ function deactivate(domain, connectionId) {
   if (list === undefined || list.length === 0) {
     return;
   }
-  const session = exposedSession(connectionId);
+  const session = sessionFor(connectionId);
   // Once its close listeners ran, the client is gone for good.
   fire(list, () => transitionOf(domain, connectionId) === transition &&
-    (!session.closed || MapPrototypeGet(sessions, connectionId) === session), session);
+    (!session.closed || MapPrototypeGet(sessions, connectionId) === session), connectionId);
 }
 
 // --- Command chains -------------------------------------------------------
@@ -694,7 +701,7 @@ const router = ObjectFreeze({
     }
     MapPrototypeDelete(sessions, connectionId);
     if (SetPrototypeDelete(exposed, connectionId)) {
-      fire(closeListeners, () => true, session);
+      fire(closeListeners, () => true, undefined, session);
     }
     for (let i = 0; i < domains.length; i++) {
       const counts = MapPrototypeGet(transitions, domains[i]);
@@ -827,7 +834,7 @@ function on(event, domainOrListener, listener) {
     }
     for (let i = 0; i < ids.length; i++) {
       fire([entry], () => transitionOf(domain, ids[i]) === marks[i] && isActive(domain, ids[i]) &&
-        !SetPrototypeHas(departed, ids[i]), exposedSession(ids[i]), undefined);
+        !SetPrototypeHas(departed, ids[i]), ids[i], undefined);
     }
   }
   return result;
