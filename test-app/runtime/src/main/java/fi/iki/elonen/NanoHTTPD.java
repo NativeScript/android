@@ -196,6 +196,20 @@ public abstract class NanoHTTPD {
                 outputStream = this.acceptSocket.getOutputStream();
                 TempFileManager tempFileManager = NanoHTTPD.this.tempFileManagerFactory.create();
                 HTTPSession session = new HTTPSession(tempFileManager, this.inputStream, outputStream, this.acceptSocket.getInetAddress());
+                final Socket socket = this.acceptSocket;
+                session.setConnectionShutdown(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            socket.shutdownInput();
+                        } catch (IOException ignored) {
+                        }
+                        try {
+                            socket.shutdownOutput();
+                        } catch (IOException ignored) {
+                        }
+                    }
+                });
                 while (!this.acceptSocket.isClosed()) {
                     session.execute();
                 }
@@ -246,6 +260,20 @@ public abstract class NanoHTTPD {
                 outputStream = this.acceptSocket.getOutputStream();
                 TempFileManager tempFileManager = NanoHTTPD.this.tempFileManagerFactory.create();
                 HTTPSession session = new HTTPSession(tempFileManager, this.inputStream, outputStream, InetAddress.getLocalHost());
+                final LocalSocket socket = this.acceptSocket;
+                session.setConnectionShutdown(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            socket.shutdownInput();
+                        } catch (IOException ignored) {
+                        }
+                        try {
+                            socket.shutdownOutput();
+                        } catch (IOException ignored) {
+                        }
+                    }
+                });
                 //while (!this.acceptSocket.isClosed())
                 while (true) {
                     session.execute();
@@ -691,6 +719,8 @@ public abstract class NanoHTTPD {
 
         private String protocolVersion;
 
+        private volatile Runnable connectionShutdown;
+
         public HTTPSession(TempFileManager tempFileManager, InputStream inputStream, OutputStream outputStream) {
             this.tempFileManager = tempFileManager;
             this.inputStream = new BufferedInputStream(inputStream, HTTPSession.BUFSIZE);
@@ -704,6 +734,21 @@ public abstract class NanoHTTPD {
             this.remoteIp = inetAddress.isLoopbackAddress() || inetAddress.isAnyLocalAddress() ? "127.0.0.1" : inetAddress.getHostAddress().toString();
             this.remoteHostname = inetAddress.isLoopbackAddress() || inetAddress.isAnyLocalAddress() ? "localhost" : inetAddress.getHostName().toString();
             this.headers = new HashMap<String, String>();
+        }
+
+        void setConnectionShutdown(Runnable shutdown) {
+            this.connectionShutdown = shutdown;
+        }
+
+        /**
+         * Shuts the connection's socket down in both directions. Unlike closing
+         * its streams, this wakes threads blocked reading or writing it.
+         */
+        void shutdownConnection() {
+            Runnable shutdown = this.connectionShutdown;
+            if (shutdown != null) {
+                shutdown.run();
+            }
         }
 
         /**

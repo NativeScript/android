@@ -24,7 +24,7 @@
   `node:worker_threads` real-vs-shim table and its documented deviations,
   the strong-until-closed port lifetime, HTML port enabling, and the
   transfer support matrix with its `DataCloneError` messages.
-- [Implementing additional Chrome DevTools protocol Domains](extending-inspector.md)
+- [The inspector](extending-inspector.md) — connecting several DevTools frontends at once, waiting for the debugger at startup, and implementing protocol domains in JavaScript with `__registerDomainDispatcher` and `__inspectorSendEvent`.
 
 ## Knowledge
 

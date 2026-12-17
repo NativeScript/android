@@ -1,23 +1,20 @@
 package com.tns;
 
-import android.os.Handler;
 import android.util.Log;
 import android.util.Pair;
 import android.webkit.MimeTypeMap;
 
-import org.json.JSONArray;
-import org.json.JSONException;
-import org.json.JSONObject;
-
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Array;
+import java.net.SocketException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Queue;
-import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import fi.iki.elonen.NanoHTTPD;
 import fi.iki.elonen.NanoWSD;
@@ -27,44 +24,46 @@ class AndroidJsV8Inspector {
     private static String ApplicationDir;
     private String packageName;
 
+    // A frontend's output still unsent, past which whoever sends to it waits
+    // for the socket. Sending never fails for being too far behind: the bound
+    // keeps a large output (a heap snapshot) paced by the socket instead of
+    // held in the Java heap.
+    private static final long MAX_PENDING_CHARS = 16L * 1024 * 1024;
+
+    // A frontend that is that far behind and has read nothing for this long is
+    // assumed gone (e.g. a half-open socket whose peer vanished without a FIN)
+    // and closed, so that it no longer holds up whoever sends to it.
+    private static final long WRITE_STALL_NANOS = TimeUnit.SECONDS.toNanos(30);
+
+    private static final AtomicLong lastConnectionId = new AtomicLong();
+
     protected native final void init();
 
-    protected native final void connect(Object connection);
+    private native void waitForFrontends(boolean shouldBreak);
 
-    private native void scheduleBreak();
+    // For one connection: connected before its first message, and
+    // disconnected, once, after its last.
+    private static native void frontendConnected(long connectionId, Object socket);
 
-    protected static native void disconnect(Object socket);
+    private static native void frontendMessage(long connectionId, String message);
 
-    protected native final void dispatchMessage(String message);
-
-    private native String handleMessageOnSocketThread(String message, Object socket);
-
-    private static native void socketClosed(Object socket);
-
-    private Handler mainHandler;
-
-    private final Object debugBrkLock;
+    private static native void frontendDisconnected(long connectionId);
 
     private Logger currentRuntimeLogger;
-
-    private static AtomicBoolean ReadyToProcessMessages = new AtomicBoolean(false);
-
-    private LinkedBlockingQueue<String> inspectorMessages = new LinkedBlockingQueue<String>();
-    private LinkedBlockingQueue<String> pendingInspectorMessages = new LinkedBlockingQueue<String>();
 
     AndroidJsV8Inspector(String filesDir, String packageName) {
         ApplicationDir = filesDir;
         this.packageName = packageName;
-        this.debugBrkLock = new Object();
     }
 
     public void start() throws IOException {
         if (this.server == null) {
             Runtime currentRuntime = Runtime.getCurrentRuntime();
 
-            mainHandler = currentRuntime.getHandler();
-
             currentRuntimeLogger = currentRuntime.getLogger();
+
+            // Before the server: a frontend may connect as soon as it listens.
+            init();
 
             this.server = new JsV8InspectorServer(this.packageName + "-inspectorServer", currentRuntimeLogger);
             this.server.start(-1);
@@ -72,49 +71,19 @@ class AndroidJsV8Inspector {
             if (currentRuntimeLogger.isEnabled()) {
                 Log.d("V8Inspector", "start debugger ThreadId:" + Thread.currentThread().getId());
             }
-
-            init();
         }
     }
 
-    @RuntimeCallable
-    private static void sendToDevToolsConsole(Object connection, String message, String level) {
-        try {
-            JSONObject consoleMessage = new JSONObject();
-
-            JSONObject params = new JSONObject();
-            params.put("type", level);
-            params.put("executionContextId", 0);
-            params.put("timestamp", 0.000000000000000);
-
-            JSONArray args = new JSONArray();
-            args.put(message);
-            params.put("args", args);
-
-            consoleMessage.put("method", "Runtime.consoleAPICalled");
-            consoleMessage.put("params", params);
-
-            String sendingText = consoleMessage.toString();
-            AndroidJsV8Inspector.send(connection, sendingText);
-
-        } catch (JSONException | IOException e) {
-            if (com.tns.Runtime.isDebuggable()) {
-                e.printStackTrace();
-            }
-        }
+    // With shouldBreak (--debug-brk), holds the main thread for up to 30
+    // seconds, until every connected frontend is ready, then stops before the
+    // app's code runs.
+    protected void waitForDebugger(boolean shouldBreak) {
+        waitForFrontends(shouldBreak);
     }
 
     @RuntimeCallable
-    private static void send(Object connection, String payload) throws IOException {
-        JsV8InspectorWebSocket socketConnection = (JsV8InspectorWebSocket) connection;
-        if (socketConnection.isOpen()) {
-            socketConnection.send(payload);
-        }
-    }
-
-    @RuntimeCallable
-    private static String getInspectorMessage(Object connection) {
-        return ((JsV8InspectorWebSocket) connection).getInspectorMessage();
+    private static void send(Object connection, String payload) {
+        ((JsV8InspectorWebSocket) connection).enqueue(payload);
     }
 
     @RuntimeCallable
@@ -188,39 +157,18 @@ class AndroidJsV8Inspector {
         return type;
     }
 
-    // pause the main thread for 30 seconds (30 * 1000 ms)
-    // allowing the devtools frontend to establish connection with the inspector
-    protected void waitForDebugger(boolean shouldBreak) {
-        if (shouldBreak) {
-            synchronized (this.debugBrkLock) {
-                try {
-                    this.debugBrkLock.wait(1000 * 30);
-                } catch (InterruptedException e) {
-                    if (com.tns.Runtime.isDebuggable()) {
-                        e.printStackTrace();
-                    }
-                } finally {
-                    AndroidJsV8Inspector.ReadyToProcessMessages.set(true);
-                    this.processDebugBreak();
-                }
-            }
-        } else {
-            AndroidJsV8Inspector.ReadyToProcessMessages.set(true);
+    // The peer went away; routine, not worth a stack trace.
+    private static boolean isDisconnect(IOException exception) {
+        if (exception instanceof java.io.EOFException) {
+            return true;
         }
-    }
-
-    // process all messages coming from the frontend necessary to initialize the inspector backend
-    // schedule a debug line break at first convenience
-    private void processDebugBreak() {
-        processDebugBreakMessages();
-        scheduleBreak();
-    }
-
-    private void processDebugBreakMessages() {
-        while (!pendingInspectorMessages.isEmpty()) {
-            String inspectorMessage = pendingInspectorMessages.poll();
-            dispatchMessage(inspectorMessage);
+        String message = exception.getMessage();
+        if (exception instanceof SocketException || message == null) {
+            return true;
         }
+        message = message.toLowerCase(java.util.Locale.ROOT);
+        return message.contains("broken pipe") || message.contains("connection reset") ||
+                message.contains("socket closed");
     }
 
     private class JsV8InspectorServer extends NanoWSD {
@@ -239,27 +187,30 @@ class AndroidJsV8Inspector {
             return super.serveHttp(session);
         }
 
-        private JsV8InspectorWebSocket webSocket;
-
         @Override
         protected WebSocket openWebSocket(IHTTPSession handshake) {
-            // close the previous webSocket
-            if(this.webSocket != null) {
-                try {
-                    this.webSocket.close(WebSocketFrame.CloseCode.NormalClosure, "New browser connection is open", false);
-                } catch (IOException ioException) {
-                    if(this.webSocket.getState() != State.CLOSED) {
-                        Log.e("{N}.v8-inspector", "Error closing previous connection", ioException);
-                    }
-                }
-            }
-            this.webSocket = new JsV8InspectorWebSocket(handshake, currentRuntimeLogger);
-            return this.webSocket;
+            return new JsV8InspectorWebSocket(handshake, currentRuntimeLogger);
         }
     }
 
+    // One frontend. Its messages are read on the server's thread for the
+    // connection and its output is written by a thread of its own, so sending
+    // to it never waits for the socket unless it is far behind.
     private class JsV8InspectorWebSocket extends NanoWSD.WebSocket {
-        private Logger currentRuntimeLogger;
+        private final Logger currentRuntimeLogger;
+        private final long connectionId = lastConnectionId.incrementAndGet();
+
+        // Orders the runtime's callbacks for this connection; held across them.
+        private final Object inbound = new Object();
+        private boolean connected;
+        private boolean disconnected;
+
+        private final Object outbound = new Object();
+        private final ArrayDeque<String> pending = new ArrayDeque<>();
+        // Of `pending`, including the message being written.
+        private long pendingChars;
+        private boolean writerOpen = true;
+        private volatile long lastProgressNanos;
 
         JsV8InspectorWebSocket(NanoHTTPD.IHTTPSession handshakeRequest, Logger runtimeLogger) {
             super(handshakeRequest);
@@ -272,7 +223,17 @@ class AndroidJsV8Inspector {
                 Log.d("V8Inspector", "onOpen: ThreadID:  " + Thread.currentThread().getId());
             }
 
-            connect(JsV8InspectorWebSocket.this);
+            Thread writer = new Thread(this::writeLoop, "NativeScript inspector writer " + connectionId);
+            writer.setDaemon(true);
+            writer.start();
+
+            synchronized (inbound) {
+                if (disconnected) {
+                    return;
+                }
+                connected = true;
+                frontendConnected(connectionId, this);
+            }
         }
 
         @Override
@@ -280,93 +241,24 @@ class AndroidJsV8Inspector {
             if (currentRuntimeLogger.isEnabled()) {
                 Log.d("V8Inspector", "onClose");
             }
-
-            socketClosed(JsV8InspectorWebSocket.this);
-            mainHandler.post(new Runnable() {
-                @Override
-                public void run() {
-                    if (currentRuntimeLogger.isEnabled()) {
-                        Log.d("V8Inspector", "Disconnecting");
-                    }
-                    disconnect(JsV8InspectorWebSocket.this);
-                }
-            });
+            shutDown();
         }
 
         @Override
         protected void onMessage(final NanoWSD.WebSocketFrame message) {
+            String payload = message.getTextPayload();
             if (currentRuntimeLogger.isEnabled()) {
-                Log.d("V8Inspector", "To dbg backend: " + message.getTextPayload() + " ThreadId:" + Thread.currentThread().getId());
+                Log.d("V8Inspector", "To dbg backend: " + payload + " ThreadId:" + Thread.currentThread().getId());
             }
 
-            // Network.loadNetworkResource / IO.read / IO.close are served from
-            // disk on this thread so source maps load even while the isolate is
-            // paused at a breakpoint or busy running JS; Target domain commands
-            // and worker-session messages (top-level sessionId) are routed here
-            // too. Debugger.pause schedules a V8 interrupt and still flows
-            // through the queue. A null return means "not handled" (queue it);
-            // an empty string means handled with nothing left to send.
-            String fastPathResponse = handleMessageOnSocketThread(message.getTextPayload(), JsV8InspectorWebSocket.this);
-            if (fastPathResponse != null) {
-                if (!fastPathResponse.isEmpty()) {
-                    try {
-                        send(fastPathResponse);
-                    } catch (IOException e) {
-                        if (com.tns.Runtime.isDebuggable()) {
-                            e.printStackTrace();
-                        }
-                    }
+            synchronized (inbound) {
+                // A write error may have closed the connection after this was
+                // read; a message must never follow the disconnect.
+                if (!connected || disconnected) {
+                    return;
                 }
-                return;
+                frontendMessage(connectionId, payload);
             }
-
-            inspectorMessages.offer(message.getTextPayload());
-
-            if (!AndroidJsV8Inspector.ReadyToProcessMessages.get()) {
-                String nextMessage = inspectorMessages.poll();
-                while (nextMessage != null) {
-                    pendingInspectorMessages.offer(nextMessage);
-                    nextMessage = inspectorMessages.poll();
-                }
-
-                if (message.getTextPayload().contains("Debugger.enable")) {
-                    synchronized (debugBrkLock) {
-                        debugBrkLock.notify();
-                    }
-                }
-            } else {
-                mainHandler.postAtFrontOfQueue(new Runnable() {
-                    @Override
-                    public void run() {
-                        String nextMessage = inspectorMessages.poll();
-                        while (nextMessage != null) {
-                            dispatchMessage(nextMessage);
-                            nextMessage = inspectorMessages.poll();
-                        }
-                    }
-                });
-            }
-        }
-
-        @Override
-        public void send(String payload) throws IOException {
-            if (currentRuntimeLogger.isEnabled()) {
-                Log.d("V8Inspector", "To dbg client: " + payload);
-            }
-
-            super.send(payload);
-        }
-
-        public String getInspectorMessage() {
-            try {
-                return inspectorMessages.take();
-            } catch (InterruptedException e) {
-                if (com.tns.Runtime.isDebuggable()) {
-                    e.printStackTrace();
-                }
-            }
-
-            return null;
         }
 
         @Override
@@ -375,14 +267,128 @@ class AndroidJsV8Inspector {
 
         @Override
         protected void onException(IOException exception) {
-            // when the chrome inspector is disconnected by closing the tab a "Broken pipe" exception is thrown which we don't need to log, only in verbose logging mode
-            if(exception != null && !exception.getMessage().equals("Broken pipe") || currentRuntimeLogger.isEnabled()) {
-                if (com.tns.Runtime.isDebuggable()) {
-                    exception.printStackTrace();
+            if (currentRuntimeLogger.isEnabled() || (com.tns.Runtime.isDebuggable() && !isDisconnect(exception))) {
+                exception.printStackTrace();
+            }
+            shutDown();
+        }
+
+        @Override
+        protected void onBytesWritten() {
+            lastProgressNanos = System.nanoTime();
+        }
+
+        // Any thread: the runtime calls it while holding its own locks, so it
+        // never calls back into the runtime.
+        void enqueue(String payload) {
+            boolean stalled = false;
+            synchronized (outbound) {
+                boolean interrupted = false;
+                while (writerOpen && pendingChars > MAX_PENDING_CHARS) {
+                    long stalledFor = System.nanoTime() - lastProgressNanos;
+                    if (stalledFor >= WRITE_STALL_NANOS) {
+                        stalled = true;
+                        closeWriterLocked();
+                        break;
+                    }
+                    try {
+                        TimeUnit.NANOSECONDS.timedWait(outbound, WRITE_STALL_NANOS - stalledFor);
+                    } catch (InterruptedException e) {
+                        interrupted = true;
+                    }
+                }
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+                if (writerOpen) {
+                    if (pendingChars == 0) {
+                        lastProgressNanos = System.nanoTime();
+                    }
+                    pending.addLast(payload);
+                    pendingChars += payload.length();
+                    outbound.notifyAll();
                 }
             }
-            socketClosed(JsV8InspectorWebSocket.this);
-            disconnect(JsV8InspectorWebSocket.this);
+
+            if (stalled) {
+                Log.w("V8Inspector", "Closing a DevTools client that stopped reading");
+                // Not on this thread, which may hold the runtime's locks that
+                // the disconnect takes.
+                Thread closer = new Thread(this::shutDown, "NativeScript inspector close " + connectionId);
+                closer.setDaemon(true);
+                closer.start();
+            }
+        }
+
+        private void writeLoop() {
+            while (true) {
+                String payload;
+                synchronized (outbound) {
+                    while (writerOpen && pending.isEmpty()) {
+                        try {
+                            outbound.wait();
+                        } catch (InterruptedException e) {
+                            // Only shutDown ends the writer.
+                        }
+                    }
+                    if (!writerOpen) {
+                        return;
+                    }
+                    payload = pending.peekFirst();
+                }
+
+                if (currentRuntimeLogger.isEnabled()) {
+                    Log.d("V8Inspector", "To dbg client: " + payload);
+                }
+                try {
+                    send(payload);
+                } catch (IOException e) {
+                    boolean closedHere;
+                    synchronized (outbound) {
+                        closedHere = !writerOpen;
+                    }
+                    if (!closedHere && com.tns.Runtime.isDebuggable() && !isDisconnect(e)) {
+                        e.printStackTrace();
+                    }
+                    shutDown();
+                    return;
+                }
+
+                synchronized (outbound) {
+                    if (!writerOpen) {
+                        return;
+                    }
+                    pending.pollFirst();
+                    pendingChars -= payload.length();
+                    lastProgressNanos = System.nanoTime();
+                    outbound.notifyAll();
+                }
+            }
+        }
+
+        private void closeWriterLocked() {
+            writerOpen = false;
+            pending.clear();
+            pendingChars = 0;
+            outbound.notifyAll();
+        }
+
+        // Any thread holding none of the runtime's locks. Idempotent.
+        private void shutDown() {
+            synchronized (outbound) {
+                closeWriterLocked();
+            }
+            abort("DevTools client closed");
+
+            synchronized (inbound) {
+                if (disconnected) {
+                    return;
+                }
+                disconnected = true;
+                if (connected) {
+                    frontendDisconnected(connectionId);
+                }
+            }
         }
     }
 }

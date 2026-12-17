@@ -1217,6 +1217,10 @@ string NativeScriptException::GetErrorMessage(const Local<Message>& message,
 
 string NativeScriptException::GetErrorStackTrace(
     const Local<StackTrace>& stackTrace) {
+  if (stackTrace.IsEmpty()) {
+    return {};
+  }
+
   stringstream ss;
 
   auto isolate = Isolate::GetCurrent();

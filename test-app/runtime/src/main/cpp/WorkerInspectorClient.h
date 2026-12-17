@@ -4,35 +4,37 @@
 #include <android/looper.h>
 
 #include <atomic>
-#include <condition_variable>
-#include <mutex>
-#include <queue>
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include <src/inspector/v8-console-message.h>
 #include "v8.h"
 #include "v8-inspector.h"
+#include "InspectorQueue.h"
+#include "InspectorSessions.h"
 
 namespace tns {
 
 /*
  * V8 inspector for a single worker isolate, exposed to Chrome DevTools as a
  * child target ("Target.attachedToTarget") and addressed with flat-session
- * CDP messages (a top-level "sessionId" field). One instance per worker,
- * mirroring the iOS runtime's WorkerInspectorClient.
+ * CDP messages (a top-level "sessionId" field). One instance per worker, with
+ * one V8 session per frontend that talks to it, mirroring the iOS runtime's
+ * WorkerInspectorClient.
  *
- * Threading: constructed, dispatched into, and destroyed on the worker's own
- * thread (V8's inspector is not thread-safe). Other threads interact only
- * through PushMessage/NotifyTerminating/RequestPauseInterrupt. Incoming
- * messages are queued and drained via an eventfd registered on the worker's
- * ALooper (the same mechanism as the worker's message inbox); while paused, a
- * nested loop on the worker thread pumps the same queue (the looper is NOT
- * re-entered, so postMessage deliveries stay queued during a pause, matching
- * Chrome's semantics).
+ * Threading: constructed and destroyed on the worker's own thread, and fed
+ * under the worker isolate's Locker. Other threads interact only through
+ * PushMessage/PushDisconnect/NotifyTerminating. Incoming messages are queued
+ * and drained via an eventfd registered on the worker's ALooper (the same
+ * mechanism as the worker's message inbox); while paused, a nested loop on
+ * the paused thread pumps the same queue (the looper is NOT re-entered, so
+ * postMessage deliveries stay queued during a pause, matching Chrome's
+ * semantics). Commands that run no JS also interrupt the worker's JS, so a
+ * busy worker can be paused.
  */
-class WorkerInspectorClient final : public v8_inspector::V8InspectorClient,
-                                    public v8_inspector::V8Inspector::Channel {
+class WorkerInspectorClient final : public v8_inspector::V8InspectorClient {
     public:
         // Worker thread, with the worker isolate locked and its context created.
         WorkerInspectorClient(int workerId, v8::Isolate* isolate, ALooper* workerLooper,
@@ -52,27 +54,22 @@ class WorkerInspectorClient final : public v8_inspector::V8InspectorClient,
             return url_;
         }
 
-        // Any thread. Queues a CDP message (already stripped of routing concerns)
-        // and wakes the worker looper / a nested pause loop.
-        void PushMessage(const std::string& message);
+        // Any thread, with the worker isolate guaranteed alive. Queues a CDP
+        // message from a frontend and wakes the worker looper / a nested pause
+        // loop. The frontend's first message creates its session, so callers
+        // must stop pushing once they pushed its disconnect.
+        void PushMessage(uint64_t connectionId, const std::string& method, const std::string& message);
+
+        // Any thread. Drops the frontend's session.
+        void PushDisconnect(uint64_t connectionId);
 
         // Any thread. Unblocks a paused worker and makes it drop all inspector
         // work; used by WorkerWrapper::Terminate together with TerminateExecution.
         void NotifyTerminating();
 
-        // Any thread (with the worker isolate guaranteed alive). Schedules a pause
-        // at the next statement even if the worker is busy executing JS.
-        void RequestPauseInterrupt();
-
-        // Worker thread (from the interrupt requested above).
-        void SchedulePauseFromInterrupt();
-
-        // Any thread. True while the worker sits in its nested pause loop — used
-        // by the root client to skip the pause interrupt (it would only fire
-        // after resume, causing a spurious re-pause).
-        bool IsRunningPauseLoop() const {
-            return runningPauseLoop_.load(std::memory_order_acquire);
-        }
+        // The thread running the worker's JS, from the interrupt PushMessage
+        // requests.
+        void DispatchInterrupting();
 
         // Thread holding the worker isolate's Locker (the worker thread, or the
         // main thread under __runOnMainThread). Mirrors
@@ -80,18 +77,10 @@ class WorkerInspectorClient final : public v8_inspector::V8InspectorClient,
         void consoleLog(v8_inspector::ConsoleAPIType method,
                         const std::vector<v8::Local<v8::Value>>& args);
 
-        // Internal control message pushed by the root client on frontend
-        // reconnect; resumes the worker if paused and recreates its session.
-        static constexpr const char* kResetSessionMessage = "{\"__nsInternal\":\"resetSession\"}";
-
-        // Overrides of V8Inspector::Channel
-        void sendResponse(int callId, std::unique_ptr<v8_inspector::StringBuffer> message) override;
-        void sendNotification(std::unique_ptr<v8_inspector::StringBuffer> message) override;
-        void flushProtocolNotifications() override;
-
         // Overrides of V8InspectorClient
         void runMessageLoopOnPause(int contextGroupId) override;
         void quitMessageLoopOnPause() override;
+        double currentTimeMS() override;
 
     private:
         static constexpr int contextGroupId = 1;
@@ -99,12 +88,10 @@ class WorkerInspectorClient final : public v8_inspector::V8InspectorClient,
         static int InspectorMessagesCallback(int fd, int events, void* data);
 
         void DrainIncoming();
-        std::string PopMessage();
-        void DispatchOne(const std::string& message);
-        void HandleResetRequest();
-        void DoResetSession();
-        void MaybeResetSession();
-        void SendWrapped(const std::string& message);
+        void PushIncoming(InspectorQueue::Item item);
+        void WakeWorker();
+        void HandleIncoming(const InspectorQueue::Item& item);
+        void SendWrapped(uint64_t connectionId, const std::string& message);
 
         v8::Local<v8::Context> ensureDefaultContextInGroup(int contextGroupId) override;
 
@@ -117,18 +104,15 @@ class WorkerInspectorClient final : public v8_inspector::V8InspectorClient,
         int eventFd_ = -1;
 
         std::unique_ptr<v8_inspector::V8Inspector> inspector_;
-        std::unique_ptr<v8_inspector::V8InspectorSession> session_;
+        std::unique_ptr<InspectorSessions> sessions_;
         v8::Persistent<v8::Context> context_;
 
-        std::queue<std::string> incoming_;
-        std::mutex incomingMutex_;
-        std::mutex messageArrivedMutex_;
-        std::condition_variable messageArrived_;
+        InspectorQueue incoming_;  // taken from only under the Locker
 
         std::atomic<bool> dying_{false};
         std::atomic<bool> pauseTerminated_{false};
-        std::atomic<bool> runningPauseLoop_{false};  // written on the worker thread only
-        bool pendingReset_ = false;                  // worker thread only
+        // Written by the pause loop's thread; see JsV8InspectorClient.
+        std::atomic<bool> runningPauseLoop_{false};
 };
 
 }  // namespace tns

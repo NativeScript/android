@@ -1,77 +1,159 @@
-# How to extend the V8 inspector
+# The inspector and additional protocol domains
 
-## Overview
+The runtime's inspector is V8's own, so out of the box it speaks only the
+[domains V8 implements](https://chromedevtools.github.io/devtools-protocol/v8):
+`Runtime`, `Debugger`, `Profiler`, `HeapProfiler`, `Console` and `Schema`.
+Anything else a DevTools frontend sends, such as `DOM`, `CSS`, `Network` or
+`Overlay`, is implemented in JavaScript by the app or a framework
+(`@nativescript/core` implements `DOM`, `CSS` and `Network`).
 
-> Note: Check out the blog post [Chrome DevTools Integration from a Technical Perspective](https://www.nativescript.org/blog/chrome-devtools-integration) for an overview of how the v8 inspector in NativeScript works.
+The inspector exists only in debuggable apps.
 
-The default inspector of the V8 project comes with only a [handful of implemented inspector domains](https://chromedevtools.github.io/devtools-protocol/v8). This is more than enough to be able to debug JavaScript, but what if you want to take it a step further and enable inspection of any arbitrary files of your application, need to spoof the network requests, or inspect the visual elements?
+## Connecting
 
-## Getting additional protocol domain definitions
+The app listens on an abstract local socket named
+`<applicationId>-inspectorServer` and speaks the protocol over WebSocket:
 
-This step involves fetching and building the V8 projectory, explanation for which can be found at [Building V8 with GN](https://github.com/v8/v8/wiki/Building-with-GN). 
-
-> Note: When passing arguments to gn to have a project generate, make sure to include the inspector sources. For an overview of all available gn arguments run `gn args project-dir --list`
-
-1. Modify `v8/include/js_protocol.pdl` to only contain the domains that will be used in the runtime project. The right way to go about this is to copy-paste the `js_protocol` from the runtime project, and add on top of it. For a complete list of all protocol domains supported by the Chrome browser refer to [browser_protocol.json](https://chromium.googlesource.com/chromium/src/+log/master/third_party/WebKit/Source/core/inspector/browser_protocol.json) in the Chromium project. Example browser_protocol.json file can be found [here](https://chromedevtools.github.io/devtools-protocol/tot/).
-2. Modify `v8/src/inspector/inspector_protocol_config.json` and include the names for the additional protocol domain definitions that would need to be generated.
-```json
-{
-    "protocol": {
-        ...
-        "options": [
-            {
-                "domain": "Schema",
-                "exported": ["Domain"]
-            },
-            ...
-            {
-                "domain": "Console"
-            },
-            {
-                "domain": "Log"
-            },
-            {
-                "domain": "Overlay"
-            }
-        ]
-    },
-
-    "exported": {
-        ...
-    },
-
-    "lib": {
-        ...
-    }
-}
+```sh
+adb forward tcp:40000 localabstract:<applicationId>-inspectorServer
 ```
-3. Figure out which parts of the big `js_inspector.json` protocol you will want to keep for the inspector implementation. It is likely that a lot of it will be browser-specific, so you don't need to spend extra time doing stub implementations for methods and events the application will not be making notifications for.
 
-4. Run the ninja build. Upon completion, the inspector protocol files would be at `outgn/$ARCH-release/gen/src/inspector/protocol`.
+`ns debug android` does this for you. Any number of frontends can be
+connected at once, for example Chrome DevTools and an IDE:
 
-5. Copy-Paste all `.cpp` and `.h` files in the runtime project at `test-app/runtime/src/main/cpp/v8_inspector/src/inspector/protocol`
+- Each frontend has its own V8 session. A reply goes only to the frontend
+  that sent the command, so two frontends can use the same ids.
+- Console messages reach every frontend that enabled `Runtime`, and each
+  replays the history logged before it connected.
+- Pausing is shared: when one frontend pauses or hits a breakpoint, every
+  frontend with the debugger enabled sees the pause, and any of them can
+  resume or step. A frontend that leaves while paused ends the pause only if
+  no other frontend still has the debugger enabled.
+- `Debugger.pause` stops JS that is running, and JS that is idle at the next
+  function call, timers and Java callbacks included.
+- Workers are offered to each frontend that sends `Target.setAutoAttach`, and
+  each one's worker sessions are its own.
+- Tracing has one owner: a `Tracing.start` while another frontend traces is
+  an error. Streams opened with `Network.loadNetworkResource` belong to the
+  frontend that opened them.
+- A frontend that stops reading while more than 16M characters wait for it,
+  and makes no progress for 30 seconds, is disconnected. Until then, whatever
+  sends to it waits.
 
-6. Create a new C++ class extending the desired Domain (e.g. DOM). Name it according to the convention already established by the V8 team - `v8-<domain>-agent-impl.h/cpp` - See [v8-dom-agent-impl.h](https://github.com/NativeScript/android-runtime/blob/5a04e09439e2bc6a201577895b9ac6538441e758/test-app/runtime/src/main/cpp/v8_inspector/src/inspector/v8-dom-agent-impl.h#L18). Implement the Backend::<Domain>'s methods in the `.cpp` file.
+### Waiting for the debugger
 
-7. To implement event handlers of a certain domain, check out <Protocol>DomainCallbackHandlers ([DOMDomainCallbackHandlers](https://github.com/NativeScript/android-runtime/blob/5a04e09439e2bc6a201577895b9ac6538441e758/test-app/runtime/src/main/cpp/DOMDomainCallbackHandlers.h#L14)) which are registered in [JsV8InspectorClient.cpp](https://github.com/NativeScript/android-runtime/blob/5a04e09439e2bc6a201577895b9ac6538441e758/test-app/runtime/src/main/cpp/JsV8InspectorClient.cpp#L237)
+When the empty file `/data/local/tmp/<applicationId>-debugbreak` exists at
+startup (`ns debug android --debug-brk` creates it), the app consumes it and
+waits before running any app code. Frontends connected during the wait are
+waited for until each sends `Runtime.runIfWaitingForDebugger`, or leaves.
+One that never sends it is waited for 3 seconds. The app then pauses in a
+script named `nativescript-debug-brk.js`, before the first line of the app,
+so breakpoints can still be set. After 30 seconds, the app stops waiting for
+frontends to connect: one that connected in time still gets its wait and the
+pause, and with none, the app continues without pausing.
 
-8. Register the newly created agent implementations in [v8-inspector-session-impl.h/cc](https://github.com/NativeScript/android-runtime/blob/5a04e09439e2bc6a201577895b9ac6538441e758/test-app/runtime/src/main/cpp/v8_inspector/src/inspector/v8-inspector-session-impl.h#L19) - `V8InspectorSessionImpl` class:
+The wait blocks the app's startup, so Android may report the app as not
+responding before the 30 seconds are up.
 
-8.1. Changes in v8-inspector-session-impl.`h`
- - `#include "src/inspector/protocol/<Domain>.h`
- - add forward class declaration of the agent implementation - `class V8<Domain>AgentImpl;`
- - create a private `std::unique_ptr<V8<Domain>AgentImpl> m_<domain>Agent;` field
- - create a public getter method `<domain>Agent()`
+## Implementing a domain in JavaScript
 
-8.2. Changes in v8-inspector-session-impl.`cc`
- - `#include "src/inspector/protocol/v8-<domain>-agent-impl.h`
- - register protocol domain command prefix in [canDispatchMethod()](https://github.com/NativeScript/android-runtime/blob/5a04e09439e2bc6a201577895b9ac6538441e758/test-app/runtime/src/main/cpp/v8_inspector/src/inspector/v8-inspector-session-impl.cc#L31)
- - in the V8InspectorSessionImpl constructor initialize the new agent implementation with a [nullptr](https://github.com/NativeScript/android-runtime/blob/5a04e09439e2bc6a201577895b9ac6538441e758/test-app/runtime/src/main/cpp/v8_inspector/src/inspector/v8-inspector-session-impl.cc#L86)
- - [create a unique pointer wrapper for your new agent impl instance](https://github.com/NativeScript/android-runtime/blob/5a04e09439e2bc6a201577895b9ac6538441e758/test-app/runtime/src/main/cpp/v8_inspector/src/inspector/v8-inspector-session-impl.cc#L141), and call the static domain dispatcher's [wire](https://github.com/NativeScript/android-runtime/blob/5a04e09439e2bc6a201577895b9ac6538441e758/test-app/runtime/src/main/cpp/v8_inspector/src/inspector/v8-inspector-session-impl.cc#L143) method
- - make sure to call [agent.disable](https://github.com/NativeScript/android-runtime/blob/5a04e09439e2bc6a201577895b9ac6538441e758/test-app/runtime/src/main/cpp/v8_inspector/src/inspector/v8-inspector-session-impl.cc#L167) in V8InspectorSessionImpl's destructor.
- - register the newly implemented domain as a supported one inside [ V8InspectorSessionImpl::supportedDomainsImpl()](https://github.com/NativeScript/android-runtime/blob/5a04e09439e2bc6a201577895b9ac6538441e758/test-app/runtime/src/main/cpp/v8_inspector/src/inspector/v8-inspector-session-impl.cc#L389)
- - `#include "NSV8DebuggerAgentImpl.h"`
- - replace **V8DebuggerAgentImpl** with **NSV8DebuggerAgentImpl**
+Register an object for a domain with `__registerDomainDispatcher`. Its
+methods are the domain's commands:
 
-9. Don't forget to add the new classes to the CMakeLists!
-11. Test whether the new domain agent is registered by opening Chrome DevTools. In order to debug the Chrome DevTools frontend, you could open the Chrome DevTools inside an Android Chrome DevTools session - Ctrl(Cmd) + Shift + I.
+```js
+__registerDomainDispatcher("MyDomain", function MyDomain() {
+    this.enable = function () {
+        return true;
+    };
+    this.disable = function () {
+        return true;
+    };
+    this.getThing = function (params, message) {
+        return { thing: lookUp(params.name) };
+    };
+});
+```
+
+The constructor runs once; a later registration for the same domain is
+ignored. Domains belong to the main thread: commands for a worker's session
+go to that worker's V8 inspector only.
+
+### Commands
+
+A command whose method the object defines calls it with the command's
+`params` and the whole message, and its return value answers the command:
+
+| returned | reply |
+|---|---|
+| `true`, `undefined` or `null` | `{}` |
+| an object with a `result` property | that object, with the command's id |
+| any other object | the object as the `result` |
+| `false`, or anything else | none yet; reply later (see below) |
+
+A method that throws answers the command with an error, code `-32000`, whose
+message is the thrown error's. A command the object does not define goes on
+to V8, which answers that it does not know the method.
+
+To answer later, send the reply with `__inspectorSendEvent`, using the `id`
+of the message the method received:
+
+```js
+this.getLater = function (params, message) {
+    fetchThing(params.name).then((thing) => {
+        __inspectorSendEvent(JSON.stringify({ id: message.id, result: { thing } }));
+    });
+    return false;
+};
+```
+
+That `id` is not the frontend's: the runtime gives each call its own, so
+replies reach the right frontend even when two use the same id. The runtime
+puts the frontend's id back before sending the reply. A reply to a frontend
+that left, or to a command already answered, is dropped.
+
+`Network.setCacheDisabled` and `Network.clearBrowserCache` cannot be
+answered later: when the method returns `false`, the runtime answers them
+with `{}` at once, and the later reply is dropped.
+
+Commands also run while the app is paused, but promise callbacks do not:
+they run only after the resume. A command that must work at a breakpoint
+answers synchronously.
+
+### Enabling and disabling
+
+Every frontend's `<Domain>.enable` calls `enable`, so it must tolerate being
+called while the domain is already enabled. `<Domain>.disable` calls
+`disable` only when no other frontend still has the domain enabled; until
+then, the runtime answers it with `{}`. A frontend that leaves counts as
+having disabled its domains, but `disable` is not called for it. A frontend
+has the domain enabled while one of its `enable` calls has succeeded or is
+still unanswered; an `enable` that throws, or that is answered later with an
+error, does not count.
+
+### Events
+
+`__inspectorSendEvent` sends a message with a `method`, an event, to every
+connected frontend, whether or not it enabled the domain:
+
+```js
+__inspectorSendEvent(JSON.stringify({ method: "MyDomain.thingChanged", params: { name } }));
+```
+
+There is no way to send an event to one frontend only.
+
+### Commands the runtime handles
+
+Some commands never reach a JavaScript domain or V8:
+
+- `Network.loadNetworkResource`, `IO.read` and `IO.close` read the app's
+  files, such as source maps.
+- `Tracing.start` and `Tracing.end` record a V8 trace.
+- `Target.setAutoAttach` attaches frontends to workers, and
+  `Target.setDiscoverTargets`, `Target.setRemoteLocations` and
+  `Target.detachFromTarget` are acknowledged.
+
+A message with a `sessionId` goes to that worker's V8 inspector.
+
+`Network.setCacheDisabled` and `Network.clearBrowserCache` are applied by
+the runtime first, then passed to a `Network` domain if the app registered
+one (see [HTTP module cache controls](ns-builtin-modules.md)).

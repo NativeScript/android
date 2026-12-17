@@ -10,6 +10,7 @@
 #include <src/inspector/v8-inspector-impl.h>
 #include <src/inspector/v8-stack-trace-impl.h>
 
+#include "EventLoop.h"
 #include "JsV8InspectorClient.h"
 #include "NativeScriptPlatform.h"
 #include "Runtime.h"
@@ -23,12 +24,6 @@ namespace {
 
 StringView Make8BitStringView(const std::string& value) {
     return StringView(reinterpret_cast<const uint8_t*>(value.data()), value.size());
-}
-
-// Pure C++ (no V8 handles): legal from the Channel callbacks regardless of
-// what scopes the inspector entered before calling them.
-std::string ToUtf8String(const StringView& view) {
-    return v8_inspector::toString16(view).utf8();
 }
 
 }  // namespace
@@ -70,8 +65,11 @@ WorkerInspectorClient::WorkerInspectorClient(int workerId, Isolate* isolate, ALo
     contextInfo.origin = Make8BitStringView(url_);
     inspector_->contextCreated(contextInfo);
     context_.Reset(isolate_, context);
-    session_ = inspector_->connect(contextGroupId, this, {},
-                                  v8_inspector::V8Inspector::kFullyTrusted);
+
+    sessions_ = std::make_unique<InspectorSessions>(
+            isolate_, contextGroupId, [this](uint64_t connectionId, const std::string& message) {
+                this->SendWrapped(connectionId, message);
+            });
 }
 
 WorkerInspectorClient::~WorkerInspectorClient() {
@@ -89,10 +87,7 @@ WorkerInspectorClient::~WorkerInspectorClient() {
     v8::Locker locker(isolate_);
     Isolate::Scope isolate_scope(isolate_);
     HandleScope handle_scope(isolate_);
-    if (session_ != nullptr) {
-        session_->resume();
-        session_.reset();
-    }
+    sessions_.reset();
     inspector_.reset();
     context_.Reset();
 }
@@ -106,178 +101,148 @@ int WorkerInspectorClient::InspectorMessagesCallback(int fd, int events, void* d
     return 1;
 }
 
-void WorkerInspectorClient::PushMessage(const std::string& message) {
+void WorkerInspectorClient::PushMessage(uint64_t connectionId, const std::string& method,
+                                        const std::string& message) {
+    InspectorQueue::Item item = InspectorQueue::Message(connectionId, method, message);
+    bool interrupting = item.interrupting;
+    this->PushIncoming(std::move(item));
+    if (!interrupting || dying_) {
+        return;
+    }
+
+    isolate_->RequestInterrupt(
+        [](Isolate* isolate, void* data) {
+            // The client may be gone by now, so it is looked up instead of
+            // being captured.
+            int workerId = static_cast<int>(reinterpret_cast<intptr_t>(data));
+            JsV8InspectorClient* root = JsV8InspectorClient::GetInstanceIfCreated();
+            if (root != nullptr) {
+                root->DispatchInterruptingInWorker(workerId);
+            }
+        },
+        reinterpret_cast<void*>(static_cast<intptr_t>(workerId_)));
+}
+
+void WorkerInspectorClient::PushDisconnect(uint64_t connectionId) {
+    this->PushIncoming(InspectorQueue::Disconnect(connectionId));
+}
+
+void WorkerInspectorClient::PushIncoming(InspectorQueue::Item item) {
     if (dying_) {
         return;
     }
+    incoming_.Push(std::move(item));
+    this->WakeWorker();
+}
 
-    {
-        std::lock_guard<std::mutex> lock(incomingMutex_);
-        incoming_.push(message);
-    }
-
+void WorkerInspectorClient::WakeWorker() {
     if (eventFd_ != -1) {
         // Wakes an idle worker pumping its looper. While paused the looper is
-        // not pumping — the condition variable below wakes the nested pause
-        // loop instead, and the still-readable fd fires one (possibly empty)
-        // drain after resume.
+        // not pumping: the queue's Push wakes the nested pause loop instead,
+        // and the still-readable fd fires one (possibly empty) drain after
+        // resume.
         uint64_t value = 1;
         write(eventFd_, &value, sizeof(value));
     }
-    messageArrived_.notify_all();
-}
-
-std::string WorkerInspectorClient::PopMessage() {
-    std::lock_guard<std::mutex> lock(incomingMutex_);
-    if (incoming_.empty()) {
-        return "";
-    }
-    std::string message = incoming_.front();
-    incoming_.pop();
-    return message;
 }
 
 void WorkerInspectorClient::DrainIncoming() {
-    std::string message;
-    while (!dying_ && !(message = this->PopMessage()).empty()) {
-        this->DispatchOne(message);
+    InspectorQueue::Item item;
+    while (!dying_) {
+        // A pause loop pumps the queue itself, and wakes the drain when it
+        // exits.
+        if (runningPauseLoop_) {
+            return;
+        }
+        v8::Locker locker(isolate_);
+        if (runningPauseLoop_) {
+            return;
+        }
+        sessions_->DestroyClosed();
+        if (!incoming_.Take(item)) {
+            return;
+        }
+        this->HandleIncoming(item);
     }
-    this->MaybeResetSession();
 }
 
-void WorkerInspectorClient::DispatchOne(const std::string& message) {
-    if (message == kResetSessionMessage) {
-        this->HandleResetRequest();
+void WorkerInspectorClient::DispatchInterrupting() {
+    for (const auto& item : incoming_.TakeInterrupting()) {
+        sessions_->Connect(inspector_.get(), item.connectionId);
+        sessions_->Dispatch(item.connectionId, item.method, item.message);
+    }
+}
+
+void WorkerInspectorClient::HandleIncoming(const InspectorQueue::Item& item) {
+    if (item.kind == InspectorQueue::Item::Kind::kDisconnect) {
+        sessions_->Disconnect(item.connectionId);
         return;
     }
 
-    if (session_ == nullptr) {
+    sessions_->Connect(inspector_.get(), item.connectionId);
+    sessions_->Dispatch(item.connectionId, item.method, item.message);
+
+    // Not while paused; see JsV8InspectorClient::DispatchFrontendMessage.
+    if (runningPauseLoop_) {
         return;
     }
-
-    v8::Locker locker(isolate_);
     Isolate::Scope isolate_scope(isolate_);
     HandleScope handle_scope(isolate_);
-    session_->dispatchProtocolMessage(Make8BitStringView(message));
     isolate_->PerformMicrotaskCheckpoint();
 }
 
-void WorkerInspectorClient::HandleResetRequest() {
-    if (runningPauseLoop_.load(std::memory_order_acquire)) {
-        // We're inside session_->dispatchProtocolMessage somewhere up the stack —
-        // resume now (which exits the nested pause loop) and swap the session
-        // only once that stack has fully unwound, from DrainIncoming.
-        pendingReset_ = true;
-        {
-            v8::Locker locker(isolate_);
-            Isolate::Scope isolate_scope(isolate_);
-            HandleScope handle_scope(isolate_);
-            if (session_ != nullptr) {
-                session_->resume();
-            }
-        }
-        if (eventFd_ != -1) {
-            uint64_t value = 1;
-            write(eventFd_, &value, sizeof(value));
-        }
-        return;
-    }
-
-    this->DoResetSession();
-}
-
-void WorkerInspectorClient::DoResetSession() {
-    v8::Locker locker(isolate_);
-    Isolate::Scope isolate_scope(isolate_);
-    HandleScope handle_scope(isolate_);
-    if (session_ != nullptr) {
-        session_->resume();
-        session_.reset();
-    }
-    session_ = inspector_->connect(contextGroupId, this, {},
-                                  v8_inspector::V8Inspector::kFullyTrusted);
-}
-
-void WorkerInspectorClient::MaybeResetSession() {
-    if (pendingReset_ && !runningPauseLoop_.load(std::memory_order_acquire) && !dying_) {
-        pendingReset_ = false;
-        this->DoResetSession();
-    }
-}
-
 void WorkerInspectorClient::runMessageLoopOnPause(int contextGroupId) {
-    if (runningPauseLoop_.load(std::memory_order_acquire) || dying_) {
+    if (runningPauseLoop_ || dying_) {
         return;
     }
-    runningPauseLoop_.store(true, std::memory_order_release);
+    runningPauseLoop_ = true;
     pauseTerminated_ = false;
+    sessions_->PauseStarted();
 
     while (!pauseTerminated_ && !dying_) {
-        std::string message = this->PopMessage();
-        bool shouldWait = message.empty();
+        InspectorQueue::Item item;
+        bool shouldWait = !incoming_.Take(item);
         if (!shouldWait) {
-            this->DispatchOne(message);
+            this->HandleIncoming(item);
         }
 
-        // JS frames are on the stack, so only nestable v8 foreground tasks
-        // may run; everything else fires from its own wakeup after resume
-        tns::NativeScriptPlatform::Instance()
-                ->GetEventLoop(isolate_)
-                ->RunNestableV8Tasks();
-
+        // JS frames are on the stack, so only nestable v8 foreground tasks may
+        // run; everything else fires from its own wakeup after resume. Lookup,
+        // never create: a create here could mint a registry entry for an
+        // isolate whose runtime is already gone.
+        auto eventLoop = tns::NativeScriptPlatform::Instance()->LookupEventLoop(isolate_);
+        if (eventLoop != nullptr) {
+            // A task's microtask checkpoint would run promise callbacks
+            // while paused.
+            v8::Isolate::SuppressMicrotaskExecutionScope noMicrotasks(isolate_);
+            eventLoop->RunNestableV8Tasks();
+        }
         if (shouldWait && !pauseTerminated_ && !dying_) {
-            std::unique_lock<std::mutex> lock(messageArrivedMutex_);
-            messageArrived_.wait_for(lock, std::chrono::milliseconds(1));
+            incoming_.Wait();
         }
     }
 
-    runningPauseLoop_.store(false, std::memory_order_release);
+    sessions_->PauseEnded();
+    runningPauseLoop_ = false;
+    this->WakeWorker();
 }
 
 void WorkerInspectorClient::quitMessageLoopOnPause() {
     pauseTerminated_ = true;
 }
 
+double WorkerInspectorClient::currentTimeMS() {
+    return std::chrono::duration<double, std::milli>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
 void WorkerInspectorClient::NotifyTerminating() {
     dying_ = true;
     pauseTerminated_ = true;
-    messageArrived_.notify_all();
+    incoming_.Wake();
 }
 
-void WorkerInspectorClient::RequestPauseInterrupt() {
-    isolate_->RequestInterrupt(
-        [](Isolate* isolate, void* data) {
-            // Runs on the worker thread mid-JS. Teardown also happens on the
-            // worker thread, so the client either still exists or this resolves
-            // to nothing — re-resolve through the registry instead of capturing
-            // the pointer.
-            int workerId = static_cast<int>(reinterpret_cast<intptr_t>(data));
-            JsV8InspectorClient* root = JsV8InspectorClient::GetInstanceIfCreated();
-            if (root != nullptr) {
-                root->SchedulePauseInWorker(workerId);
-            }
-        },
-        reinterpret_cast<void*>(static_cast<intptr_t>(workerId_)));
-}
-
-void WorkerInspectorClient::SchedulePauseFromInterrupt() {
-    if (session_ != nullptr) {
-        session_->schedulePauseOnNextStatement({}, {});
-    }
-}
-
-void WorkerInspectorClient::sendResponse(int callId, std::unique_ptr<StringBuffer> message) {
-    this->SendWrapped(ToUtf8String(message->string()));
-}
-
-void WorkerInspectorClient::sendNotification(std::unique_ptr<StringBuffer> message) {
-    this->SendWrapped(ToUtf8String(message->string()));
-}
-
-void WorkerInspectorClient::flushProtocolNotifications() {
-}
-
-void WorkerInspectorClient::SendWrapped(const std::string& message) {
+void WorkerInspectorClient::SendWrapped(uint64_t connectionId, const std::string& message) {
     if (message.empty() || message[0] != '{') {
         return;
     }
@@ -296,7 +261,7 @@ void WorkerInspectorClient::SendWrapped(const std::string& message) {
 
     JsV8InspectorClient* root = JsV8InspectorClient::GetInstanceIfCreated();
     if (root != nullptr) {
-        root->SendToFrontend(wrapped);
+        root->SendToConnection(connectionId, wrapped);
     }
 }
 
@@ -322,10 +287,10 @@ void WorkerInspectorClient::consoleLog(ConsoleAPIType method,
         {args.data(), args.size()}, String16{},
         std::move(stackImpl));
 
-    // Going through the message storage both reports to the session when the
+    // Going through the message storage both reports to the sessions whose
     // frontend has enabled the Runtime agent AND keeps the message for replay
     // on Runtime.enable. Workers log most of their output (module top-level,
-    // early onmessage work) before DevTools attaches and enables the session;
+    // early onmessage work) before DevTools attaches and enables a session;
     // delivering straight to the runtime agent would silently drop all of it.
     impl->ensureConsoleMessageStorage(contextGroupId)->addMessage(std::move(msg));
 }

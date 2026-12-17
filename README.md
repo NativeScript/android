@@ -121,6 +121,8 @@ npx ns debug android --start
 * This will print out a URL, such as
   `devtools://devtools/bundled/inspector.html?ws=localhost:40000`.
   Open this URL in Chrome or Chromium.
+* Several frontends can be connected at once, for example DevTools and an IDE.
+  See [the inspector](docs/extending-inspector.md).
 
 ## Contribute
 We love PRs! Check out the [contributing guidelines](CONTRIBUTING.md). If you want to contribute, but you are not sure where to start - look for [issues labeled `help wanted`](https://github.com/NativeScript/android-runtime/issues?q=is%3Aopen+is%3Aissue+label%3A%22help+wanted%22).
@@ -132,7 +134,7 @@ Runtime feature documentation lives in the [docs](docs/README.md) folder — see
 
 ## Misc
 
-* [Implementing additional Chrome DevTools protocol Domains](docs/extending-inspector.md)
+* [The inspector and additional Chrome DevTools protocol domains](docs/extending-inspector.md)
 
 ## Get Help
 Please, use [github issues](https://github.com/NativeScript/android-runtime/issues) strictly for [reporting bugs](CONTRIBUTING.md#reporting-bugs) or [requesting features](CONTRIBUTING.md#requesting-new-features). For general questions and support, check out [Stack Overflow](https://stackoverflow.com/questions/tagged/nativescript) or ask our experts in [NativeScript community Slack channel](http://developer.telerik.com/wp-login.php?action=slack-invitation).

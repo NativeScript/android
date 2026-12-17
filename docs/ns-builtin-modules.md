@@ -1564,16 +1564,16 @@ disconnects; with several clients it stays off while any of them has it
 disabled. The runtime applies both inspector commands first, from any
 session and even while paused, then passes a main-session command on to the
 JS `Network` domain handler registered with `__registerDomainDispatcher`
-(@nativescript/core registers one), which answers it. A command no JS handler
-answers, a worker session's command, and any command arriving while paused
-get `{}` from the runtime: every command gets exactly one response. A JS
+(@nativescript/core registers one), which answers it, also while paused. A
+command no JS handler answers and a worker session's command get `{}` from
+the runtime: every command gets exactly one response. A JS
 handler that throws makes that response an error (`-32000`) with the thrown
 message, and a command for a worker session that does not exist gets the
 `Session not found` error (`-32001`) and changes nothing. A
 `Network.setCacheDisabled` without a boolean `cacheDisabled` changes nothing,
 and where the runtime answers it, the answer is an invalid-parameters error
-(`-32602`). On Android the inspector serves one client at a time and exists
-only in debuggable apps.
+(`-32602`). On Android the inspector exists only in debuggable apps (see
+[the inspector](extending-inspector.md)).
 
 On Android a launch option is a file in `/data/local/tmp`, named after the
 application id, that the CLI creates **empty** before it starts the app, the

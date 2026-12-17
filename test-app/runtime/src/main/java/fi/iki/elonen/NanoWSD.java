@@ -34,6 +34,7 @@ package fi.iki.elonen;
  */
 
 import java.io.EOFException;
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -80,7 +81,7 @@ public abstract class NanoWSD extends NanoHTTPD {
 
             @Override
             protected void send(OutputStream out) {
-                WebSocket.this.out = out;
+                WebSocket.this.out = new ProgressOutputStream(out);
                 WebSocket.this.state = State.CONNECTING;
                 super.send(out);
                 WebSocket.this.state = State.OPEN;
@@ -99,6 +100,45 @@ public abstract class NanoWSD extends NanoHTTPD {
 
         public boolean isOpen() {
             return state == State.OPEN;
+        }
+
+        /**
+         * Called on the sending thread as a frame's bytes reach the socket, at
+         * least once per PROGRESS_CHUNK_BYTES, so a large frame on a slow link
+         * still shows progress.
+         */
+        protected void onBytesWritten() {
+        }
+
+        /**
+         * Closes the connection without a close frame, which a peer that
+         * stopped reading would never take. A send or read blocked on the
+         * socket fails.
+         */
+        public void abort(String reason) {
+            if (this.handshakeRequest instanceof NanoHTTPD.HTTPSession) {
+                ((NanoHTTPD.HTTPSession) this.handshakeRequest).shutdownConnection();
+            }
+            doClose(CloseCode.GoingAway, reason, false);
+        }
+
+        private static final int PROGRESS_CHUNK_BYTES = 256 * 1024;
+
+        private final class ProgressOutputStream extends FilterOutputStream {
+            ProgressOutputStream(OutputStream out) {
+                super(out);
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) throws IOException {
+                while (len > 0) {
+                    int chunk = Math.min(len, PROGRESS_CHUNK_BYTES);
+                    out.write(b, off, chunk);
+                    off += chunk;
+                    len -= chunk;
+                    onBytesWritten();
+                }
+            }
         }
 
         public State getState() { return this.state; }
