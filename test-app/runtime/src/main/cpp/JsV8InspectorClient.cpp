@@ -818,6 +818,9 @@ void JsV8InspectorClient::HandleQueued(const InspectorQueue::Item& item) {
             for (auto& entry : rememberedEnables_) {
                 entry.second.erase(item.connectionId);
             }
+            for (auto& entry : jsDomainLastCommands_) {
+                entry.second.erase(item.connectionId);
+            }
             for (auto it = pendingJsReplies_.begin(); it != pendingJsReplies_.end();) {
                 it = it->second.connectionId == item.connectionId ? pendingJsReplies_.erase(it)
                                                                    : std::next(it);
@@ -991,6 +994,11 @@ void JsV8InspectorClient::DispatchPastJsDomains(uint64_t connectionId, const std
         // runs: that code may load ns:inspector, which takes over whatever
         // enables it finds.
         bool forgotten = false;
+        uint64_t commandMark = 0;
+        if (jsDomain && (counting || command == "disable")) {
+            commandMark = ++lastEnablerGeneration_;
+            jsDomainLastCommands_[domain][connectionId] = commandMark;
+        }
         if (command == "disable" && jsDomain) {
             forgotten = rememberedEnables_[domain].erase(connectionId) != 0;
             jsDomainEnablers_[domain].erase(connectionId);
@@ -1063,8 +1071,16 @@ void JsV8InspectorClient::DispatchPastJsDomains(uint64_t connectionId, const std
         if (enabling) {
             this->SettleJsDomainEnable(domain, connectionId, generation, false);
         }
-        if (forgotten && jsDomainRouter_.IsEmpty()) {
-            rememberedEnables_[domain].insert(connectionId);
+        // A legacy disable that failed leaves the enable it forgot, unless the
+        // frontend sent another enable or disable while the handler ran.
+        if (forgotten && hasHandler && jsDomainRouter_.IsEmpty()) {
+            auto commands = jsDomainLastCommands_.find(domain);
+            if (commands != jsDomainLastCommands_.end()) {
+                auto last = commands->second.find(connectionId);
+                if (last != commands->second.end() && last->second == commandMark) {
+                    rememberedEnables_[domain].insert(connectionId);
+                }
+            }
         }
 
         // The handler owns the command, so V8, which does not know the domain,

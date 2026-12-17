@@ -286,6 +286,9 @@ class JsV8InspectorClient : V8InspectorClient {
         // Until the router is attached: frontends that sent <Domain>.enable
         // for a domain V8 does not implement.
         std::map<std::string, std::set<uint64_t>> rememberedEnables_;
+        // Per domain V8 does not implement and frontend: a mark unique to the
+        // last enable or disable it sent.
+        std::map<std::string, std::map<uint64_t, uint64_t>> jsDomainLastCommands_;
 
         struct Subtype {
             uint64_t id;
