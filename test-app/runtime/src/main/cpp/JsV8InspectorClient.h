@@ -115,6 +115,15 @@ class JsV8InspectorClient : V8InspectorClient {
         void runMessageLoopOnPause(int context_group_id) override;
         void quitMessageLoopOnPause() override;
         double currentTimeMS() override;
+        void installAdditionalCommandLineAPI(v8::Local<v8::Context> context,
+                                             v8::Local<v8::Object> commandLineAPI) override;
+
+        // Gives `commandLineAPI` a `require` from the app root, what
+        // createRequire("app:///") returns. V8 only exposes it to evaluations
+        // that include the Command Line API, and only while the global object
+        // has no `require` of its own. Left out when it cannot be made.
+        static void InstallConsoleRequire(v8::Local<v8::Context> context,
+                                          v8::Local<v8::Object> commandLineAPI);
 
         static std::map<std::string, v8::Persistent<v8::Object>*> Domains;
 

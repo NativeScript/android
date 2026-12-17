@@ -81,6 +81,8 @@ class WorkerInspectorClient final : public v8_inspector::V8InspectorClient {
         void runMessageLoopOnPause(int contextGroupId) override;
         void quitMessageLoopOnPause() override;
         double currentTimeMS() override;
+        void installAdditionalCommandLineAPI(v8::Local<v8::Context> context,
+                                             v8::Local<v8::Object> commandLineAPI) override;
 
     private:
         static constexpr int contextGroupId = 1;
