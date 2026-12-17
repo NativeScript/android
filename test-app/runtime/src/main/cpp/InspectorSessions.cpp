@@ -4,6 +4,8 @@
 #include <src/inspector/string-util.h>
 
 #include <limits>
+#include <set>
+#include <string>
 
 #include "Runtime.h"
 #include "RuntimeState.h"
@@ -66,8 +68,24 @@ bool IsDispatchedEnvelope(const nlohmann::json& m) {
            value <= std::numeric_limits<int32_t>::max() && static_cast<int32_t>(value) == value;
 }
 
+// crdtp refuses an envelope that repeats a key; nlohmann keeps the last one.
+nlohmann::json ParseEnvelope(const std::string& message) {
+    std::set<std::string> keys;
+    bool repeated = false;
+    nlohmann::json parsed = nlohmann::json::parse(
+            message,
+            [&](int depth, nlohmann::json::parse_event_t event, nlohmann::json& value) {
+                if (depth == 1 && event == nlohmann::json::parse_event_t::key) {
+                    repeated |= !keys.insert(value.get<std::string>()).second;
+                }
+                return true;
+            },
+            false);
+    return repeated ? nlohmann::json(nlohmann::json::value_t::discarded) : parsed;
+}
+
 bool IsDispatched(const std::string& message) {
-    return IsDispatchedEnvelope(nlohmann::json::parse(message, nullptr, false));
+    return IsDispatchedEnvelope(ParseEnvelope(message));
 }
 }  // namespace
 
@@ -159,7 +177,7 @@ void InspectorSessions::TrackPause(uint64_t connectionId, Session* session, cons
     std::optional<nlohmann::json> parsed;
     auto accepted = [&]() -> const nlohmann::json* {
         if (!parsed) {
-            parsed = nlohmann::json::parse(message, nullptr, false);
+            parsed = ParseEnvelope(message);
         }
         return IsDispatchedEnvelope(*parsed) ? &*parsed : nullptr;
     };
