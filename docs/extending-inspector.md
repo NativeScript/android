@@ -57,6 +57,31 @@ responding before the 30 seconds are up.
 
 ## Implementing a domain in JavaScript
 
+Implement domains with the [`ns:inspector`](ns-builtin-modules.md#nsinspector)
+builtin module. Any number of parties (the app, `@nativescript/core`,
+plugins) can serve the same domain: the runtime keeps which frontend enabled
+which domain, events go only to the frontends that enabled theirs, and every
+command reaches a chain of handlers that each answer it or pass it on:
+
+```js
+import { emit, handle, on, provide } from "ns:inspector";
+
+provide("MyDomain");
+on("enable", "MyDomain", (session) => {
+    session.emit("MyDomain.thingChanged", { name: "first" });
+});
+handle("MyDomain.getThing", ({ name }, session, next) =>
+    things.has(name) ? { thing: things.get(name) } : next());
+
+emit("MyDomain.thingChanged", { name: "second" });
+```
+
+The section below describes the older global, `__registerDomainDispatcher`,
+which one object per domain implements alone. Both can serve the same domain;
+see [Using both](#using-both).
+
+### `__registerDomainDispatcher`
+
 Register an object for a domain with `__registerDomainDispatcher`. Its
 methods are the domain's commands:
 
@@ -78,7 +103,7 @@ The constructor runs once; a later registration for the same domain is
 ignored. Domains belong to the main thread: commands for a worker's session
 go to that worker's V8 inspector only.
 
-### Commands
+#### Commands
 
 A command whose method the object defines calls it with the command's
 `params` and the whole message, and its return value answers the command:
@@ -119,7 +144,7 @@ Commands also run while the app is paused, but promise callbacks do not:
 they run only after the resume. A command that must work at a breakpoint
 answers synchronously.
 
-### Enabling and disabling
+#### Enabling and disabling
 
 Every frontend's `<Domain>.enable` calls `enable`, so it must tolerate being
 called while the domain is already enabled. `<Domain>.disable` calls
@@ -130,7 +155,7 @@ has the domain enabled while one of its `enable` calls has succeeded or is
 still unanswered; an `enable` that throws, or that is answered later with an
 error, does not count.
 
-### Events
+#### Events
 
 `__inspectorSendEvent` sends a message with a `method`, an event, to every
 connected frontend, whether or not it enabled the domain:
@@ -139,7 +164,8 @@ connected frontend, whether or not it enabled the domain:
 __inspectorSendEvent(JSON.stringify({ method: "MyDomain.thingChanged", params: { name } }));
 ```
 
-There is no way to send an event to one frontend only.
+It cannot send an event to one frontend only; `ns:inspector`'s
+`session.emit` can.
 
 ### Commands the runtime handles
 
@@ -157,3 +183,23 @@ A message with a `sessionId` goes to that worker's V8 inspector.
 `Network.setCacheDisabled` and `Network.clearBrowserCache` are applied by
 the runtime first, then passed to a `Network` domain if the app registered
 one (see [HTTP module cache controls](ns-builtin-modules.md)).
+
+### Using both
+
+Once `ns:inspector` has loaded, it sees every command for a domain V8 does
+not implement before a `__registerDomainDispatcher` object does, except those
+the runtime handles (above):
+
+- A command without `ns:inspector` handlers, or whose last handler calls
+  `next()`, goes on to the `__registerDomainDispatcher` object, then to the
+  runtime's own answer (as for `Network.setCacheDisabled`), then to V8, which
+  answers that it does not know the method. So a handler can add to a
+  command the older object implements, or answer only some of its calls.
+- `enable` and `disable` of a domain that something `provide`s are answered
+  by the runtime and never reach the object. Those of a domain nothing
+  provides go on to the object as before.
+- A frontend that enabled a domain through the object, or sent its `enable`
+  before `ns:inspector` loaded, counts as having it enabled once the domain
+  is provided.
+- `__inspectorSendEvent` still sends to every frontend; `ns:inspector`'s
+  `emit` only to those that enabled the domain.

@@ -23,6 +23,7 @@ ROOTS = [
     "src/inspector/v8-console-message.h",
     "src/inspector/v8-inspector-session-impl.h",
     "src/inspector/string-util.h",
+    "third_party/inspector_protocol/crdtp/json.h",
 ]
 
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.MULTILINE)
@@ -82,6 +83,13 @@ def main():
             if resolve(sibling) is not None:
                 queue.append(sibling)
 
+    if missing:
+        # Checked before --dest is touched: a partial tree still compiles
+        # against the wrong V8. Usually it means --gen-dir points at a build
+        # that has not generated the inspector protocol sources yet.
+        raise SystemExit("unresolved includes:\n  " +
+                         "\n  ".join(sorted(set(missing))))
+
     # Only the vendored subtrees are replaced; anything else in --dest survives.
     for sub in ("src", "third_party", "absl"):
         shutil.rmtree(os.path.join(dest, sub), ignore_errors=True)
@@ -92,12 +100,6 @@ def main():
         shutil.copyfile(resolve(rel), out)
 
     print(f"vendored {len(seen)} files into {dest}")
-    if missing:
-        # A partial tree still compiles against the wrong V8, so this has to be
-        # loud. Usually it means --gen-dir points at a build that has not
-        # generated the inspector protocol sources yet.
-        raise SystemExit("unresolved includes:\n  " +
-                         "\n  ".join(sorted(set(missing))))
 
 
 if __name__ == "__main__":
