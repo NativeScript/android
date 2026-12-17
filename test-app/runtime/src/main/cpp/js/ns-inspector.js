@@ -372,6 +372,10 @@ const recordedDomains = [];
 // the disable listeners were not since: the clients that have the provided,
 // not alwaysEnabled, domain enabled.
 const active = new Map();
+// domain -> Set of connection ids a disposed provider served whose disable
+// listeners have not run yet. Kept out of `active` so that a provider or an
+// enable listener added meanwhile never treats them as enabled first.
+const retiring = new Map();
 
 function setFor(map, domain) {
   let set = MapPrototypeGet(map, domain);
@@ -458,6 +462,11 @@ function isActive(domain, connectionId) {
   return set !== undefined && SetPrototypeHas(set, connectionId);
 }
 
+function isRetiring(domain, connectionId) {
+  const set = MapPrototypeGet(retiring, domain);
+  return set !== undefined && SetPrototypeHas(set, connectionId);
+}
+
 // domain -> Map of connectionId -> number of enable and disable transitions.
 const transitions = new Map();
 
@@ -483,7 +492,8 @@ function nextTransition(domain, connectionId) {
 function activate(domain, connectionId, params) {
   const provider = MapPrototypeGet(providers, domain);
   if (provider === undefined || provider.alwaysEnabled || SetPrototypeHas(departed, connectionId) ||
-      !SetPrototypeHas(setFor(recorded, domain), connectionId) || isActive(domain, connectionId)) {
+      !SetPrototypeHas(setFor(recorded, domain), connectionId) || isActive(domain, connectionId) ||
+      isRetiring(domain, connectionId)) {
     return;
   }
   SetPrototypeAdd(setFor(active, domain), connectionId);
@@ -499,7 +509,10 @@ function activate(domain, connectionId, params) {
 function deactivate(domain, connectionId) {
   const set = MapPrototypeGet(active, domain);
   if (set === undefined || !SetPrototypeDelete(set, connectionId)) {
-    return;
+    const owed = MapPrototypeGet(retiring, domain);
+    if (owed === undefined || !SetPrototypeDelete(owed, connectionId)) {
+      return;
+    }
   }
   const transition = nextTransition(domain, connectionId);
   const list = MapPrototypeGet(disableListeners, domain);
@@ -663,7 +676,7 @@ const router = ObjectFreeze({
     const wasActive = [];
     for (let i = 0; i < domains.length; i++) {
       SetPrototypeDelete(MapPrototypeGet(recorded, domains[i]), connectionId);
-      if (isActive(domains[i], connectionId)) {
+      if (isActive(domains[i], connectionId) || isRetiring(domains[i], connectionId)) {
         ArrayPrototypePush(wasActive, domains[i]);
       }
     }
@@ -730,11 +743,19 @@ function provide(domain, options) {
     }
     MapPrototypeDelete(providers, domain);
     // Every client the last provider served is told it is disabled, even when
-    // a listener provides the domain again meanwhile; that replacement then
-    // serves them afresh.
-    const ids = setValues(setFor(active, domain));
+    // a listener provides the domain again meanwhile; that replacement serves
+    // each one only after it was told.
+    const served = setFor(active, domain);
+    const ids = setValues(served);
+    const owed = setFor(retiring, domain);
     for (let i = 0; i < ids.length; i++) {
-      deactivate(domain, ids[i]);
+      SetPrototypeDelete(served, ids[i]);
+      SetPrototypeAdd(owed, ids[i]);
+    }
+    for (let i = 0; i < ids.length; i++) {
+      if (SetPrototypeHas(owed, ids[i])) {
+        deactivate(domain, ids[i]);
+      }
     }
     const replacement = MapPrototypeGet(providers, domain);
     if (replacement !== undefined && !replacement.alwaysEnabled) {
