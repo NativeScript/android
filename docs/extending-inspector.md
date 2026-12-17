@@ -125,8 +125,10 @@ Every frontend's `<Domain>.enable` calls `enable`, so it must tolerate being
 called while the domain is already enabled. `<Domain>.disable` calls
 `disable` only when no other frontend still has the domain enabled; until
 then, the runtime answers it with `{}`. A frontend that leaves counts as
-having disabled its domains, but `disable` is not called for it. An `enable`
-that throws, or that is answered later with an error, does not count.
+having disabled its domains, but `disable` is not called for it. A frontend
+has the domain enabled while one of its `enable` calls has succeeded or is
+still unanswered; an `enable` that throws, or that is answered later with an
+error, does not count.
 
 ### Events
 

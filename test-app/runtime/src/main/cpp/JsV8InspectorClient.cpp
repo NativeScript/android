@@ -779,6 +779,23 @@ void JsV8InspectorClient::DrainQueued() {
     }
 }
 
+void JsV8InspectorClient::SettleJsDomainEnable(const std::string& domain, uint64_t connectionId,
+                                               uint64_t generation, bool succeeded) {
+    auto domainIt = jsDomainEnablers_.find(domain);
+    if (domainIt == jsDomainEnablers_.end()) {
+        return;
+    }
+    auto it = domainIt->second.find(connectionId);
+    if (it == domainIt->second.end() || it->second.generation != generation) {
+        return;
+    }
+    it->second.unanswered--;
+    it->second.succeeded = it->second.succeeded || succeeded;
+    if (it->second.unanswered == 0 && !it->second.succeeded) {
+        domainIt->second.erase(it);
+    }
+}
+
 void JsV8InspectorClient::HandleQueued(const InspectorQueue::Item& item) {
     switch (item.kind) {
         case InspectorQueue::Item::Kind::kConnect:
@@ -908,26 +925,25 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId, const s
             }
         }
 
-        // Recorded before the call: the handler may pause, and during the
+        // Counted before the call: the handler may pause, and during the
         // pause another frontend may disable the domain, or this one leave.
-        bool enabling = hasHandler && command == "enable" &&
-                        jsDomainEnablers_[domain].emplace(connectionId, false).second;
+        bool enabling = hasHandler && command == "enable";
+        uint64_t generation = 0;
+        if (enabling) {
+            auto& enablers = jsDomainEnablers_[domain];
+            auto it = enablers.find(connectionId);
+            if (it == enablers.end()) {
+                it = enablers.emplace(connectionId, JsDomainEnabler{++lastEnablerGeneration_}).first;
+            }
+            it->second.unanswered++;
+            generation = it->second.generation;
+        }
 
         int64_t handlerId = 0;
         if (hasHandler) {
             handlerId = ++lastJsRequestId_;
-            // Only the latest enable's outcome decides; an earlier one still
-            // unanswered hands its claim on.
-            bool claims = enabling;
-            if (command == "enable") {
-                for (auto& pending : pendingJsReplies_) {
-                    if (pending.second.connectionId == connectionId && pending.second.enabledDomain == domain) {
-                        pending.second.enabledDomain.clear();
-                        claims = true;
-                    }
-                }
-            }
-            pendingJsReplies_[handlerId] = {connectionId, requestId, claims ? domain : std::string()};
+            pendingJsReplies_[handlerId] = {connectionId, requestId,
+                                            enabling ? domain : std::string(), generation};
             argObject->Set(context, tns::ArgConverter::ConvertToV8String(isolate, "id"),
                            v8::Number::New(isolate, static_cast<double>(handlerId)))
                     .Check();
@@ -937,43 +953,30 @@ void JsV8InspectorClient::DispatchFrontendMessage(uint64_t connectionId, const s
         std::optional<std::string> thrownMessage;
         bool success = this->CallDomainHandlerFunction(context, domainMethodFunc, argObject,
                                                        domainDebugger, result, thrownMessage);
-        if (enabling) {
-            auto& enablers = jsDomainEnablers_[domain];
-            auto it = enablers.find(connectionId);
-            // Not if it is gone, or a nested enable from the frontend finished.
-            if (it != enablers.end() && !it->second) {
-                if (success) {
-                    it->second = true;
-                } else {
-                    enablers.erase(it);
-                }
-            }
-        } else if (success && hasHandler && command == "enable") {
-            auto& enablers = jsDomainEnablers_[domain];
-            auto it = enablers.find(connectionId);
-            if (it != enablers.end()) {
-                it->second = true;
-            }
-        }
 
         if (success) {
             auto returnString = GetReturnMessageFromDomainHandlerResult(result, requestId);
-            if (!returnString.empty()) {
+            std::optional<std::string> networkReply;
+            if (returnString.empty()) {
+                networkReply = MainSessionNetworkCacheReply(message);
+            }
+            // Otherwise the handler answers later, and that answer settles it.
+            if (!returnString.empty() || networkReply) {
                 pendingJsReplies_.erase(handlerId);
-                this->SendToConnection(connectionId, returnString);
-            } else if (auto reply = MainSessionNetworkCacheReply(message)) {
-                pendingJsReplies_.erase(handlerId);
-                this->SendRawToConnection(connectionId, *reply);
+                if (enabling) {
+                    this->SettleJsDomainEnable(domain, connectionId, generation, true);
+                }
+                if (networkReply) {
+                    this->SendRawToConnection(connectionId, *networkReply);
+                } else {
+                    this->SendToConnection(connectionId, returnString);
+                }
             }
             return;
         }
-        // A failed enable that holds the claim takes the ownership back.
-        auto failed = pendingJsReplies_.find(handlerId);
-        if (failed != pendingJsReplies_.end()) {
-            if (!failed->second.enabledDomain.empty()) {
-                jsDomainEnablers_[failed->second.enabledDomain].erase(connectionId);
-            }
-            pendingJsReplies_.erase(failed);
+        pendingJsReplies_.erase(handlerId);
+        if (enabling) {
+            this->SettleJsDomainEnable(domain, connectionId, generation, false);
         }
 
         // The handler owns the command, so V8, which does not know the domain,
@@ -1552,8 +1555,9 @@ void JsV8InspectorClient::inspectorSendEventCallback(const FunctionCallbackInfo<
             }
             parsed["id"] = it->second.id;
             uint64_t connectionId = it->second.connectionId;
-            if (parsed.contains("error") && !it->second.enabledDomain.empty()) {
-                client->jsDomainEnablers_[it->second.enabledDomain].erase(connectionId);
+            if (!it->second.enableDomain.empty()) {
+                client->SettleJsDomainEnable(it->second.enableDomain, connectionId,
+                                             it->second.enableGeneration, !parsed.contains("error"));
             }
             client->pendingJsReplies_.erase(it);
             client->SendToConnection(connectionId, JsonDump(parsed));
