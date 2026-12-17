@@ -125,12 +125,6 @@ function checkParams(params) {
   }
 }
 
-// Reads `then`, which may be a getter that throws.
-function isThenable(value) {
-  return value !== null && (typeof value === "object" || typeof value === "function") &&
-    typeof value.then === "function";
-}
-
 // The text of anything thrown, whatever it is.
 function messageOf(error) {
   try {
@@ -185,8 +179,10 @@ function disposable(dispose) {
     : { dispose: run, [SymbolDispose]: run });
 }
 
-// connectionId -> Session, for the frontends JS has been handed.
+// connectionId -> Session, for the frontends this module has a Session for.
 const sessions = new Map();
+// Connection ids whose Session app code was handed, which on("close") is for.
+const exposed = new Set();
 // Connection ids are never reused, so one that left stays left.
 const departed = new Set();
 
@@ -278,6 +274,16 @@ function sessionFor(connectionId) {
   return session;
 }
 
+// The Session of `connectionId`, for app code. Disable listeners still get it
+// while the client leaves, before it is dropped from `sessions`.
+function exposedSession(connectionId) {
+  const session = sessionFor(connectionId);
+  if (MapPrototypeGet(sessions, connectionId) === session) {
+    SetPrototypeAdd(exposed, connectionId);
+  }
+  return session;
+}
+
 function reply(session, id, result) {
   if (session.closed) {
     return;
@@ -321,32 +327,37 @@ function replyError(session, id, error) {
     }
   }
   const message = messageOf(error);
-  send(Session.connectionId(session), JSONStringify({
-    id,
-    error: { code, message: message || "Internal error" },
-  }));
+  // Spelled out, like the result: an object here would go through any
+  // toJSON the app installed on Object.prototype.
+  send(Session.connectionId(session),
+    `{"id":${JSONStringify(id)},"error":{"code":${code},"message":${JSONStringify(message || "Internal error")}}}`);
 }
 
 // Calls onResult or onError once `value` settles, right away when it is not
 // a promise.
 function whenSettled(value, onResult, onError) {
-  let thenable;
+  let then;
   try {
-    thenable = isThenable(value);
+    // `then` may be a getter, which may throw, and is read once: what it
+    // returned is what the value is adopted with.
+    then = value !== null && (typeof value === "object" || typeof value === "function")
+      ? value.then
+      : undefined;
   } catch (error) {
     onError(error);
     return;
   }
-  if (!thenable) {
+  if (typeof then !== "function") {
     onResult(value);
     return;
   }
-  try {
-    // Reads `constructor`, which may be a getter that throws.
-    PromisePrototypeThen(PromiseResolve(value), onResult, onError);
-  } catch (error) {
-    onError(error);
-  }
+  const adopt = {
+    __proto__: null,
+    then(resolve, reject) {
+      return FunctionPrototypeCall(then, value, resolve, reject);
+    },
+  };
+  PromisePrototypeThen(PromiseResolve(adopt), onResult, onError);
 }
 
 // --- Enable state ---------------------------------------------------------
@@ -471,15 +482,18 @@ function nextTransition(domain, connectionId) {
 // enabled it, and the listeners have not been told yet.
 function activate(domain, connectionId, params) {
   const provider = MapPrototypeGet(providers, domain);
-  const session = sessionFor(connectionId);
-  if (provider === undefined || provider.alwaysEnabled || session.closed ||
+  if (provider === undefined || provider.alwaysEnabled || SetPrototypeHas(departed, connectionId) ||
       !SetPrototypeHas(setFor(recorded, domain), connectionId) || isActive(domain, connectionId)) {
     return;
   }
   SetPrototypeAdd(setFor(active, domain), connectionId);
   const transition = nextTransition(domain, connectionId);
-  fire(MapPrototypeGet(enableListeners, domain),
-    () => transitionOf(domain, connectionId) === transition, session, params);
+  const list = MapPrototypeGet(enableListeners, domain);
+  if (list === undefined || list.length === 0) {
+    return;
+  }
+  fire(list, () => transitionOf(domain, connectionId) === transition,
+    exposedSession(connectionId), params);
 }
 
 function deactivate(domain, connectionId) {
@@ -492,7 +506,7 @@ function deactivate(domain, connectionId) {
   if (list === undefined || list.length === 0) {
     return;
   }
-  const session = sessionFor(connectionId);
+  const session = exposedSession(connectionId);
   // Once its close listeners ran, the client is gone for good.
   fire(list, () => transitionOf(domain, connectionId) === transition &&
     (!session.closed || MapPrototypeGet(sessions, connectionId) === session), session);
@@ -578,7 +592,7 @@ function dispatchCommand(connectionId, id, method, params, message) {
   if (list === undefined || list.length === 0) {
     return false;
   }
-  const invocation = new Invocation(sessionFor(connectionId), id, method, message,
+  const invocation = new Invocation(exposedSession(connectionId), id, method, message,
     ArrayPrototypeSlice(list));
   let result;
   let threw = false;
@@ -602,15 +616,15 @@ function dispatchCommand(connectionId, id, method, params, message) {
 }
 
 function dispatchEnable(connectionId, id, domain, enable, params) {
-  if (enable) {
-    SetPrototypeAdd(setFor(recorded, domain), connectionId);
-  } else {
+  if (!enable) {
     SetPrototypeDelete(setFor(recorded, domain), connectionId);
   }
   if (MapPrototypeGet(providers, domain) === undefined) {
+    // Passed on; the runtime calls `enabled` once an enable stands.
     return false;
   }
   if (enable) {
+    SetPrototypeAdd(setFor(recorded, domain), connectionId);
     activate(domain, connectionId, params === undefined ? {} : params);
   } else {
     deactivate(domain, connectionId);
@@ -621,7 +635,9 @@ function dispatchEnable(connectionId, id, domain, enable, params) {
 
 const router = ObjectFreeze({
   __proto__: null,
-  // A legacy enable succeeded, maybe one this module loaded during. Idempotent.
+  // An enable this module passed on stands: a legacy handler accepted it, or
+  // nothing handles the domain yet. Maybe one this module loaded during.
+  // Idempotent.
   enabled(connectionId, domain) {
     if (SetPrototypeHas(departed, connectionId)) {
       return;
@@ -664,7 +680,9 @@ const router = ObjectFreeze({
       deactivate(wasActive[i], connectionId);
     }
     MapPrototypeDelete(sessions, connectionId);
-    fire(closeListeners, () => true, session);
+    if (SetPrototypeDelete(exposed, connectionId)) {
+      fire(closeListeners, () => true, session);
+    }
     for (let i = 0; i < domains.length; i++) {
       const counts = MapPrototypeGet(transitions, domains[i]);
       if (counts !== undefined) {
@@ -711,10 +729,19 @@ function provide(domain, options) {
       return;
     }
     MapPrototypeDelete(providers, domain);
+    // Every client the last provider served is told it is disabled, even when
+    // a listener provides the domain again meanwhile; that replacement then
+    // serves them afresh.
     const ids = setValues(setFor(active, domain));
-    // Stops if a listener provides the domain again.
-    for (let i = 0; i < ids.length && MapPrototypeGet(providers, domain) === undefined; i++) {
+    for (let i = 0; i < ids.length; i++) {
       deactivate(domain, ids[i]);
+    }
+    const replacement = MapPrototypeGet(providers, domain);
+    if (replacement !== undefined && !replacement.alwaysEnabled) {
+      const again = setValues(setFor(recorded, domain));
+      for (let i = 0; i < again.length && MapPrototypeGet(providers, domain) === replacement; i++) {
+        activate(domain, again[i], undefined);
+      }
     }
   });
 }
@@ -778,7 +805,8 @@ function on(event, domainOrListener, listener) {
       ArrayPrototypePush(marks, transitionOf(domain, ids[i]));
     }
     for (let i = 0; i < ids.length; i++) {
-      fire([entry], () => transitionOf(domain, ids[i]) === marks[i], sessionFor(ids[i]), undefined);
+      fire([entry], () => transitionOf(domain, ids[i]) === marks[i] && isActive(domain, ids[i]) &&
+        !SetPrototypeHas(departed, ids[i]), exposedSession(ids[i]), undefined);
     }
   }
   return result;
@@ -810,7 +838,7 @@ function emit(method, params) {
     if (!isEnabledFor(domain, ids[i])) {
       continue;
     }
-    const built = FunctionPrototypeCall(params, undefined, sessionFor(ids[i]));
+    const built = FunctionPrototypeCall(params, undefined, exposedSession(ids[i]));
     if (built === undefined) {
       continue;
     }
@@ -841,7 +869,7 @@ function listSessions(domain) {
   const ids = domain === undefined ? connections() : enabledIds(domain);
   const result = [];
   for (let i = 0; i < ids.length; i++) {
-    ArrayPrototypePush(result, sessionFor(ids[i]));
+    ArrayPrototypePush(result, exposedSession(ids[i]));
   }
   return result;
 }

@@ -1206,7 +1206,8 @@ Rules:
   enabled while it is provided and the client's last `enable` was not
   followed by a `disable`. An unprovided domain's `enable` and `disable` go
   on to a `__registerDomainDispatcher` handler of the domain, or to V8, which
-  answers that it does not know them.
+  answers that it does not know them; an `enable` that handler refuses does
+  not count once the domain is provided.
 - **`on("enable")` runs when a client comes to have a domain enabled**: on
   its `enable`, with that command's params; when the domain becomes
   provided, and when the listener is added, with `undefined` params for each
@@ -1215,7 +1216,9 @@ Rules:
   `enable`, and a promise they return is ignored.
 - **`on("disable")` runs when a client stops having it enabled**: on its
   `disable`, when it leaves (with `session.closed` already true), and for
-  every enabled client when the last provider disposes.
+  every enabled client when the last provider disposes, even if a listener
+  provides the domain again meanwhile; the new provider then runs
+  `on("enable")` for them afresh.
 - **An `alwaysEnabled` domain** counts every connected client as enabled.
   Its `enable` and `disable` are acknowledged with `{}` and run no listener.
   The providers of a domain must agree on `alwaysEnabled`; `provide` throws
@@ -1255,7 +1258,8 @@ Rules:
   in that client's console. Once the client has left, `emit` does nothing
   and the object methods throw.
 - **`on("close")`** runs once for every client this module handed out, as a
-  listener or handler argument or from `sessions()`, when it leaves, after
+  listener, handler or `emit` params function argument or from
+  `sessions()`, when it leaves, after
   its `on("disable")` listeners. Cleanup that must happen belongs there.
 - **The runtime sees some commands first.** It answers
   `Network.loadNetworkResource`, `IO.*`, `Tracing.*` and `Target.*` itself,
