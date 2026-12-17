@@ -2032,7 +2032,7 @@ void JsV8InspectorClient::consoleLogCallback(Isolate* isolate, ConsoleAPIType me
     // logging never reaches the root client.
     WorkerWrapper* worker = WorkerWrapper::FromIsolate(isolate);
     if (worker != nullptr) {
-        worker->ConsoleLog(method, args);
+        worker->ConsoleLog(isolate, method, args);
         return;
     }
 

@@ -1016,11 +1016,24 @@ void WorkerWrapper::DestroyInspector() {
     delete client;
 }
 
-void WorkerWrapper::ConsoleLog(v8_inspector::ConsoleAPIType method,
+void WorkerWrapper::ConsoleLog(Isolate* isolate, v8_inspector::ConsoleAPIType method,
                                const std::vector<Local<Value>>& args) {
     std::lock_guard<std::recursive_mutex> lock(inspectorMutex_);
-    if (inspector_ != nullptr) {
-        inspector_->consoleLog(method, args);
+    if (inspector_ == nullptr) {
+        return;
+    }
+    inspector_->consoleLog(method, args);
+    // V8's inspector runs the arguments' getters and conversions while it
+    // builds and reports the message, and its later API calls clear a
+    // termination raised in them: request it again so that it reaches the
+    // caller's JS. Keyed on the loop's flag because isTerminating_ also goes
+    // up for a close() that is shutting down, whose __runOnMainThread
+    // callbacks may still log.
+    if (isTerminating_ && !isolate->IsExecutionTerminating()) {
+        auto loop = NativeScriptPlatform::Instance()->LookupEventLoop(isolate);
+        if (loop != nullptr && loop->TerminationRequested()) {
+            isolate->TerminateExecution();
+        }
     }
 }
 #endif

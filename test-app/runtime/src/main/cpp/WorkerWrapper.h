@@ -189,7 +189,7 @@ public:
      * __runOnMainThread. Forwards to the worker's inspector so the log
      * reaches DevTools' worker target.
      */
-    void ConsoleLog(v8_inspector::ConsoleAPIType method,
+    void ConsoleLog(v8::Isolate* isolate, v8_inspector::ConsoleAPIType method,
                     const std::vector<v8::Local<v8::Value>>& args);
 #endif
 
