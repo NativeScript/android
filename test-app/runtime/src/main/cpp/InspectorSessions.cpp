@@ -95,7 +95,7 @@ class InspectorSessions::Channel final : public V8Inspector::Channel {
             : output_(output), connectionId_(connectionId), session_(session) {}
 
         void sendResponse(int callId, std::unique_ptr<StringBuffer> message) override {
-            if (!session_.terminateCalls.empty()) {
+            if (!session_.terminateCalls.empty() && !session_.internalDispatch) {
                 session_.terminateCalls.erase(callId);
             }
             output_(connectionId_, toString16(message->string()).utf8());
@@ -303,7 +303,9 @@ void InspectorSessions::Disconnect(uint64_t connectionId) {
         session->closing = true;
         session->debuggerEnabled = false;
         session->pausePending = false;
+        session->internalDispatch = true;
         this->DispatchTo(session, kDisableDebugger);
+        session->internalDispatch = false;
     }
 }
 

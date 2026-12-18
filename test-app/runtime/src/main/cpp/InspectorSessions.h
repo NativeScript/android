@@ -76,6 +76,9 @@ class InspectorSessions {
             bool pausePending = false;
             // Ids of the Runtime.terminateExecution calls not answered yet.
             std::set<int> terminateCalls;
+            // Dispatching the runtime's own command, whose id a frontend may
+            // also use.
+            bool internalDispatch = false;
         };
 
         // V8 keeps a pending pause, and the step in progress, per thread, and
