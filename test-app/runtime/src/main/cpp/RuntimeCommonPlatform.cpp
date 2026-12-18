@@ -50,14 +50,6 @@ namespace {
 // replaced: every runtime in the process loads with the same configuration.
 std::shared_ptr<const nativescript::common::LoaderConfig> g_loaderConfig;
 
-#ifdef APPLICATION_IN_DEBUG
-// Never destroyed: pool and worker threads may read files during exit.
-std::mutex& LiveSyncMutex() {
-    static auto* mutex = new std::mutex();
-    return *mutex;
-}
-#endif
-
 // Reads exactly `size` bytes, then requires end of file: a file that shrank or
 // grew since its size was taken would otherwise read as a mix of versions.
 bool ReadExactly(int fd, size_t size, std::string& out) {
@@ -126,18 +118,6 @@ void InitLoaderConfig(std::string appRoot, std::string codeCacheDir,
         g_loaderConfig =
             std::make_shared<const nativescript::common::LoaderConfig>(std::move(config));
     });
-}
-
-void LockAppFilesForLiveSync() {
-#ifdef APPLICATION_IN_DEBUG
-    LiveSyncMutex().lock();
-#endif
-}
-
-void UnlockAppFilesForLiveSync() {
-#ifdef APPLICATION_IN_DEBUG
-    LiveSyncMutex().unlock();
-#endif
 }
 
 }  // namespace tns
@@ -231,9 +211,6 @@ std::optional<FileInfo> Stat(std::string_view logicalPath) {
 }
 
 bool ReadFile(std::string_view logicalPath, std::string& out) {
-#ifdef APPLICATION_IN_DEBUG
-    std::lock_guard<std::mutex> lock(LiveSyncMutex());
-#endif
     const std::string path(logicalPath);
     const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {

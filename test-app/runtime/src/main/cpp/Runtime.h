@@ -286,9 +286,6 @@ class Runtime {
         // sets it.
         bool IsDestroyed() const { return m_destroyed; }
 
-        void Lock();
-        void Unlock();
-
         int GetId();
 
         v8::Local<v8::Context> GetContext();

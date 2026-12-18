@@ -335,14 +335,6 @@ std::string Runtime::ReadFileText(const std::string& filePath, bool& ok) {
   return content;
 }
 
-void Runtime::Lock() {
-  LockAppFilesForLiveSync();
-}
-
-void Runtime::Unlock() {
-  UnlockAppFilesForLiveSync();
-}
-
 void Runtime::RunMainModule(const std::string& filePath) {
   auto context = this->GetContext();
   v8::Context::Scope contextScope(context);
