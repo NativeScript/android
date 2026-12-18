@@ -2032,7 +2032,7 @@ void JsV8InspectorClient::consoleLogCallback(Isolate* isolate, ConsoleAPIType me
     // logging never reaches the root client.
     WorkerWrapper* worker = WorkerWrapper::FromIsolate(isolate);
     if (worker != nullptr) {
-        worker->ConsoleLog(method, args);
+        worker->ConsoleLog(isolate, method, args);
         return;
     }
 
@@ -2059,6 +2059,13 @@ void JsV8InspectorClient::consoleLogCallback(Isolate* isolate, ConsoleAPIType me
     // on Runtime.enable, so anything logged before a frontend attaches shows
     // up as console history.
     impl->ensureConsoleMessageStorage(contextGroupId)->addMessage(std::move(msg));
+
+    // V8 clears a termination raised in the arguments' getters when it
+    // converts the next argument or wraps them for a session. One a frontend
+    // asked for is requested again; V8 cancels it when it answers the call.
+    if (client->sessions_->TerminationRequested() && !isolate->IsExecutionTerminating()) {
+        isolate->TerminateExecution();
+    }
 }
 
 void JsV8InspectorClient::registerDomainDispatcherCallback(const FunctionCallbackInfo<Value>& args) {

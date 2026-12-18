@@ -651,6 +651,13 @@ bool NativeScriptException::ContainUncaughtCallbackException(Isolate* isolate,
     return false;
   }
 
+  // A terminated callback was stopped, not failed: there is nothing to
+  // report, and nothing for the Java caller to throw.
+  if (tc.HasTerminated() || !tc.CanContinue()) {
+    tc.Reset();
+    return true;
+  }
+
   Local<Value> error = tc.Exception();
   if (error.IsEmpty()) {
     return false;

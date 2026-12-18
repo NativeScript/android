@@ -91,10 +91,13 @@ bool IsDispatched(const std::string& message) {
 
 class InspectorSessions::Channel final : public V8Inspector::Channel {
     public:
-        Channel(const Output& output, uint64_t connectionId)
-            : output_(output), connectionId_(connectionId) {}
+        Channel(const Output& output, uint64_t connectionId, Session& session)
+            : output_(output), connectionId_(connectionId), session_(session) {}
 
         void sendResponse(int callId, std::unique_ptr<StringBuffer> message) override {
+            if (!session_.terminateCalls.empty() && !session_.internalDispatch) {
+                session_.terminateCalls.erase(callId);
+            }
             output_(connectionId_, toString16(message->string()).utf8());
         }
 
@@ -107,6 +110,7 @@ class InspectorSessions::Channel final : public V8Inspector::Channel {
     private:
         const Output& output_;
         uint64_t connectionId_;
+        Session& session_;
 };
 
 InspectorSessions::InspectorSessions(Isolate* isolate, int contextGroupId, Output output)
@@ -212,6 +216,11 @@ void InspectorSessions::TrackPause(uint64_t connectionId, Session* session, cons
         if (m != nullptr && boolParam(*m, "active") == false) {
             session->pausePending = false;
         }
+    } else if (method == "Runtime.terminateExecution") {
+        // Before the dispatch, which answers at once a call V8 turns down.
+        if (const nlohmann::json* m = accepted()) {
+            session->terminateCalls.insert(static_cast<int>(m->at("id").get<double>()));
+        }
     } else if (method == "Debugger.pause") {
         if (accepted()) {
             session->pausePending = session->debuggerEnabled && !paused_;
@@ -239,7 +248,7 @@ void InspectorSessions::Connect(V8Inspector* inspector, uint64_t connectionId) {
     HandleScope handle_scope(isolate_);
 
     auto entry = std::make_unique<Session>();
-    entry->channel = std::make_unique<Channel>(output_, connectionId);
+    entry->channel = std::make_unique<Channel>(output_, connectionId, *entry);
     entry->session = inspector->connect(contextGroupId_, entry->channel.get(), {},
                                         V8Inspector::kFullyTrusted);
     sessions_.emplace(connectionId, std::move(entry));
@@ -294,7 +303,9 @@ void InspectorSessions::Disconnect(uint64_t connectionId) {
         session->closing = true;
         session->debuggerEnabled = false;
         session->pausePending = false;
+        session->internalDispatch = true;
         this->DispatchTo(session, kDisableDebugger);
+        session->internalDispatch = false;
     }
 }
 
@@ -339,6 +350,15 @@ bool InspectorSessions::Has(uint64_t connectionId) const {
 V8InspectorSession* InspectorSessions::Find(uint64_t connectionId) const {
     auto it = sessions_.find(connectionId);
     return it != sessions_.end() && !it->second->closing ? it->second->session.get() : nullptr;
+}
+
+bool InspectorSessions::TerminationRequested() const {
+    for (const auto& entry : sessions_) {
+        if (!entry.second->terminateCalls.empty()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void InspectorSessions::Destroy(uint64_t connectionId) {

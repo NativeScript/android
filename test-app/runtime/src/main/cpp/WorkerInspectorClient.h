@@ -18,6 +18,34 @@
 namespace tns {
 
 /*
+ * A worker inspector's incoming queue and its terminating flag, shared by the
+ * client and its WorkerWrapper so that WorkerWrapper::Terminate reaches them
+ * without the client, which the worker thread deletes on its own schedule.
+ */
+class WorkerInspectorInbox {
+    public:
+        InspectorQueue& Queue() {
+            return queue_;
+        }
+
+        // Any thread. Sticky: the client drops all inspector work from then
+        // on. The flag goes up before the wake, so a pause loop that read it
+        // just before waiting still returns from that wait.
+        void Terminate() {
+            terminating_ = true;
+            queue_.Wake();
+        }
+
+        bool Terminating() const {
+            return terminating_;
+        }
+
+    private:
+        InspectorQueue queue_;
+        std::atomic<bool> terminating_{false};
+};
+
+/*
  * V8 inspector for a single worker isolate, exposed to Chrome DevTools as a
  * child target ("Target.attachedToTarget") and addressed with flat-session
  * CDP messages (a top-level "sessionId" field). One instance per worker, with
@@ -26,7 +54,7 @@ namespace tns {
  *
  * Threading: constructed and destroyed on the worker's own thread, and fed
  * under the worker isolate's Locker. Other threads interact only through
- * PushMessage/PushDisconnect/NotifyTerminating. Incoming messages are queued
+ * PushMessage/PushDisconnect and the shared inbox. Incoming messages are queued
  * and drained via an eventfd registered on the worker's ALooper (the same
  * mechanism as the worker's message inbox); while paused, a nested loop on
  * the paused thread pumps the same queue (the looper is NOT re-entered, so
@@ -38,7 +66,7 @@ class WorkerInspectorClient final : public v8_inspector::V8InspectorClient {
     public:
         // Worker thread, with the worker isolate locked and its context created.
         WorkerInspectorClient(int workerId, v8::Isolate* isolate, ALooper* workerLooper,
-                              const std::string& url);
+                              const std::string& url, std::shared_ptr<WorkerInspectorInbox> inbox);
         ~WorkerInspectorClient() override;
 
         int WorkerId() const {
@@ -62,10 +90,6 @@ class WorkerInspectorClient final : public v8_inspector::V8InspectorClient {
 
         // Any thread. Drops the frontend's session.
         void PushDisconnect(uint64_t connectionId);
-
-        // Any thread. Unblocks a paused worker and makes it drop all inspector
-        // work; used by WorkerWrapper::Terminate together with TerminateExecution.
-        void NotifyTerminating();
 
         // The thread running the worker's JS, from the interrupt PushMessage
         // requests.
@@ -94,6 +118,9 @@ class WorkerInspectorClient final : public v8_inspector::V8InspectorClient {
         void WakeWorker();
         void HandleIncoming(const InspectorQueue::Item& item);
         void SendWrapped(uint64_t connectionId, const std::string& message);
+        bool Dying() const {
+            return inbox_->Terminating();
+        }
 
         v8::Local<v8::Context> ensureDefaultContextInGroup(int contextGroupId) override;
 
@@ -109,9 +136,9 @@ class WorkerInspectorClient final : public v8_inspector::V8InspectorClient {
         std::unique_ptr<InspectorSessions> sessions_;
         v8::Persistent<v8::Context> context_;
 
-        InspectorQueue incoming_;  // taken from only under the Locker
+        const std::shared_ptr<WorkerInspectorInbox> inbox_;
+        InspectorQueue& incoming_;  // inbox_'s; taken from only under the Locker
 
-        std::atomic<bool> dying_{false};
         std::atomic<bool> pauseTerminated_{false};
         // Written by the pause loop's thread; see JsV8InspectorClient.
         std::atomic<bool> runningPauseLoop_{false};

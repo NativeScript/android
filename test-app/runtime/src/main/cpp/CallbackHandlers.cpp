@@ -2279,10 +2279,14 @@ static void ExtractTryCatchInfo(Isolate *isolate, Local<Context> context, TryCat
 
 void CallbackHandlers::CallWorkerScopeOnErrorHandle(Isolate *isolate, TryCatch &tc) {
     try {
+        // A termination is not an error, whoever asked for it: terminate(),
+        // or a DevTools Runtime.terminateExecution, which leaves the worker
+        // running.
+        if (tc.HasTerminated() || !tc.CanContinue()) {
+            return;
+        }
         auto wrapper = WorkerWrapper::FromIsolate(isolate);
         if (wrapper != nullptr && wrapper->IsTerminating()) {
-            // The worker was terminated mid-execution (e.g. terminate()
-            // interrupting a busy loop) - nothing to report.
             return;
         }
 

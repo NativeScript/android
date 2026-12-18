@@ -171,6 +171,9 @@ static std::string inspectValue(v8::Isolate* isolate, const v8::Local<v8::Value>
                 result->IsString()) {
             return ArgConverter::ConvertToString(result.As<v8::String>());
         }
+        if (tc.HasTerminated()) {
+            return "";
+        }
     }
 
     // Init failed or the formatter threw: degrade to V8's own short description.
@@ -207,7 +210,9 @@ void Console::sendToADBLogcat(const std::string& message, android_LogPriority lo
 }
 
 void Console::sendToDevToolsFrontEnd(v8::Isolate* isolate, ConsoleAPIType method, const v8::FunctionCallbackInfo<v8::Value>& args) {
-    if (!m_callback) {
+    // The inspector converts the arguments through V8's API; see
+    // buildLogString.
+    if (!m_callback || isolate->IsExecutionTerminating()) {
         return;
     }
 
@@ -221,7 +226,7 @@ void Console::sendToDevToolsFrontEnd(v8::Isolate* isolate, ConsoleAPIType method
 }
 
 void Console::sendToDevToolsFrontEnd(v8::Isolate* isolate, ConsoleAPIType method, const std::string& message) {
-    if (!m_callback) {
+    if (!m_callback || isolate->IsExecutionTerminating()) {
         return;
     }
 
@@ -271,13 +276,20 @@ std::string buildLogString(const v8::FunctionCallbackInfo<v8::Value>& info, int 
                 result->IsString()) {
             return ArgConverter::ConvertToString(result.As<v8::String>());
         }
+        // V8's API entry points that may run JS clear a pending exception,
+        // termination included, so once formatting is terminated nothing may
+        // call back into V8: the termination would be lost and the app's code
+        // would run on.
+        if (tc.HasTerminated()) {
+            return "";
+        }
     }
 
     // ns:util unavailable or the formatter threw: per-argument rendering.
     std::stringstream ss;
 
     if (argLen) {
-        for (int i = startingIndex; i < argLen; i++) {
+        for (int i = startingIndex; i < argLen && !isolate->IsExecutionTerminating(); i++) {
             // separate args with a space
             if (i != 0) {
                 ss << " ";

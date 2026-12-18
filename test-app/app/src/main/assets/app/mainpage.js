@@ -40,6 +40,7 @@ require("./tests/testWorkerOptions");
 require("./tests/testWorkerEntryNames");
 require("./tests/testWorkerResourceLimits");
 require("./tests/testWorkerNestedConsole");
+require("./tests/testWorkerTerminateInConsole");
 require("./tests/testWorkerConcurrentStartup");
 require("./tests/testMessaging");
 require("./tests/testInterfaceDefaultMethods");

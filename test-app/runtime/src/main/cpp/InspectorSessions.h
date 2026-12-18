@@ -58,6 +58,11 @@ class InspectorSessions {
         // The frontend's session, or null once it is gone or closing.
         v8_inspector::V8InspectorSession* Find(uint64_t connectionId) const;
 
+        // Whether a frontend's Runtime.terminateExecution is in progress. V8
+        // answers it only once it has cancelled the termination, so this goes
+        // false no later than the termination itself.
+        bool TerminationRequested() const;
+
     private:
         class Channel;
         struct Session {
@@ -69,6 +74,11 @@ class InspectorSessions {
             bool runtimeEnabled = false;
             // Asked for a pause that has not happened yet.
             bool pausePending = false;
+            // Ids of the Runtime.terminateExecution calls not answered yet.
+            std::set<int> terminateCalls;
+            // Dispatching the runtime's own command, whose id a frontend may
+            // also use.
+            bool internalDispatch = false;
         };
 
         // V8 keeps a pending pause, and the step in progress, per thread, and
