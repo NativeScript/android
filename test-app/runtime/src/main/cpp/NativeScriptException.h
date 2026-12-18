@@ -106,7 +106,8 @@ class NativeScriptException : public std::exception {
    * __runOnMainThread / frame callback). Returns true when the error was
    * CONTAINED - reported through the WHATWG pipeline (`error` event ->
    * legacy hook -> log) with the TryCatch reset, and the caller should
-   * proceed with a default value. Returns false when the caller must
+   * proceed with a default value. A termination outside a JS-initiated chain
+   * is contained without a report. Returns false when the caller must
    * propagate the exception to Java: the chain is JS-initiated (a JS frame
    * is waiting for it below the boundary), the throw is a branded
    * interop.escapeException (explicit forward), or uncaughtErrorPolicy is
