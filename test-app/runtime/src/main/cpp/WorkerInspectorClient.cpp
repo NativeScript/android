@@ -295,6 +295,11 @@ void WorkerInspectorClient::consoleLog(ConsoleAPIType method,
     // early onmessage work) before DevTools attaches and enables a session;
     // delivering straight to the runtime agent would silently drop all of it.
     impl->ensureConsoleMessageStorage(contextGroupId)->addMessage(std::move(msg));
+
+    // See JsV8InspectorClient::consoleLogCallback.
+    if (sessions_->TerminationRequested() && !isolate_->IsExecutionTerminating()) {
+        isolate_->TerminateExecution();
+    }
 }
 
 Local<Context> WorkerInspectorClient::ensureDefaultContextInGroup(int contextGroupId) {
