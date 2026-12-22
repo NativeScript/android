@@ -1,3 +1,167 @@
+# [9.2.0](https://github.com/NativeScript/android/compare/v9.1.3...v9.2.0) (2026-12-22)
+
+
+### Bug Fixes
+
+* keep ErrorReportActivity content below the status bar on edge-to-edge ([#2054](https://github.com/NativeScript/android/issues/2054)) ([8f3fe3a](https://github.com/NativeScript/android/commit/8f3fe3a719468b50666ee692279bf622df6ac44f)), closes [#2053](https://github.com/NativeScript/android/issues/2053)
+* keep terminations that land inside console.log ([#2208](https://github.com/NativeScript/android/issues/2208)) ([6e96e27](https://github.com/NativeScript/android/commit/6e96e273d0b486cc6e82770d743dda9ee734d34d))
+* **runtime:** bound HTTP module fetches by the graph walk's deadline ([#2171](https://github.com/NativeScript/android/issues/2171)) ([41caa01](https://github.com/NativeScript/android/commit/41caa01d84384c1b3d01db455def343feb5f2c45)), closes [NativeScript/ios#552](https://github.com/NativeScript/ios/issues/552) [#2020](https://github.com/NativeScript/android/issues/2020) [#2020](https://github.com/NativeScript/android/issues/2020) [NativeScript/ios#552](https://github.com/NativeScript/ios/issues/552) [#2168](https://github.com/NativeScript/android/issues/2168) [#2169](https://github.com/NativeScript/android/issues/2169) [#2170](https://github.com/NativeScript/android/issues/2170) [#2172](https://github.com/NativeScript/android/issues/2172) [#2173](https://github.com/NativeScript/android/issues/2173)
+* **runtime:** convert Java char values as UTF-16 code units ([#2140](https://github.com/NativeScript/android/issues/2140)) ([48d1fb1](https://github.com/NativeScript/android/commit/48d1fb1dd1f1433c52e451a0551e1bec0b61f35d))
+* **runtime:** drop Java->JS calls into a worker that is shutting down ([#2131](https://github.com/NativeScript/android/issues/2131)) ([b96e522](https://github.com/NativeScript/android/commit/b96e5226760d0328c174b33e9609ea1675f03284)), closes [#2125](https://github.com/NativeScript/android/issues/2125) [#2130](https://github.com/NativeScript/android/issues/2130) [#2108](https://github.com/NativeScript/android/issues/2108)
+* **runtime:** ignore a stale error-report marker ([#2124](https://github.com/NativeScript/android/issues/2124)) ([b8dc0f2](https://github.com/NativeScript/android/commit/b8dc0f27ccb438817e858a76784d4aca751940ff))
+* **runtime:** init prebuilt bindings at early overrides ([#2188](https://github.com/NativeScript/android/issues/2188)) ([1a80d6f](https://github.com/NativeScript/android/commit/1a80d6f84ddbcf07c44a6e0cd6330a0b87bfa2d6)), closes [#2185](https://github.com/NativeScript/android/issues/2185) [#2185](https://github.com/NativeScript/android/issues/2185) [#2189](https://github.com/NativeScript/android/issues/2189) [#2185](https://github.com/NativeScript/android/issues/2185) [#2189](https://github.com/NativeScript/android/issues/2189)
+* **runtime:** keep a constructed instance's recorded class ([#2132](https://github.com/NativeScript/android/issues/2132)) ([5e43948](https://github.com/NativeScript/android/commit/5e43948c0aa6ce4c095693237515be14e39e24ad)), closes [#2127](https://github.com/NativeScript/android/issues/2127)
+* **runtime:** make LiveSync writes atomic instead of locking file reads ([#2022](https://github.com/NativeScript/android/issues/2022)) ([86ec9ed](https://github.com/NativeScript/android/commit/86ec9ede5bf18a9a067722dc0bd7382b57d4122e))
+* **runtime:** pass a TypeScript constructor's arguments to the Java constructor ([#2147](https://github.com/NativeScript/android/issues/2147)) ([7546ca1](https://github.com/NativeScript/android/commit/7546ca1272979c75d6e12873f482402a61f3b838)), closes [#2148](https://github.com/NativeScript/android/issues/2148)
+* **runtime:** read elements of nested object arrays ([#2143](https://github.com/NativeScript/android/issues/2143)) ([6a73e75](https://github.com/NativeScript/android/commit/6a73e75eafa637028245764250d602dea86143c0)), closes [#2141](https://github.com/NativeScript/android/issues/2141)
+* **runtime:** read script caches whole and publish them atomically ([#2167](https://github.com/NativeScript/android/issues/2167)) ([0bafc9c](https://github.com/NativeScript/android/commit/0bafc9c9473545732d7b82c1acfdf7b9709c3c1d)), closes [/github.com/v8/v8/blob/14.9.207.39/src/flags/flag-definitions.h#L3382-L3385](https://github.com//github.com/v8/v8/blob/14.9.207.39/src/flags/flag-definitions.h/issues/L3382-L3385) [/github.com/v8/v8/blob/14.9.207.39/src/snapshot/code-serializer.cc#L787-L821](https://github.com//github.com/v8/v8/blob/14.9.207.39/src/snapshot/code-serializer.cc/issues/L787-L821) [NativeScript/ios#468](https://github.com/NativeScript/ios/issues/468)
+* **runtime:** register the URL hash accessor once ([#2180](https://github.com/NativeScript/android/issues/2180)) ([c956284](https://github.com/NativeScript/android/commit/c956284bb560a465088668b3e8c2c1deae665f50))
+* **runtime:** resolve specifiers from HTTP modules against the importer URL ([#2168](https://github.com/NativeScript/android/issues/2168)) ([8617045](https://github.com/NativeScript/android/commit/861704534443f6f29982d1c924c36795a5361ed0)), closes [NativeScript/ios#586](https://github.com/NativeScript/ios/issues/586) [#2020](https://github.com/NativeScript/android/issues/2020) [#2020](https://github.com/NativeScript/android/issues/2020) [NativeScript/ios#586](https://github.com/NativeScript/ios/issues/586) [#2169](https://github.com/NativeScript/android/issues/2169) [#2170](https://github.com/NativeScript/android/issues/2170) [#2171](https://github.com/NativeScript/android/issues/2171) [#2172](https://github.com/NativeScript/android/issues/2172) [#2173](https://github.com/NativeScript/android/issues/2173)
+* **runtime:** set process-wide init state once across runtimes ([#2184](https://github.com/NativeScript/android/issues/2184)) ([4c4cdf1](https://github.com/NativeScript/android/commit/4c4cdf1ffcdb89f4f364d52b6077c5b08987575f)), closes [#849](https://github.com/NativeScript/android/issues/849)
+
+
+### Features
+
+* Ada 4.1.1 ([#2134](https://github.com/NativeScript/android/issues/2134)) ([4dbef6a](https://github.com/NativeScript/android/commit/4dbef6a32efadaba1858a45f34f71d71463dd6bd))
+* generate fewer binding classes at runtime ([#2116](https://github.com/NativeScript/android/issues/2116)) ([a121063](https://github.com/NativeScript/android/commit/a12106397e19b29a8c3d245bfb418e5feb9e5346)), closes [#2118](https://github.com/NativeScript/android/issues/2118) [#2121](https://github.com/NativeScript/android/issues/2121) [#2122](https://github.com/NativeScript/android/issues/2122) [#2122](https://github.com/NativeScript/android/issues/2122) [#2019](https://github.com/NativeScript/android/issues/2019) [#2117](https://github.com/NativeScript/android/issues/2117) [#2117](https://github.com/NativeScript/android/issues/2117) [#2118](https://github.com/NativeScript/android/issues/2118) [#2121](https://github.com/NativeScript/android/issues/2121) [#2119](https://github.com/NativeScript/android/issues/2119) [#2122](https://github.com/NativeScript/android/issues/2122) [#2101](https://github.com/NativeScript/android/issues/2101)
+* **inspector:** a console-only require, like Node's ([#2207](https://github.com/NativeScript/android/issues/2207)) ([3371903](https://github.com/NativeScript/android/commit/3371903e9acc272dea6ae647b46c65e4b4b16807)), closes [NativeScript/ios#653](https://github.com/NativeScript/ios/issues/653)
+* **inspector:** multiple DevTools connections ([#2204](https://github.com/NativeScript/android/issues/2204)) ([6789f2f](https://github.com/NativeScript/android/commit/6789f2f1b7a142c2f326e2de2165b48e8ac62cde)), closes [NativeScript/ios#612](https://github.com/NativeScript/ios/issues/612) [NativeScript/ios#526](https://github.com/NativeScript/ios/issues/526) [NativeScript/ios#617](https://github.com/NativeScript/ios/issues/617) [NativeScript/ios#618](https://github.com/NativeScript/ios/issues/618) [NativeScript/ios#648](https://github.com/NativeScript/ios/issues/648) [NativeScript/ios#612](https://github.com/NativeScript/ios/issues/612) [NativeScript/ios#526](https://github.com/NativeScript/ios/issues/526) [NativeScript/ios#617](https://github.com/NativeScript/ios/issues/617)
+* **inspector:** ns:inspector, inspector domains in JavaScript ([#2205](https://github.com/NativeScript/android/issues/2205)) ([a6bd3f3](https://github.com/NativeScript/android/commit/a6bd3f3100afbfb220a9a9cc8eda58ba6f9bd18f)), closes [NativeScript/ios#618](https://github.com/NativeScript/ios/issues/618) [NativeScript/ios#648](https://github.com/NativeScript/ios/issues/648) [#2204](https://github.com/NativeScript/android/issues/2204) [#2204](https://github.com/NativeScript/android/issues/2204)
+* native ES classes (RFC 56) ([#2185](https://github.com/NativeScript/android/issues/2185)) ([09af98b](https://github.com/NativeScript/android/commit/09af98b26e2d4b4e76a899a2a406abccf2bd600e)), closes [#56](https://github.com/NativeScript/android/issues/56) [NativeScript/ios#635](https://github.com/NativeScript/ios/issues/635) [#1983](https://github.com/NativeScript/android/issues/1983) [android-dts-generator#97](https://github.com/android-dts-generator/issues/97) [NativeScript/android-dts-generator#97](https://github.com/NativeScript/android-dts-generator/issues/97) [NativeScript/ios#635](https://github.com/NativeScript/ios/issues/635) [NativeScript/android-dts-generator#97](https://github.com/NativeScript/android-dts-generator/issues/97) [NativeScript/runtime-common#4](https://github.com/NativeScript/runtime-common/issues/4) [#1983](https://github.com/NativeScript/android/issues/1983)
+* one generator for the metadata and the typings ([#2191](https://github.com/NativeScript/android/issues/2191)) ([bf421d1](https://github.com/NativeScript/android/commit/bf421d183121da4ceb06a5f781214c1ecf2fc227))
+* **runtime:** canary wrapper lifetime mode ([#2127](https://github.com/NativeScript/android/issues/2127)) ([9399f38](https://github.com/NativeScript/android/commit/9399f3892972903bfeac20529526f397d5c87869)), closes [#2126](https://github.com/NativeScript/android/issues/2126) [NativeScript/ios#561](https://github.com/NativeScript/ios/issues/561) [#2126](https://github.com/NativeScript/android/issues/2126) [#2151](https://github.com/NativeScript/android/issues/2151) [#2099](https://github.com/NativeScript/android/issues/2099) [#2130](https://github.com/NativeScript/android/issues/2130) [#2128](https://github.com/NativeScript/android/issues/2128) [#559](https://github.com/NativeScript/android/issues/559) [#559](https://github.com/NativeScript/android/issues/559) [#561](https://github.com/NativeScript/android/issues/561) [#561](https://github.com/NativeScript/android/issues/561) [#561](https://github.com/NativeScript/android/issues/561) [#2125](https://github.com/NativeScript/android/issues/2125) [#2130](https://github.com/NativeScript/android/issues/2130) [#2133](https://github.com/NativeScript/android/issues/2133) [#2151](https://github.com/NativeScript/android/issues/2151)
+* **runtime:** find the JS/Java cycles canary mode keeps alive (experimental) ([#2130](https://github.com/NativeScript/android/issues/2130)) ([d8abff2](https://github.com/NativeScript/android/commit/d8abff2c8ba37c7d219e3b72ca502a8ce6f45203)), closes [#2128](https://github.com/NativeScript/android/issues/2128) [NativeScript/ios#576](https://github.com/NativeScript/ios/issues/576) [#2127](https://github.com/NativeScript/android/issues/2127) [#2128](https://github.com/NativeScript/android/issues/2128)
+* **runtime:** HTTP module cache controls ([#2173](https://github.com/NativeScript/android/issues/2173)) ([e8bb0fd](https://github.com/NativeScript/android/commit/e8bb0fdf9965e49f343167a8921c8fa81a5b8539)), closes [#2168](https://github.com/NativeScript/android/issues/2168) [#2169](https://github.com/NativeScript/android/issues/2169) [#2170](https://github.com/NativeScript/android/issues/2170) [#2171](https://github.com/NativeScript/android/issues/2171) [#2172](https://github.com/NativeScript/android/issues/2172)
+* **runtime:** Java objects in DevTools heap snapshots ([#2192](https://github.com/NativeScript/android/issues/2192)) ([a74b445](https://github.com/NativeScript/android/commit/a74b4459ed254bb361afd4be33189b0f3987fa76))
+* **runtime:** load modules through the shared runtime-common core ([#2179](https://github.com/NativeScript/android/issues/2179)) ([63a86f2](https://github.com/NativeScript/android/commit/63a86f238cef0cc3ea7bad69b14e4b181d38a436))
+* **runtime:** make a file module's query part of its identity ([#2176](https://github.com/NativeScript/android/issues/2176)) ([a80675d](https://github.com/NativeScript/android/commit/a80675dfb3f71f3f58ce77c422689157ab6fc1b4)), closes [NativeScript/ios#621](https://github.com/NativeScript/ios/issues/621) [#621](https://github.com/NativeScript/android/issues/621) [#621](https://github.com/NativeScript/android/issues/621) [#2020](https://github.com/NativeScript/android/issues/2020) [NativeScript/ios#621](https://github.com/NativeScript/ios/issues/621) [#2173](https://github.com/NativeScript/android/issues/2173)
+* **runtime:** ns:native builtin and package namespaces ([#2183](https://github.com/NativeScript/android/issues/2183)) ([01c37eb](https://github.com/NativeScript/android/commit/01c37eb11a637f8fdadbeb85580825994b1e7e9d)), closes [NativeScript/rfcs#58](https://github.com/NativeScript/rfcs/issues/58) [NativeScript/ios#633](https://github.com/NativeScript/ios/issues/633) [ios#633](https://github.com/ios/issues/633) [android-dts-generator#93](https://github.com/android-dts-generator/issues/93) [NativeScript/rfcs#58](https://github.com/NativeScript/rfcs/issues/58) [NativeScript/ios#633](https://github.com/NativeScript/ios/issues/633) [NativeScript/android-dts-generator#93](https://github.com/NativeScript/android-dts-generator/issues/93)
+* **runtime:** ns:worker_threads and ns:url builtin modules ([#2166](https://github.com/NativeScript/android/issues/2166)) ([d57c103](https://github.com/NativeScript/android/commit/d57c10337bb4a8bfac847c3486c340df3c36ca14)), closes [NativeScript/ios#494](https://github.com/NativeScript/ios/issues/494) [NativeScript/ios#497](https://github.com/NativeScript/ios/issues/497) [NativeScript/ios#494](https://github.com/NativeScript/ios/issues/494) [NativeScript/ios#497](https://github.com/NativeScript/ios/issues/497)
+* **runtime:** weak collections key Java objects in canary mode ([#2128](https://github.com/NativeScript/android/issues/2128)) ([14f065d](https://github.com/NativeScript/android/commit/14f065d56b38b91448b5dac88c41029d4daf144f)), closes [#2127](https://github.com/NativeScript/android/issues/2127) [NativeScript/ios#563](https://github.com/NativeScript/ios/issues/563) [#2127](https://github.com/NativeScript/android/issues/2127) [#2127](https://github.com/NativeScript/android/issues/2127) [#2127](https://github.com/NativeScript/android/issues/2127) [#563](https://github.com/NativeScript/android/issues/563) [#2130](https://github.com/NativeScript/android/issues/2130)
+* **runtime:** wrapper lifetime config and counters ([#2126](https://github.com/NativeScript/android/issues/2126)) ([13c2316](https://github.com/NativeScript/android/commit/13c2316e895a4c18f8de89e1f12e3c9103b03932)), closes [#2125](https://github.com/NativeScript/android/issues/2125) [NativeScript/ios#558](https://github.com/NativeScript/ios/issues/558) [#559](https://github.com/NativeScript/android/issues/559) [ios#558](https://github.com/ios/issues/558) [#2130](https://github.com/NativeScript/android/issues/2130)
+* **typings:** choose the build typings' form ([#2202](https://github.com/NativeScript/android/issues/2202)) ([a92a8fa](https://github.com/NativeScript/android/commit/a92a8fa4dace92e4e391bc7597c4a1f76459b333)), closes [#2191](https://github.com/NativeScript/android/issues/2191) [NativeScript/ios#647](https://github.com/NativeScript/ios/issues/647) [NativeScript/nativescript-cli#6263](https://github.com/NativeScript/nativescript-cli/issues/6263)
+* warn when Java calls a non-class method ([#2139](https://github.com/NativeScript/android/issues/2139)) ([36d7777](https://github.com/NativeScript/android/commit/36d7777a22cb006201cf440348a050d2155c9ea0))
+
+
+### Performance Improvements
+
+* faster object arguments and receiver lookups ([#2145](https://github.com/NativeScript/android/issues/2145)) ([9c4895a](https://github.com/NativeScript/android/commit/9c4895a0e76ae87f829699ea4451302d7ca64b1f)), closes [#2137](https://github.com/NativeScript/android/issues/2137) [#1881](https://github.com/NativeScript/android/issues/1881) [#1881](https://github.com/NativeScript/android/issues/1881) [#2099](https://github.com/NativeScript/android/issues/2099) [#2092](https://github.com/NativeScript/android/issues/2092) [#1881](https://github.com/NativeScript/android/issues/1881) [#1881](https://github.com/NativeScript/android/issues/1881) [#2137](https://github.com/NativeScript/android/issues/2137)
+* **runtime:** cheaper runtime and RuntimeState lookups ([#2146](https://github.com/NativeScript/android/issues/2146)) ([f103fd0](https://github.com/NativeScript/android/commit/f103fd0d841c1bf38bcd47d091730164e8be9934)), closes [#2141](https://github.com/NativeScript/android/issues/2141) [#3](https://github.com/NativeScript/android/issues/3) [#2141](https://github.com/NativeScript/android/issues/2141) [#2092](https://github.com/NativeScript/android/issues/2092) [#2137](https://github.com/NativeScript/android/issues/2137)
+* **runtime:** compile large HTTP modules off the JS thread ([#2170](https://github.com/NativeScript/android/issues/2170)) ([1fa2f60](https://github.com/NativeScript/android/commit/1fa2f60b6c620cae59afbe444a6dc3b86ae4096f)), closes [NativeScript/ios#587](https://github.com/NativeScript/ios/issues/587) [NativeScript/ios#584](https://github.com/NativeScript/ios/issues/584) [NativeScript/ios#587](https://github.com/NativeScript/ios/issues/587) [NativeScript/ios#584](https://github.com/NativeScript/ios/issues/584) [NativeScript/ios#584](https://github.com/NativeScript/ios/issues/584) [NativeScript/ios#587](https://github.com/NativeScript/ios/issues/587) [NativeScript/ios#584](https://github.com/NativeScript/ios/issues/584) [NativeScript/ios#587](https://github.com/NativeScript/ios/issues/587) [NativeScript/ios#584](https://github.com/NativeScript/ios/issues/584) [#2168](https://github.com/NativeScript/android/issues/2168) [#2169](https://github.com/NativeScript/android/issues/2169) [#2171](https://github.com/NativeScript/android/issues/2171) [#2172](https://github.com/NativeScript/android/issues/2172) [#2173](https://github.com/NativeScript/android/issues/2173) [NativeScript/ios#584](https://github.com/NativeScript/ios/issues/584)
+* **runtime:** drop three emulated thread_locals from hot paths ([#2137](https://github.com/NativeScript/android/issues/2137)) ([2cb821d](https://github.com/NativeScript/android/commit/2cb821d98e0978f2c887fef80af264a55a7cb7e6))
+* **runtime:** fetch HTTP modules over persistent connections, through OkHttp when the app ships it ([#2172](https://github.com/NativeScript/android/issues/2172)) ([840f23a](https://github.com/NativeScript/android/commit/840f23a395042d05bc70e4ed9b7234cd4c9a871c)), closes [NativeScript/ios#585](https://github.com/NativeScript/ios/issues/585) [NativeScript/ios#585](https://github.com/NativeScript/ios/issues/585) [#2168](https://github.com/NativeScript/android/issues/2168) [#2169](https://github.com/NativeScript/android/issues/2169) [#2170](https://github.com/NativeScript/android/issues/2170) [#2171](https://github.com/NativeScript/android/issues/2171) [#2173](https://github.com/NativeScript/android/issues/2173)
+* **runtime:** hot-path quick wins on the JNI bridge ([#2141](https://github.com/NativeScript/android/issues/2141)) ([56c7b0b](https://github.com/NativeScript/android/commit/56c7b0bd9045dc97bae42620a6ef34e379d63f97)), closes [#2092](https://github.com/NativeScript/android/issues/2092) [#2092](https://github.com/NativeScript/android/issues/2092) [#2140](https://github.com/NativeScript/android/issues/2140) [#2143](https://github.com/NativeScript/android/issues/2143) [#2143](https://github.com/NativeScript/android/issues/2143) [#2143](https://github.com/NativeScript/android/issues/2143) [#2143](https://github.com/NativeScript/android/issues/2143) [#2137](https://github.com/NativeScript/android/issues/2137) [#2137](https://github.com/NativeScript/android/issues/2137) [#2140](https://github.com/NativeScript/android/issues/2140) [#2140](https://github.com/NativeScript/android/issues/2140)
+* **runtime:** keep TypeScript-extended instances out of prototype mode ([#2148](https://github.com/NativeScript/android/issues/2148)) ([8063043](https://github.com/NativeScript/android/commit/8063043c5039c30503cba6d19150f69d13e5bd08)), closes [#2125](https://github.com/NativeScript/android/issues/2125) [#2128](https://github.com/NativeScript/android/issues/2128) [#2130](https://github.com/NativeScript/android/issues/2130) [#2125](https://github.com/NativeScript/android/issues/2125) [#2128](https://github.com/NativeScript/android/issues/2128) [#2130](https://github.com/NativeScript/android/issues/2130)
+* **runtime:** load large file modules off the JS thread ([#2177](https://github.com/NativeScript/android/issues/2177)) ([ff42476](https://github.com/NativeScript/android/commit/ff4247615f68eb6022dff6f8c08dee09db34f31c)), closes [NativeScript/ios#622](https://github.com/NativeScript/ios/issues/622) [NativeScript/ios#622](https://github.com/NativeScript/ios/issues/622)
+* **runtime:** shrink ada, parse URLs once, fix URLPattern groups ([#2152](https://github.com/NativeScript/android/issues/2152)) ([15cd5e5](https://github.com/NativeScript/android/commit/15cd5e50f59201846fb13fb17e62ad0f05a0bfbc)), closes [#2134](https://github.com/NativeScript/android/issues/2134) [NativeScript/ios#606](https://github.com/NativeScript/ios/issues/606) [#2134](https://github.com/NativeScript/android/issues/2134) [#2134](https://github.com/NativeScript/android/issues/2134) [#2134](https://github.com/NativeScript/android/issues/2134) [#2136](https://github.com/NativeScript/android/issues/2136) [#2134](https://github.com/NativeScript/android/issues/2134) [#2136](https://github.com/NativeScript/android/issues/2136) [#46](https://github.com/NativeScript/android/issues/46) [#2134](https://github.com/NativeScript/android/issues/2134) [#2136](https://github.com/NativeScript/android/issues/2136) [NativeScript/ios#606](https://github.com/NativeScript/ios/issues/606)
+* shared benchmark harness and variant switch ([#2149](https://github.com/NativeScript/android/issues/2149)) ([a59e6ba](https://github.com/NativeScript/android/commit/a59e6baee39dbe6cf25c5be678b9b17f4500dc61))
+
+
+### BREAKING CHANGES
+
+* **runtime:** the `__nativeRequire` and `__requireOverride`
+globals are removed. `createRequire` from `ns:module` replaces
+`__nativeRequire`. `@nativescript/vite` is its only user and moves to
+`createRequire` for 9.2.
+
+**Changes JS can see**
+
+*Loading and resolution*
+- `require()` follows Node's order:
+  1. `node_modules`, walking up to the app root;
+  2. then `app/tns_modules`;
+  3. then `app/tns_modules/tns-core-modules`.
+- A missing module throws Node's `Cannot find module '<spec>' (tried
+<path>)` with code `MODULE_NOT_FOUND`.
+- A module's compile error or own throw arrives as thrown. Errors
+rethrown from `require()` carry no `fullMessage`.
+- `package.json` is read as strict JSON. Before, `org.json` accepted
+comments, trailing commas, single quotes and unquoted keys.
+- A `package.json` `main` starting with `/` is a device path. Before, it
+resolved inside the package.
+- One file is one module whether it is reached through `import` or
+`require()`, and through `/data/user/0/<pkg>` or `/data/data/<pkg>`.
+- `import` of a `.js` file is detected as an ES module or CommonJS. Any
+other extension (`.cjs` included) goes through `require()` and its
+cache.
+- The main module's `id` is `"."`, and it is `require.main`.
+- JSON modules are parsed with `JSON.parse`.
+- Import attributes that don't match the module log a warning in
+debuggable builds.
+- `"enforceImportAttributes": true` in `package.json` makes them reject
+with a `TypeError`.
+- `"appSchemeOrigins": true` reports app files as `app:///<path>` in
+stack traces and DevTools. `import.meta.url` stays a `file:` URL of the
+real path.
+- `app:///<path below the app root>` names an app file in every loader
+API, so core and plugins don't need to remap `~` themselves: `import`,
+`require`, `require.resolve`, `createRequire` from `ns:module`, and `new
+Worker`. `app:///` is the app root.
+- `fileURLToPath` from `ns:url` and `node:url` converts it to the file's
+real path. It does the same for the runtime's own `file:///app/…`
+spelling, so `fileURLToPath(import.meta.url)` gives a path that file
+APIs take.
+  - `require` also takes `file:` URLs, the runtime's spelling included.
+- A host other than `localhost` names nothing: `app://images/x.png` is
+not `app:///images/x.png`.
+- `file:` URLs handed to the loader are parsed as URLs:
+  - `#` starts a fragment, and escapes are decoded;
+- a host other than `localhost`, or `%2F`, `%5C` or `%00`, names
+nothing;
+- `file:///app/` and `file:///android_asset/app/` both name the app
+root.
+- An http(s), `blob:` or builtin module has no `import.meta.dirname`.
+- A `system_lib://` name or a `.so` file loads through Node-API
+registration or `NSMain`. A Node-API module that fails reads "Failed to
+initialize Node-API module".
+
+*Evaluation and boot*
+- **Pending top-level await:** a pumping `require()` of a module whose
+top-level await is still running gets its settled exports.
+- **Require cycle:** a `require()` of an ES module still evaluating up
+the stack throws `ERR_REQUIRE_CYCLE_MODULE`.
+- **`runModule`:** `@JavaScriptImplementation` classes,
+`tns-java-classes.js` and `inspector_modules` no longer hold the thread.
+- **Termination:** termination always ends a module load with a throw.
+An interrupted `require()` no longer returns `undefined`.
+
+*Workers*
+- **Entry names follow Node:**
+  - a bare name throws `ERR_WORKER_PATH` from the constructor;
+- `./` and `../` resolve from the calling module, then from the app
+root;
+  - `~/` and `~name` are app-root names.
+- **URL entries:** a `file:` or `app:` URL names a file, so `new
+Worker(new URL("./w.js", import.meta.url))`, the pattern bundlers emit,
+works. An http(s) URL loads over HTTP as before. Any other scheme
+(`data:`, `blob:`) throws `ERR_INVALID_URL_SCHEME` from the constructor.
+- **`type` option:** `{ type: "module" }` is not read. The file decides
+the format, as in Node.
+- **Non-JavaScript entries:** a JSON or native-addon entry throws
+"Cannot run <path> as an entry: it is not a JavaScript module".
+- **Worker `require`:** a worker's global `require` is bound to the app
+root, as on iOS.
+- **Top-level await:** the 1 s entry window is gone. A worker entry with
+top-level await comes back pending, and a later rejection reaches
+`onerror`.
+
+*HTTP loader*
+- Clear-Site-Data clears the response origin and the fetching origin
+(after a cross-origin redirect), never the whole cache.
+- In Release builds with `security.remoteModuleAllowlist`, a redirect
+that ends outside the allowlist is refused.
+- A failed `clearHttpCache()` throws a plain `Error` with the message.
+
+*Code cache*
+- A classic script that exists but can't be read throws "Cannot read
+module" instead of loading as an empty module.
+- A file that reads short fails instead of compiling the truncated text.
+
+*Unchanged on purpose:* the synchronous HTTP fallback still has no
+total-wait bound. That needs a cancellable transport (design D7).
+
+
+
 ## [9.1.3](https://github.com/NativeScript/android/compare/v9.1.2...v9.1.3) (2026-11-26)
 
 
