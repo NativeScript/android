@@ -49,7 +49,7 @@ var es5_visitors = (function() {
 
         // // Parsed Typescript to ES5 Syntax (normal extend pattern + custom extend pattern)
         // 	// anchor is __extends
-        if (types.isIdentifier(path) && path.node.name === "__extends") {
+        if (types.isIdentifier(path) && EXTENDS_HELPER.test(path.node.name)) {
             traverseTsExtend(path, config);
         }
         // Maybe it's not a good idea to expose this scenario because it can be explicitly covered
@@ -150,7 +150,7 @@ var es5_visitors = (function() {
             declaredClassName = extendParent.node.arguments[0].name;
         }
 
-        var decorateNodes = traverseForDecorate(path, config, 3);
+        var decorateNodes = traverseForDecorate(path, config, 3, declaredClassName);
         var decorateScope = decorateNodes ? _getParent(path, 3, config).scope : null;
 
         var isDecoratedWithExtend = false,
@@ -161,7 +161,7 @@ var es5_visitors = (function() {
 
         if (!decorateNodes) {
             // 7 -> Takes 7 levels up to get to the scope where the class is declared
-            decorateNodes = traverseForDecorateSpecial(path, config, 7);
+            decorateNodes = traverseForDecorateSpecial(path, config, 7, declaredClassName);
             if (decorateNodes) {
                 decorateScope = _getParent(path, 7, config).parentPath.scope;
             }
@@ -385,12 +385,12 @@ var es5_visitors = (function() {
         };
     }
 
-    function traverseForDecorate(path, config, depth) {
+    function traverseForDecorate(path, config, depth, className) {
         var iifeRoot = _getParent(path, depth)
         var body = iifeRoot.node.body;
         for (var index in body) {
             var ci = body[index];
-            if (isDecorateStatement(ci)) {
+            if (isDecorateStatement(ci) && decoratesClass(ci, [className])) {
                 // returns the node of the decorate (node.expression.right.callee)
                 // __decorate([..])
                 return getRightExpression(ci.expression).arguments[0].elements;
@@ -400,12 +400,14 @@ var es5_visitors = (function() {
         return null;
     }
 
-    function traverseForDecorateSpecial(path, config, depth) {
+    function traverseForDecorateSpecial(path, config, depth, className) {
         var iifeRoot = _getParent(path, depth);
 
         var sibling = iifeRoot.getSibling(iifeRoot.key + 1).node;
         if (sibling) {
-            if (isDecorateStatement(sibling)) {
+            // After the class's IIFE, the statement names the variable the IIFE is assigned to,
+            // which a bundler may have renamed apart from the name inside it.
+            if (isDecorateStatement(sibling) && decoratesClass(sibling, [className, assignedName(path, iifeRoot)])) {
                 // returns the node of the decorate (node.expression.right.callee)
                 // __decorate([..])
                 return getRightExpression(sibling.expression).arguments[0].elements;
@@ -427,12 +429,55 @@ var es5_visitors = (function() {
         return rightExpression;
     }
 
+    // Whether a `__decorate` statement applies to a class of one of the names: the names it
+    // assigns and the class it passes. Without a known name any statement matches.
+    function decoratesClass(node, names) {
+        names = names.filter(Boolean);
+        if (!names.length) {
+            return true;
+        }
+        var targets = [];
+        var expression = node.expression;
+        while (types.isAssignmentExpression(expression)) {
+            if (types.isIdentifier(expression.left)) {
+                targets.push(expression.left.name);
+            }
+            expression = expression.right;
+        }
+        var args = expression.arguments;
+        var decorated = args[args.length - 1];
+        if (types.isIdentifier(decorated)) {
+            targets.push(decorated.name);
+        }
+        return targets.some(function (target) {
+            return names.indexOf(target) !== -1;
+        });
+    }
+
+    // The variable the statement holding a path declares or assigns it to: its own declarator
+    // of `var a = ..., X = ...`, or `X = ...`.
+    function assignedName(path, statement) {
+        for (var current = path; current && current.parentPath; current = current.parentPath) {
+            if (current.parentPath !== statement) {
+                continue;
+            }
+            if (current.isVariableDeclarator() && types.isIdentifier(current.node.id)) {
+                return current.node.id.name;
+            }
+            if (current.isAssignmentExpression() && types.isIdentifier(current.node.left)) {
+                return current.node.left.name;
+            }
+            return null;
+        }
+        return null;
+    }
+
     function isDecorateStatement(node) {
         var rightExpression = getRightExpression(node.expression);
         return types.isExpressionStatement(node) &&
             types.isAssignmentExpression(node.expression) &&
             rightExpression.callee &&
-            rightExpression.callee.name === "__decorate" &&
+            DECORATE_HELPER.test(_helperName(rightExpression.callee) || "") &&
             rightExpression.arguments &&
             types.isArrayExpression(rightExpression.arguments[0])
     }
@@ -703,8 +748,11 @@ var es5_visitors = (function() {
         return null;
     }
 
-    var DECORATE_HELPER = /(^|_)__decorate(Class)?$/;
-    var ES_DECORATE_HELPER = /(^|_)__esDecorate$/;
+    // A bundler deconflicts a helper by suffixing its name: Rollup and Rolldown with `$<n>`,
+    // esbuild with a number.
+    var DECORATE_HELPER = /(^|_)__decorate(Class)?(\$?\d+)?$/;
+    var ES_DECORATE_HELPER = /(^|_)__esDecorate(\$?\d+)?$/;
+    var EXTENDS_HELPER = /^__extends(\$?\d+)?$/;
 
     /*
      *	Where NativeClass is applied to the class, in the forms compiled output has: decorator

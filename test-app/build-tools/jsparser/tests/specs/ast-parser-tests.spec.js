@@ -473,6 +473,24 @@ describe("parser/js_parser tests", function () {
             expect(named.length ? fs.readFileSync(named[0], "utf-8") : "").toContain("android.view.View.OnClickListener");
         });
 
+        it("finds NativeClass through decorator helpers a bundler renamed", function () {
+            const expected = {
+                renamedControlDraw: ["com.example.RenamedControl", ""],
+                rollupRenamedDraw: ["com.example.RollupRenamed", ""],
+                esbuildRenamedDraw: ["com.example.EsbuildRenamed", ""],
+                renamedDecorateClassDraw: ["com.example.RenamedDecorateClass", ""],
+                renamedInterfacesDraw: ["com.example.RenamedInterfaces", "android.view.View.OnClickListener"],
+                renamedEsDecorateDraw: ["com.example.RenamedEsDecorate", ""],
+            };
+            Object.keys(expected).forEach(method => {
+                const found = rowsWithMethod(method);
+                expect(found.length).withContext(method).toBe(1);
+                const row = found[0] || [];
+                expect([row[0], row[6], row[7], row[8]]).withContext(method)
+                    .toEqual(["android.view.View", expected[method][0], "renamed_helpers.mjs", expected[method][1]]);
+            });
+        });
+
         it("binds the options and interfaces nothing can change before the runtime reads them", function () {
             const expected = {
                 ownProtoKeyDraw: ["com.example.OwnProtoKey", ""],
@@ -808,6 +826,49 @@ describe("parser/js_parser tests", function () {
                     var newClassNamePart = lineParts[6];
                     expect(newClassNames).toContain(newClassNamePart);
                 }
+
+                done();
+            });
+        });
+
+        it("Generated metadata for bindings should return the JavaProxy name when a bundler renamed __extends or __decorate", function (done) {
+            let input = path.normalize(path.join(prefix, "decorated_extends_renamed", "app")),
+                generatedJavaClassesRoot = path.normalize(path.join(prefix, "decorated_extends_renamed", "src", "main", "java"));
+
+            clearOutput();
+
+            execGradle(input, generatedJavaClassesRoot, function (error, stdout, stderr) {
+                if (error) {
+                    console.error(`exec error: ${error}`);
+                    return done.fail(error);
+                }
+
+                logExecResult(stdout, stderr)
+
+                let rows = fs.readFileSync(sbgBindingOutoutFile, "utf-8").toString().trim().split('\n').map(line => line.split("*"));
+                let byName = {};
+                for (let row of rows) {
+                    byName[row[6]] = row;
+                }
+
+                expect(Object.keys(byName).sort()).toEqual([
+                    "org.example.ControlActivity",
+                    "org.example.InnerRunnable",
+                    "org.example.OuterActivity",
+                    "org.example.OuterRenamedActivity",
+                    "org.example.RenamedDecorateActivity",
+                    "org.example.RenamedExtendsActivity"
+                ]);
+                expect((byName["org.example.InnerRunnable"] || [])[0]).toBe("java.lang.Object");
+                for (let name in byName) {
+                    if (name === "org.example.InnerRunnable") {
+                        continue;
+                    }
+                    expect(byName[name][0]).withContext(name).toBe("android.app.Activity");
+                    expect(byName[name][1]).withContext(name).toBeFalsy();
+                }
+                expect((byName["org.example.RenamedExtendsActivity"] || [])[5]).toBe("onCreate");
+                expect((byName["org.example.RenamedExtendsActivity"] || [])[8]).toBe("android.view.View.OnClickListener");
 
                 done();
             });
