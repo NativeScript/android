@@ -49,7 +49,7 @@ var es5_visitors = (function() {
 
         // // Parsed Typescript to ES5 Syntax (normal extend pattern + custom extend pattern)
         // 	// anchor is __extends
-        if (types.isIdentifier(path) && path.node.name === "__extends") {
+        if (types.isIdentifier(path) && EXTENDS_HELPER.test(path.node.name)) {
             traverseTsExtend(path, config);
         }
         // Maybe it's not a good idea to expose this scenario because it can be explicitly covered
@@ -432,7 +432,7 @@ var es5_visitors = (function() {
         return types.isExpressionStatement(node) &&
             types.isAssignmentExpression(node.expression) &&
             rightExpression.callee &&
-            rightExpression.callee.name === "__decorate" &&
+            DECORATE_HELPER.test(_helperName(rightExpression.callee) || "") &&
             rightExpression.arguments &&
             types.isArrayExpression(rightExpression.arguments[0])
     }
@@ -703,8 +703,11 @@ var es5_visitors = (function() {
         return null;
     }
 
-    var DECORATE_HELPER = /(^|_)__decorate(Class)?$/;
-    var ES_DECORATE_HELPER = /(^|_)__esDecorate$/;
+    // A bundler deconflicts a helper by suffixing its name: Rollup and Rolldown with `$<n>`,
+    // esbuild with a number.
+    var DECORATE_HELPER = /(^|_)__decorate(Class)?(\$?\d+)?$/;
+    var ES_DECORATE_HELPER = /(^|_)__esDecorate(\$?\d+)?$/;
+    var EXTENDS_HELPER = /^__extends(\$?\d+)?$/;
 
     /*
      *	Where NativeClass is applied to the class, in the forms compiled output has: decorator
