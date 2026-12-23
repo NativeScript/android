@@ -39,3 +39,36 @@ RenamedExtendsActivity = __decorate$1([
     JavaProxy("org.example.RenamedExtendsActivity"),
     Interfaces([android.view.View.OnClickListener])
 ], RenamedExtendsActivity);
+var OuterActivity = (function (_super) {
+    __extends(OuterActivity, _super);
+    function OuterActivity() {
+        return _super !== null && _super.apply(this, arguments) || this;
+    }
+    var InnerRunnable = (function (_super) {
+        __extends(InnerRunnable, _super);
+        function InnerRunnable() {
+            return _super !== null && _super.apply(this, arguments) || this;
+        }
+        InnerRunnable.prototype.toString = function () { return ""; };
+        return InnerRunnable;
+    }(java.lang.Object));
+    InnerRunnable = __decorate([
+        JavaProxy("org.example.InnerRunnable")
+    ], InnerRunnable);
+    OuterActivity.prototype.onCreate = function (savedInstanceState) { };
+    OuterActivity = __decorate([
+        JavaProxy("org.example.OuterActivity")
+    ], OuterActivity);
+    return OuterActivity;
+}(android.app.Activity));
+var OuterRenamedActivity = (function (_super) {
+    __extends(OuterRenamedActivity2, _super);
+    function OuterRenamedActivity2() {
+        return _super !== null && _super.apply(this, arguments) || this;
+    }
+    OuterRenamedActivity2.prototype.onCreate = function (savedInstanceState) { };
+    return OuterRenamedActivity2;
+}(android.app.Activity));
+OuterRenamedActivity = __decorate$1([
+    JavaProxy("org.example.OuterRenamedActivity")
+], OuterRenamedActivity);

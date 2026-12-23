@@ -853,10 +853,17 @@ describe("parser/js_parser tests", function () {
 
                 expect(Object.keys(byName).sort()).toEqual([
                     "org.example.ControlActivity",
+                    "org.example.InnerRunnable",
+                    "org.example.OuterActivity",
+                    "org.example.OuterRenamedActivity",
                     "org.example.RenamedDecorateActivity",
                     "org.example.RenamedExtendsActivity"
                 ]);
+                expect((byName["org.example.InnerRunnable"] || [])[0]).toBe("java.lang.Object");
                 for (let name in byName) {
+                    if (name === "org.example.InnerRunnable") {
+                        continue;
+                    }
                     expect(byName[name][0]).withContext(name).toBe("android.app.Activity");
                     expect(byName[name][1]).withContext(name).toBeFalsy();
                 }

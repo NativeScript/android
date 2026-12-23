@@ -150,7 +150,7 @@ var es5_visitors = (function() {
             declaredClassName = extendParent.node.arguments[0].name;
         }
 
-        var decorateNodes = traverseForDecorate(path, config, 3);
+        var decorateNodes = traverseForDecorate(path, config, 3, declaredClassName);
         var decorateScope = decorateNodes ? _getParent(path, 3, config).scope : null;
 
         var isDecoratedWithExtend = false,
@@ -161,7 +161,7 @@ var es5_visitors = (function() {
 
         if (!decorateNodes) {
             // 7 -> Takes 7 levels up to get to the scope where the class is declared
-            decorateNodes = traverseForDecorateSpecial(path, config, 7);
+            decorateNodes = traverseForDecorateSpecial(path, config, 7, declaredClassName);
             if (decorateNodes) {
                 decorateScope = _getParent(path, 7, config).parentPath.scope;
             }
@@ -385,12 +385,12 @@ var es5_visitors = (function() {
         };
     }
 
-    function traverseForDecorate(path, config, depth) {
+    function traverseForDecorate(path, config, depth, className) {
         var iifeRoot = _getParent(path, depth)
         var body = iifeRoot.node.body;
         for (var index in body) {
             var ci = body[index];
-            if (isDecorateStatement(ci)) {
+            if (isDecorateStatement(ci) && decoratesClass(ci, [className])) {
                 // returns the node of the decorate (node.expression.right.callee)
                 // __decorate([..])
                 return getRightExpression(ci.expression).arguments[0].elements;
@@ -400,12 +400,14 @@ var es5_visitors = (function() {
         return null;
     }
 
-    function traverseForDecorateSpecial(path, config, depth) {
+    function traverseForDecorateSpecial(path, config, depth, className) {
         var iifeRoot = _getParent(path, depth);
 
         var sibling = iifeRoot.getSibling(iifeRoot.key + 1).node;
         if (sibling) {
-            if (isDecorateStatement(sibling)) {
+            // After the class's IIFE, the statement names the variable the IIFE is assigned to,
+            // which a bundler may have renamed apart from the name inside it.
+            if (isDecorateStatement(sibling) && decoratesClass(sibling, [className, assignedName(iifeRoot.node)])) {
                 // returns the node of the decorate (node.expression.right.callee)
                 // __decorate([..])
                 return getRightExpression(sibling.expression).arguments[0].elements;
@@ -425,6 +427,44 @@ var es5_visitors = (function() {
             rightExpression = rightExpression.right;
         }
         return rightExpression;
+    }
+
+    // Whether a `__decorate` statement applies to a class of one of the names: the names it
+    // assigns and the class it passes. Without a known name any statement matches.
+    function decoratesClass(node, names) {
+        names = names.filter(Boolean);
+        if (!names.length) {
+            return true;
+        }
+        var targets = [];
+        var expression = node.expression;
+        while (types.isAssignmentExpression(expression)) {
+            if (types.isIdentifier(expression.left)) {
+                targets.push(expression.left.name);
+            }
+            expression = expression.right;
+        }
+        var args = expression.arguments;
+        var decorated = args[args.length - 1];
+        if (types.isIdentifier(decorated)) {
+            targets.push(decorated.name);
+        }
+        return targets.some(function (target) {
+            return names.indexOf(target) !== -1;
+        });
+    }
+
+    // The variable a statement declares or assigns: `var X = ...` or `X = ...`.
+    function assignedName(statement) {
+        if (types.isVariableDeclaration(statement) && statement.declarations.length === 1 &&
+            types.isIdentifier(statement.declarations[0].id)) {
+            return statement.declarations[0].id.name;
+        }
+        if (types.isExpressionStatement(statement) && types.isAssignmentExpression(statement.expression) &&
+            types.isIdentifier(statement.expression.left)) {
+            return statement.expression.left.name;
+        }
+        return null;
     }
 
     function isDecorateStatement(node) {
