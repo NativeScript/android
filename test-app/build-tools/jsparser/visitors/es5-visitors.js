@@ -407,7 +407,7 @@ var es5_visitors = (function() {
         if (sibling) {
             // After the class's IIFE, the statement names the variable the IIFE is assigned to,
             // which a bundler may have renamed apart from the name inside it.
-            if (isDecorateStatement(sibling) && decoratesClass(sibling, [className, assignedName(iifeRoot.node)])) {
+            if (isDecorateStatement(sibling) && decoratesClass(sibling, [className, assignedName(path, iifeRoot)])) {
                 // returns the node of the decorate (node.expression.right.callee)
                 // __decorate([..])
                 return getRightExpression(sibling.expression).arguments[0].elements;
@@ -454,15 +454,20 @@ var es5_visitors = (function() {
         });
     }
 
-    // The variable a statement declares or assigns: `var X = ...` or `X = ...`.
-    function assignedName(statement) {
-        if (types.isVariableDeclaration(statement) && statement.declarations.length === 1 &&
-            types.isIdentifier(statement.declarations[0].id)) {
-            return statement.declarations[0].id.name;
-        }
-        if (types.isExpressionStatement(statement) && types.isAssignmentExpression(statement.expression) &&
-            types.isIdentifier(statement.expression.left)) {
-            return statement.expression.left.name;
+    // The variable the statement holding a path declares or assigns it to: its own declarator
+    // of `var a = ..., X = ...`, or `X = ...`.
+    function assignedName(path, statement) {
+        for (var current = path; current && current.parentPath; current = current.parentPath) {
+            if (current.parentPath !== statement) {
+                continue;
+            }
+            if (current.isVariableDeclarator() && types.isIdentifier(current.node.id)) {
+                return current.node.id.name;
+            }
+            if (current.isAssignmentExpression() && types.isIdentifier(current.node.left)) {
+                return current.node.left.name;
+            }
+            return null;
         }
         return null;
     }

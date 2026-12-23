@@ -61,7 +61,7 @@ var OuterActivity = (function (_super) {
     ], OuterActivity);
     return OuterActivity;
 }(android.app.Activity));
-var OuterRenamedActivity = (function (_super) {
+var unrelated = 0, OuterRenamedActivity = (function (_super) {
     __extends(OuterRenamedActivity2, _super);
     function OuterRenamedActivity2() {
         return _super !== null && _super.apply(this, arguments) || this;
