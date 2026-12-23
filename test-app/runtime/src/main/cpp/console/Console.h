@@ -22,6 +22,7 @@ class Console {
         static v8::Local<v8::Object> createConsole(v8::Local<v8::Context> context, ConsoleCallback callback, const int maxLogcatObjectSize, const bool forceLog);
 
         static void assertCallback(const v8::FunctionCallbackInfo<v8::Value>& info);
+        static void debugCallback(const v8::FunctionCallbackInfo<v8::Value>& info);
         static void errorCallback(const v8::FunctionCallbackInfo<v8::Value>& info);
         static void infoCallback(const v8::FunctionCallbackInfo<v8::Value>& info);
         static void logCallback(const v8::FunctionCallbackInfo<v8::Value>& info);

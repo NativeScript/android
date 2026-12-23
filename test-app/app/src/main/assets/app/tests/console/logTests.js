@@ -29,3 +29,14 @@ describe("Test console.log arguments", () => {
         }]);
     });
 });
+
+describe("Test console.debug", () => {
+    it("should be a function", () => {
+        expect(typeof console.debug).toBe("function");
+    });
+
+    it("should not crash with any arguments", () => {
+        console.debug();
+        console.debug("%s is %d", "answer", 42, { num: 123 });
+    });
+});

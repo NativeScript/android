@@ -69,6 +69,7 @@ v8::Local<v8::Object> Console::createConsole(v8::Local<v8::Context> context, Con
 
 
     bindFunctionProperty(context, console, "assert", assertCallback);
+    bindFunctionProperty(context, console, "debug", debugCallback);
     bindFunctionProperty(context, console, "error", errorCallback);
     bindFunctionProperty(context, console, "info", infoCallback);
     bindFunctionProperty(context, console, "log", logCallback);
@@ -347,6 +348,26 @@ void Console::errorCallback(const v8::FunctionCallbackInfo <v8::Value>& info) {
 
         sendToADBLogcat(log, ANDROID_LOG_ERROR);
         sendToDevToolsFrontEnd(info.GetIsolate(), ConsoleAPIType::kError, info);
+    } catch (NativeScriptException& e) {
+        e.ReThrowToV8();
+    } catch (std::exception e) {
+        std::stringstream ss;
+        ss << "Error: c++ exception: " << e.what() << std::endl;
+        NativeScriptException nsEx(ss.str());
+        nsEx.ReThrowToV8();
+    } catch (...) {
+        NativeScriptException nsEx(std::string("Error: c++ exception!"));
+        nsEx.ReThrowToV8();
+    }
+}
+
+void Console::debugCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
+    try {
+        std::string log = "CONSOLE DEBUG: ";
+        log += buildLogString(info);
+
+        sendToADBLogcat(log, ANDROID_LOG_DEBUG);
+        sendToDevToolsFrontEnd(info.GetIsolate(), ConsoleAPIType::kDebug, info);
     } catch (NativeScriptException& e) {
         e.ReThrowToV8();
     } catch (std::exception e) {
