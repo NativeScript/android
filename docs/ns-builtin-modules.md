@@ -808,6 +808,9 @@ included. The declaration is `native-libraries.json`, in an app's
 | `defines` | Optional: macros to define, as `"SQLITE_HAS_CODEC"` or `"NAME=value"`, for headers that hide functions behind them. |
 
 - A library exports what its `headers` declare, not what those include.
+- They are read in order, as one file would include them. A plugin that ships
+  the header with its library's build options can list that first instead of
+  repeating them in `defines`.
 - A library of the NDK needs only its name, that of its `.so`: `"liblog": {}`,
   `"libvulkan": {}`. The build error for an unknown one lists them.
 - Names have letters, digits, `_` and `-`. Two different libraries can't have
