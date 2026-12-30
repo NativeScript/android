@@ -24,7 +24,9 @@ def stageTestRunnerDeps = project.tasks.register("stageTestRunnerDeps") {
     sources[new File(testRunnerDepsNativeCases, "calls.js")] = "app/tests/generated/nativeCalls.js"
     testRunnerDepsAbis.each { abi ->
         sources[new File(testRunnerDepsNativeCases, "calls-${abi}.bin")] = "metadata/native/$abi/calls.bin"
-        sources[new File(rootDir, "test-runner-deps/native/sqlite3-${abi}.bin")] = "metadata/native/$abi/sqlite3.bin"
+        ["sqlite3", "UnthreadedSQLite"].each { library ->
+            sources[new File(rootDir, "test-runner-deps/native/$library-${abi}.bin")] = "metadata/native/$abi/${library}.bin"
+        }
     }
     def outDir = testRunnerDepsAssetsDir
     def nodeModules = testRunnerDepsNodeModules

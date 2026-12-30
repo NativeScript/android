@@ -449,7 +449,7 @@ numbers and strings.
 ```js
 const { Reference, stringFromCString } = require("ns:interop");
 const { namespace } = require("ns:native");
-const sqlite = namespace("ns:native/shared/sqlite3");
+const sqlite = namespace("ns:native/android/sqlite3");
 
 const out = new Reference();
 sqlite.sqlite3_open(":memory:", out);
@@ -708,7 +708,7 @@ const RecyclerView = tryResolve("ns:native/android/androidx.recyclerview.widget/
 ```
 ns:native/<platform>/<namespace>          a namespace
 ns:native/<platform>/<namespace>/<Name>   a single symbol (resolve() and tryResolve() only)
-ns:native/shared/<library>                a C library more than one platform can have
+ns:native/shared/<library>                the C library the running platform has under that name
 ```
 
 - On Android a namespace is a JVM package (`android.view`, `java.util`, the
@@ -773,16 +773,14 @@ property throws.
 
 #### C libraries
 
-*Platform note (Android):* a C library is an `ns:native` namespace of its own:
-`ns:native/shared/<library>` for one other platforms can have too,
-`ns:native/android/lib<name>` for one of the NDK's. Its functions, variables,
-enums and constants are the namespace's members. None of them is a global, and
-nothing of a library is loaded before one of its functions or variables is
-read.
+*Platform note (Android):* a C library is an `ns:native` namespace of its own,
+`ns:native/android/<library>`. Its functions, variables, enums and constants are
+the namespace's members. None of them is a global, and nothing of a library is
+loaded before one of its functions or variables is read.
 
 ```js
 const { namespace } = require("ns:native");
-const sqlite = namespace("ns:native/shared/sqlite3");
+const sqlite = namespace("ns:native/android/sqlite3");
 sqlite.sqlite3_libversion_number() === sqlite.SQLITE_VERSION_NUMBER;
 ```
 
@@ -792,6 +790,16 @@ writes from the library's headers. It names the `.so` files that export the
 functions. Without it every name of the namespace reads as `undefined`, as does
 a name that the headers don't declare, that the `.so` doesn't export or that
 the runtime can't call; `resolve()` throws an error that says which.
+
+- `<library>` is the name the library was declared with, not that of its `.so`.
+  An app can have several libraries that export the same functions, such as two
+  SQLites: each has its own name and `.so`, and calls its own functions.
+- `ns:native/shared/<library>` is the same namespace object, and never a JVM
+  package. On iOS it is the clang module of that name, so code for both
+  platforms can use it for a library that has one name on both. It promises the
+  name only: the functions are those each platform's library has.
+- A JVM package of the same name takes the `android` one, and leaves the library
+  unreachable.
 
 How values convert:
 

@@ -1,4 +1,4 @@
-var calls = require("ns:native/shared/calls");
+var calls = require("ns:native/android/calls");
 var interop = require("ns:interop");
 
 var counted = 0;

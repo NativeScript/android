@@ -5,8 +5,8 @@ var nsNative = require("ns:native");
 var interop = require("ns:interop");
 var makeCases = require("./generated/nativeCalls");
 
-var calls = nsNative.namespace("ns:native/shared/calls");
-var sqlite = nsNative.namespace("ns:native/shared/sqlite3");
+var calls = nsNative.namespace("ns:native/android/calls");
+var sqlite = nsNative.namespace("ns:native/android/sqlite3");
 var describeCalls = "echo_int32" in calls ? describe : xdescribe;
 var describeSqlite = "sqlite3_open" in sqlite ? describe : xdescribe;
 
@@ -44,7 +44,7 @@ describeCalls("ns:native C functions", function () {
         },
         gc: collectGarbage,
         resolve: function (name) {
-            return nsNative.resolve("ns:native/shared/calls/" + name);
+            return nsNative.resolve("ns:native/android/calls/" + name);
         },
     });
     Object.keys(cases).forEach(function (name) {
@@ -63,16 +63,24 @@ describeCalls("ns:native C libraries", function () {
     });
 
     it("resolve by specifier to what the namespace has", function () {
-        expect(nsNative.resolve("ns:native/shared/calls/echo_int32") === calls.echo_int32).toBe(true);
-        expect(nsNative.tryResolve("ns:native/shared/calls/nothing")).toBeUndefined();
-        expect(nsNative.tryResolve("ns:native/shared/calls/color.RED")).toBeUndefined();
+        expect(nsNative.resolve("ns:native/android/calls/echo_int32") === calls.echo_int32).toBe(true);
+        expect(nsNative.resolve("ns:native/android/calls/color")).toBe(calls.color);
+        expect(nsNative.tryResolve("ns:native/android/calls/nothing")).toBeUndefined();
+        expect(nsNative.tryResolve("ns:native/android/calls/color.RED")).toBeUndefined();
         expect(function () {
-            nsNative.resolve("ns:native/shared/calls/nothing");
-        }).toThrowError("'nothing' from 'ns:native/shared/calls' is not declared in its headers");
+            nsNative.resolve("ns:native/android/calls/nothing");
+        }).toThrowError("'nothing' from 'ns:native/android/calls' is not declared in its headers");
+    });
+
+    it("are the same namespace under shared", async function () {
+        expect(nsNative.namespace("ns:native/shared/calls") === calls).toBe(true);
+        expect(require("ns:native/shared/calls") === calls).toBe(true);
+        expect((await import("ns:native/shared/calls")).default === calls).toBe(true);
+        expect(nsNative.resolve("ns:native/shared/calls/echo_int32") === calls.echo_int32).toBe(true);
+        expect(nsNative.resolve("ns:native/shared/calls/color")).toBe(calls.color);
     });
 
     it("are not found under another platform's name", function () {
-        expect(nsNative.namespace("ns:native/android/calls").echo_int32).toBeUndefined();
         expect(nsNative.namespace("ns:native/ios/calls").echo_int32).toBeUndefined();
     });
 
@@ -88,7 +96,7 @@ describeCalls("ns:native C libraries", function () {
     });
 
     it("are ES modules with a default export", async function () {
-        var module = await import("ns:native/shared/calls");
+        var module = await import("ns:native/android/calls");
         expect(module.default === calls).toBe(true);
         expect(Object.keys(module)).toEqual(["default"]);
     });
@@ -169,7 +177,7 @@ describeCalls("ns:native C libraries", function () {
     });
 });
 
-describeSqlite("ns:native/shared/sqlite3", function () {
+describeSqlite("ns:native/android/sqlite3", function () {
     var Reference = interop.Reference;
     var text = function (reference) {
         return reference === null ? null : interop.stringFromCString(reference);
@@ -296,6 +304,26 @@ describeSqlite("ns:native/shared/sqlite3", function () {
             { r: "cba" }, { r: "zyx" }]);
         check(sqlite.sqlite3_create_function(db, "js_reverse", 1, sqlite.SQLITE_UTF8, null, null, null, null));
         expect(typeof reverse).toBe("function");
+    });
+
+    it("stays apart from another SQLite in the app", function () {
+        var other = nsNative.namespace("ns:native/android/UnthreadedSQLite");
+        // Asked through SQL as well, so that each library is seen calling itself.
+        var threadsafe = function (library) {
+            var out = new Reference();
+            expect(library.sqlite3_open(":memory:", out)).toBe(library.SQLITE_OK);
+            var connection = out.value;
+            var answer;
+            library.sqlite3_exec(connection, "SELECT sqlite_compileoption_used('THREADSAFE=0')",
+                function (context, count, values) {
+                    answer = text(values[0]);
+                    return 0;
+                }, null, null);
+            expect(library.sqlite3_close(connection)).toBe(library.SQLITE_OK);
+            return [library.sqlite3_threadsafe(), answer];
+        };
+        expect(threadsafe(sqlite)).toEqual([1, "0"]);
+        expect(threadsafe(other)).toEqual([0, "1"]);
     });
 
     it("keeps a database in a file", function () {

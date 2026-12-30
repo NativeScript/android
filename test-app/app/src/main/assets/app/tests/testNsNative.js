@@ -215,7 +215,7 @@ describe("ns:native", function () {
         expect(derived.HashMap).toBe(java.util.HashMap);
     });
 
-    it("reads every name of another platform, and of a shared library, as undefined", function () {
+    it("reads every name of another platform, and of a shared library the app lacks, as undefined", function () {
         var uikit = nsNative.namespace("ns:native/ios/UIKit");
         expect(nsNative.namespace("ns:native/ios/UIKit")).toBe(uikit);
         expect(uikit.UIView).toBeUndefined();
@@ -263,7 +263,7 @@ describe("ns:native", function () {
             }).toThrowError(/'NoSuchClass' from 'ns:native\/android\/android.view' is not in this app's metadata/);
             expect(function () {
                 nsNative.resolve("ns:native/android/com.nosuch.pkg/Foo");
-            }).toThrowError(/'ns:native\/android\/com.nosuch.pkg' is not a package in this app's metadata/);
+            }).toThrowError(/'ns:native\/android\/com.nosuch.pkg' is not a package or a C library in this app's metadata/);
             expect(function () {
                 nsNative.resolve("ns:native/ios/UIKit/UIView");
             }).toThrowError(/not available on android/);

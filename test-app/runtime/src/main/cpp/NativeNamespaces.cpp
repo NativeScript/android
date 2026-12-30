@@ -28,9 +28,10 @@ constexpr std::string_view kPlatform = "android";
 constexpr std::string_view kSharedPlatform = "shared";
 
 enum class NamespaceKind {
-    // A JVM package of this platform's metadata.
+    // A JVM package of this platform's metadata, or one of the app's C libraries.
     kPlatform,
-    // `ns:native/shared/<library>`: a C library more than one platform can have.
+    // `ns:native/shared/<library>`: the C library this platform has under that
+    // name, never a package.
     kShared,
     // Another platform's namespace, where every name is absent.
     kOtherPlatform,
@@ -135,7 +136,7 @@ std::string AbsentMessage(const Namespace& ns, const std::string& name,
                std::string(kPlatform);
     }
     if (ns.node == nullptr) {
-        return "'" + ns.specifier + "' is not a package in this app's metadata";
+        return "'" + ns.specifier + "' is not a package or a C library in this app's metadata";
     }
     if (resolution.lookup == Lookup::kMissingAtRuntime) {
         return "'" + name + "' from '" + ns.specifier +
@@ -228,9 +229,24 @@ NativeNamespaceState* GetState(Isolate* isolate) {
     return RuntimeState::For<NativeNamespaceState>(isolate);
 }
 
-// Throws JsError when the namespace is a C library whose metadata is unusable.
+/*
+ * A library's `shared` specifier gives its `android` namespace, so both have one
+ * object. Throws JsError when the namespace is a C library whose metadata is
+ * unusable.
+ */
 const Namespace* GetNamespace(Isolate* isolate, NativeNamespaceState* state,
                               const Namespace& parsed) {
+    if (parsed.kind == NamespaceKind::kShared) {
+        Namespace platform;
+        platform.kind = NamespaceKind::kPlatform;
+        platform.package = parsed.package;
+        platform.specifier =
+                std::string(kPrefix) + std::string(kPlatform) + "/" + parsed.package;
+        const Namespace* own = GetNamespace(isolate, state, platform);
+        if (own->library != nullptr) {
+            return own;
+        }
+    }
     auto it = state->namespaces.find(parsed.specifier);
     if (it != state->namespaces.end()) {
         return it->second.get();
@@ -238,11 +254,11 @@ const Namespace* GetNamespace(Isolate* isolate, NativeNamespaceState* state,
     auto description = std::make_unique<Namespace>(parsed);
     if (description->kind == NamespaceKind::kPlatform) {
         description->node = MetadataNode::FindStaticPackage(description->package);
-    }
-    if (description->kind != NamespaceKind::kOtherPlatform && description->node == nullptr) {
-        description->library = native::OpenLibrary(
-                isolate, Constants::NATIVE_METADATA_PATH + description->package + ".bin",
-                description->specifier.substr(kPrefix.size()));
+        if (description->node == nullptr) {
+            description->library = native::OpenLibrary(
+                    isolate, Constants::NATIVE_METADATA_PATH + description->package + ".bin",
+                    description->specifier.substr(kPrefix.size()));
+        }
     }
     const Namespace* result = description.get();
     state->namespaces.emplace(parsed.specifier, std::move(description));
@@ -394,7 +410,8 @@ MaybeLocal<Object> GetOrCreateNamespace(Local<Context> context, const Namespace&
     if (state == nullptr) {
         return MaybeLocal<Object>();
     }
-    auto it = state->objects.find(parsed.specifier);
+    const Namespace* description = GetNamespace(isolate, state, parsed);
+    auto it = state->objects.find(description->specifier);
     if (it != state->objects.end()) {
         return it->second.Get(isolate);
     }
@@ -431,10 +448,9 @@ MaybeLocal<Object> GetOrCreateNamespace(Local<Context> context, const Namespace&
     if (!state->namespaceTemplate.Get(isolate)->NewInstance(context).ToLocal(&object)) {
         return MaybeLocal<Object>();
     }
-    const Namespace* description = GetNamespace(isolate, state, parsed);
     object->SetAlignedPointerInInternalField(0, const_cast<Namespace*>(description),
                                              v8::kEmbedderDataTypeTagDefault);
-    state->objects.emplace(parsed.specifier, Global<Object>(isolate, object));
+    state->objects.emplace(description->specifier, Global<Object>(isolate, object));
     return object;
 }
 
@@ -507,6 +523,17 @@ void Resolve(const FunctionCallbackInfo<Value>& info, bool throwIfAbsent) {
             }
         }
         if (member.lookup == Lookup::kFound) {
+            // A C enum is a new object each time it is read: answer with the one
+            // the namespace object keeps.
+            Local<Context> context = isolate->GetCurrentContext();
+            Local<Object> object;
+            if (ns.library != nullptr && member.isConstant && member.value->IsObject() &&
+                !member.value->IsFunction() &&
+                (!GetOrCreateNamespace(context, ns).ToLocal(&object) ||
+                 !object->Get(context, ArgConverter::ConvertToV8String(isolate, parsed.symbol))
+                          .ToLocal(&member.value))) {
+                return;
+            }
             info.GetReturnValue().Set(member.value);
         } else if (throwIfAbsent) {
             isolate->ThrowException(Exception::Error(ArgConverter::ConvertToV8String(

@@ -239,6 +239,10 @@ if (CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT OPTIMIZED_BUILD AND NOT OPTIMIZED_
     file(LOCK ${NS_SQLITE_ROOT}/lock RELEASE)
     add_library(sqlite3 SHARED ${NS_SQLITE_ROOT}/${NS_SQLITE_NAME}/sqlite3.c)
     target_compile_options(sqlite3 PRIVATE -O2 -w)
+    # Another build of it, exporting the same names from its own .so.
+    add_library(sqlite3_unthreaded SHARED ${NS_SQLITE_ROOT}/${NS_SQLITE_NAME}/sqlite3.c)
+    target_compile_options(sqlite3_unthreaded PRIVATE -O2 -w)
+    target_compile_definitions(sqlite3_unthreaded PRIVATE SQLITE_THREADSAFE=0)
 else ()
     set(NAPI_TEST_SOURCES)
 endif ()
