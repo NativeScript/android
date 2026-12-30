@@ -1,0 +1,298 @@
+/*
+ * C libraries for ns:native. The app and its plugins declare them in native-libraries.json, and this
+ * writes the metadata (and typings) of each from its headers with NativeScript/metadata-generator.
+ * The generator is downloaded only when something is declared. Neither it nor its archive of
+ * Android's headers needs an NDK.
+ *
+ * Applied after the android block, whose ABI filters it reads. Leaves in project.ext:
+ *   nativeLibraryNames    what follows ns:native/android/ for each library
+ *   nativeTypingsTask     the task that writes their typings, or null when nothing is declared
+ */
+import groovy.json.JsonBuilder
+import groovy.json.JsonException
+import groovy.json.JsonSlurper
+
+import java.security.MessageDigest
+import java.util.zip.ZipFile
+
+ext.NATIVE_LIBRARIES_MANIFEST = "native-libraries.json"
+
+// The archives of a release, with the SHA-256 the release's SHA256SUMS has for each.
+def generatorVersion = "0.1.0"
+def generatorHashes = [
+        "android"      : "5ab9b76631da82fe5c2776897f82f982dc2bc81799e0e79d8924edfee1f88a27",
+        "darwin-arm64" : "43984d1d75b995fe5dce0b0405b3839635f82441ba71b9903520316caeb3472e",
+        "darwin-x64"   : "4b9f86bb0bd3bff09312123df5d632d0188e500e7581cc99f23f139971773e9e",
+        "linux-arm64"  : "7dc3705875c80a13b05ce1ff016d6d80ed4f005ebabac7af402715447e8a012c",
+        "linux-x64"    : "06c15fd5dee226759471e78ec6b8496e9cb7343ad72d4b03fd0cc89141a29cef",
+        "windows-arm64": "0f9949d98f6b2443ed164e3fed8053586332aa05c73822bfaa8f3e149f020fcb",
+        "windows-x64"  : "3502ffa408b9dce4fa8fbb2fc312de510d551e9f2dbb254a1a746b313c87e978",
+]
+
+interface UnpackGeneratorParameters extends TransformParameters {
+    @Input
+    MapProperty<String, String> getHashes()
+}
+
+/** Checks a downloaded archive and unpacks it, once per Gradle home. */
+abstract class UnpackGenerator implements TransformAction<UnpackGeneratorParameters> {
+    @InputArtifact
+    @PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract Provider<FileSystemLocation> getArchive()
+
+    @Override
+    void transform(TransformOutputs outputs) {
+        def file = archive.get().asFile
+        def expected = parameters.hashes.get()[file.name]
+        def digest = MessageDigest.getInstance("SHA-256")
+        file.eachByte(1 << 16) { bytes, count -> digest.update(bytes, 0, count) }
+        def actual = digest.digest().encodeHex().toString()
+        if (actual != expected) {
+            throw new GradleException("${file} is not the file this version of @nativescript/android was made for: its SHA-256 is ${actual}, not ${expected}. " +
+                    "Check whether a proxy replaces downloads from github.com, then delete it and build again.")
+        }
+        def folder = outputs.dir(file.name - ".zip")
+        new ZipFile(file).withCloseable { zip ->
+            zip.entries().findAll { !it.directory }.each { entry ->
+                def target = new File(folder, entry.name)
+                target.parentFile.mkdirs()
+                zip.getInputStream(entry).withCloseable { input -> target.withOutputStream { it << input } }
+                if (entry.name.startsWith("metadata-generator")) {
+                    target.setExecutable(true)
+                }
+            }
+        }
+    }
+}
+
+abstract class NativeLibrariesTask extends DefaultTask {
+    /** The unpacked archives: the generator's for this host, and Android's headers. */
+    @InputFiles
+    @PathSensitive(PathSensitivity.RELATIVE)
+    abstract ConfigurableFileCollection getGenerator()
+
+    /** JSON: name, manifest, include (a folder or null) and declaration of each library. */
+    @Input
+    abstract Property<String> getLibraries()
+
+    @InputFiles
+    @PathSensitive(PathSensitivity.RELATIVE)
+    abstract ConfigurableFileCollection getHeaders()
+
+    protected void generate(Collection<String> abis, Closure<List<String>> outputsOf) {
+        def generatorFolder = generator.files.find { !new File(it, "ndk-libraries.json").exists() }
+        def androidFolder = generator.files.find { new File(it, "ndk-libraries.json").exists() }
+        def ndk = new JsonSlurper().parse(new File(androidFolder, "ndk-libraries.json"), "UTF-8")
+        def program = generatorFolder.listFiles().find { it.name.startsWith("metadata-generator") }
+        def libclang = generatorFolder.listFiles().find { it.name.startsWith("libclang.") }
+
+        new JsonSlurper().parseText(libraries.get()).each { library ->
+            def declaration = library.declaration
+            def isFromNdk = declaration.isEmpty()
+            if (isFromNdk) {
+                declaration = ndk.libraries[library.name]
+                if (declaration == null) {
+                    throw new GradleException("${library.manifest}: '${library.name}' needs a \"library\" and \"headers\". Only a library of the NDK can be declared by its name alone: ${ndk.libraries.keySet().join(', ')}.")
+                }
+            }
+            abis.each { abi ->
+                def skipped = new File(temporaryDir, "${library.name}-${abi}.skipped.txt")
+                def command = [program.path, "generate", "--module", "android/${library.name}".toString(),
+                               "--library", declaration.library, "--libclang", libclang.path,
+                               "--target", ndk.targets[abi], "--skipped", skipped.path]
+                if (isFromNdk) {
+                    command << "--system"
+                }
+                declaration.headers.each { command.addAll(["--header", it]) }
+                declaration.exports.each { command.addAll(["--export", it]) }
+                command.addAll(outputsOf(library.name, abi))
+                command.addAll(["--", "--sysroot=${new File(androidFolder, "sysroot").path}".toString(),
+                                "-resource-dir", new File(androidFolder, "clang").path])
+                if (library.include != null) {
+                    command << "-I${library.include}".toString()
+                }
+                declaration.defines.each { command << "-D${it}".toString() }
+
+                def process = new ProcessBuilder(command as List<String>).redirectErrorStream(true).start()
+                process.outputStream.close()
+                def output = process.inputStream.getText("UTF-8")
+                if (process.waitFor() != 0) {
+                    throw new GradleException("${library.manifest}: the headers of '${library.name}' cannot be read for ${abi}. They are looked up in the folder 'include' next to that file, then among the NDK's.\n${output}")
+                }
+                logger.info("${library.name}: what ns:native cannot use for ${abi} is listed in ${skipped}")
+            }
+        }
+    }
+}
+
+abstract class GenerateNativeMetadata extends NativeLibrariesTask {
+    @Input
+    abstract ListProperty<String> getAbis()
+
+    @OutputDirectory
+    abstract DirectoryProperty getAssets()
+
+    @TaskAction
+    void run() {
+        def folder = assets.get().asFile
+        project.delete(folder)
+        generate(abis.get()) { name, abi ->
+            def file = new File(folder, "metadata/native/${abi}/${name}.bin")
+            file.parentFile.mkdirs()
+            ["--output", file.path]
+        }
+    }
+}
+
+abstract class GenerateNativeTypings extends NativeLibrariesTask {
+    @OutputDirectory
+    abstract DirectoryProperty getTypings()
+
+    @TaskAction
+    void run() {
+        def folder = typings.get().asFile
+        project.delete(folder)
+        folder.mkdirs()
+        // TypeScript cannot tell ABIs apart, and headers differ a little between them: a Vulkan
+        // handle is a pointer in 64 bits and an integer in 32.
+        generate(["arm64-v8a"]) { name, abi -> ["--typings", new File(folder, "ns!android!${name}.d.ts").path] }
+    }
+}
+
+def readManifest = { File manifest ->
+    def fail = { String message -> throw new GradleException("${manifest}: ${message}") }
+    def json
+    try {
+        json = new JsonSlurper().parse(manifest, "UTF-8")
+    } catch (JsonException e) {
+        fail("not valid JSON: ${e.message}")
+    }
+    if (!(json instanceof Map) || !(json.libraries instanceof Map) || json.size() != 1) {
+        fail("expected an object with one key, \"libraries\", as in {\"libraries\": {\"sqlite3\": {\"library\": \"libsqlite3.so\", \"headers\": [\"sqlite3.h\"]}, \"liblog\": {}}}")
+    }
+    return json.libraries.collect { name, declaration ->
+        // The name is a file's and part of a module specifier. JVM packages have the dots.
+        if (!(name ==~ /[A-Za-z_][A-Za-z0-9_-]*/)) {
+            fail("'${name}' cannot be a library's name: use letters, digits, '_' and '-'")
+        }
+        if (!(declaration instanceof Map)) {
+            fail("'${name}' has to be an object")
+        }
+        def unknown = declaration.keySet() - ["library", "headers", "exports", "defines"]
+        if (!unknown.isEmpty()) {
+            fail("'${name}' has a key that is not known: ${unknown.join(', ')}. The keys are library, headers, exports and defines")
+        }
+        ["headers", "exports", "defines"].each { key ->
+            def value = declaration[key]
+            if (declaration.containsKey(key) && !(value instanceof List && value.every { it instanceof String && !it.isEmpty() })) {
+                fail("\"${key}\" of '${name}' has to be a list of strings")
+            }
+        }
+        if (!declaration.isEmpty()) {
+            if (!(declaration.library instanceof String) || !(declaration.library ==~ /[^\/\\]+\.so/)) {
+                fail("\"library\" of '${name}' has to be the file name of its .so, such as \"libsqlite3.so\"")
+            }
+            if (!declaration.headers) {
+                fail("'${name}' has no \"headers\": list those that declare what to call, as in an #include <>")
+            }
+        }
+        def include = new File(manifest.parentFile, "include")
+        return [name       : name,
+                manifest   : manifest.path,
+                include    : include.isDirectory() && !declaration.isEmpty() ? include.canonicalPath : null,
+                declaration: declaration]
+    }
+}
+
+def manifests = nativescriptDependencies.collect { file("$rootDir/${it.directory}/$PLATFORMS_ANDROID/$NATIVE_LIBRARIES_MANIFEST") }
+manifests << file("${getAppResourcesPath()}/Android/$NATIVE_LIBRARIES_MANIFEST")
+
+def libraries = [:]
+manifests.findAll { it.isFile() }.unique { it.canonicalPath }.each { manifest ->
+    readManifest(manifest).each { library ->
+        // Assets become files, on file systems that may ignore case.
+        def key = library.name.toLowerCase(Locale.ROOT)
+        def other = libraries[key]
+        if (other == null) {
+            libraries[key] = library
+        } else if (other.name != library.name || other.include != library.include || other.declaration != library.declaration) {
+            throw new GradleException("Two C libraries have the same name in ns:native, '${library.name}'${other.name != library.name ? " and '${other.name}'" : ""}, but are not the same library:\n" +
+                    "  ${other.manifest}\n  ${library.manifest}\nGive one of them another name. Its .so has to have a name of its own too.")
+        }
+    }
+}
+libraries = libraries.values().sort { it.name }
+
+ext.nativeLibraryNames = libraries*.name
+ext.nativeTypingsTask = null
+if (libraries.isEmpty()) {
+    return
+}
+
+def generatorFolders
+if (project.hasProperty("metadataGeneratorDir")) {
+    // For work on the generator itself: a folder with the two archives of a release, unpacked.
+    generatorFolders = files(file(project.property("metadataGeneratorDir")).listFiles().findAll { it.isDirectory() })
+} else {
+    def system = System.getProperty("os.name").toLowerCase(Locale.ROOT)
+    def host = (system.contains("mac") ? "darwin" : system.contains("windows") ? "windows" : "linux") + "-" +
+            (System.getProperty("os.arch") in ["aarch64", "arm64"] ? "arm64" : "x64")
+
+    def group = "org.nativescript.metadata-generator"
+    repositories {
+        exclusiveContent {
+            forRepository {
+                ivy {
+                    name = "metadata-generator"
+                    url = "https://github.com/NativeScript/metadata-generator/releases/download"
+                    patternLayout { artifact "v[revision]/[module]-[revision]-[classifier].[ext]" }
+                    metadataSources { artifact() }
+                }
+            }
+            filter { includeGroup(group) }
+        }
+    }
+
+    def artifactType = Attribute.of("artifactType", String)
+    def unpacked = "nativescript-metadata-generator"
+    dependencies.registerTransform(UnpackGenerator) {
+        from.attribute(artifactType, "zip")
+        to.attribute(artifactType, unpacked)
+        parameters.hashes.set(generatorHashes.collectEntries { name, hash ->
+            [("metadata-generator-${generatorVersion}-${name}.zip".toString()): hash]
+        })
+    }
+    def archives = configurations.detachedConfiguration(*[host, "android"].collect {
+        dependencies.create("${group}:metadata-generator:${generatorVersion}:${it}@zip")
+    })
+    generatorFolders = archives.incoming.artifactView { attributes { attribute(artifactType, unpacked) } }.files
+}
+
+def configureLibraries = { NativeLibrariesTask task ->
+    task.group = "NativeScript"
+    task.generator.from(generatorFolders)
+    task.libraries.set(new JsonBuilder(libraries).toString())
+    task.headers.from(libraries*.include.findAll { it != null }.unique())
+}
+
+def supportedAbis = ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"]
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def task = tasks.register("generate${variant.name.capitalize()}NativeMetadata", GenerateNativeMetadata) {
+        description = "Writes the metadata of the C libraries in ns:native"
+        configureLibraries(it)
+        // app.gradle and plugins change the filters after this.
+        abis.set(provider {
+            def configs = [android.defaultConfig, android.buildTypes.findByName(variant.buildType)] +
+                    variant.productFlavors.collect { android.productFlavors.findByName(it.second) }
+            def filters = configs.findAll { it != null }.collectMany { it.ndk.abiFilters }.toSet()
+            return filters.isEmpty() ? supportedAbis : supportedAbis.findAll { filters.contains(it) }
+        })
+    }
+    variant.sources.assets.addGeneratedSourceDirectory(task) { it.assets }
+}
+
+ext.nativeTypingsTask = tasks.register("generateNativeTypings", GenerateNativeTypings) {
+    description = "Writes the typings of the C libraries in ns:native"
+    configureLibraries(it)
+    typings.set(layout.buildDirectory.dir("generated/native-typings"))
+}

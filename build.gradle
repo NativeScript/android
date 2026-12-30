@@ -325,6 +325,10 @@ task copyFilesToProjectTemeplate {
             into "$DIST_FRAMEWORK_PATH/app/gradle-helpers"
         }
         copy {
+            from "$TEST_APP_PATH/app/gradle-helpers/NativeLibraries.gradle"
+            into "$DIST_FRAMEWORK_PATH/app/gradle-helpers"
+        }
+        copy {
             from "$TEST_APP_PATH/gradle"
             into "$DIST_FRAMEWORK_PATH/gradle"
         }

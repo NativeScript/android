@@ -223,7 +223,7 @@ if (CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT OPTIMIZED_BUILD AND NOT OPTIMIZED_
     )
 
     # The libraries of the testNsNativeC specs: runtime-common's, and SQLite's
-    # amalgamation, which their metadata (test-app/test-runner-deps/native)
+    # amalgamation, which their metadata (test-runner-deps/platforms/android)
     # describes. sqlite.org publishes the archive's SHA3-256.
     add_library(calls SHARED src/main/cpp/runtime-common/tests/native/calls.cpp)
     set(NS_SQLITE_NAME sqlite-amalgamation-3550000)

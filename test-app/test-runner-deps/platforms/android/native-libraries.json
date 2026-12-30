@@ -1,0 +1,13 @@
+{
+  "libraries": {
+    "sqlite3": {
+      "library": "libsqlite3.so",
+      "headers": ["sqlite3.h"]
+    },
+    "UnthreadedSQLite": {
+      "library": "libsqlite3_unthreaded.so",
+      "headers": ["sqlite3.h"]
+    },
+    "liblog": {}
+  }
+}
