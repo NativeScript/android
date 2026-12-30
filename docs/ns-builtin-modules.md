@@ -840,7 +840,7 @@ extent.width = 1280;
   `Reference` or a buffer too, which it keeps reachable.
 - An `ArrayBuffer` that JS transfers, to a worker for example, keeps its old
   memory for the structs and pointers already made from it. A resizable buffer
-  can only be passed to a function, for the length of the call.
+  can't be used as native memory: pass a copy, `buffer.slice()`.
 - A field that is a struct or an array is a view into its parent, so
   `line.start.x = 1` changes `line`. Assigning to one copies the value in. An
   assignment that throws leaves the struct as it was.
