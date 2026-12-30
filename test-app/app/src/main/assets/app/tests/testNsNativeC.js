@@ -1,14 +1,20 @@
-// C libraries in ns:native. The libraries are built for local Debug builds only
-// (NAPI_TEST_SOURCES in the runtime's CMakeLists.txt); on any other runtime
-// flavor the suites are skipped.
+// C libraries in ns:native. The libraries are built for local Debug builds only,
+// as the Node-API addons are (NAPI_TEST_SOURCES in the runtime's CMakeLists.txt);
+// on any other runtime flavor the suites are skipped. The addon tells which it
+// is, so that a library ns:native can't read fails the suites.
 var nsNative = require("ns:native");
 var interop = require("ns:interop");
 var makeCases = require("./generated/nativeCalls");
 
 var calls = nsNative.namespace("ns:native/android/calls");
 var sqlite = nsNative.namespace("ns:native/android/sqlite3");
-var describeCalls = "echo_int32" in calls ? describe : xdescribe;
-var describeSqlite = "sqlite3_open" in sqlite ? describe : xdescribe;
+var hasLibraries = true;
+try {
+    require("napitestmodule");
+} catch (e) {
+    hasLibraries = false;
+}
+var describeLibraries = hasLibraries ? describe : xdescribe;
 
 function collectGarbage() {
     gc();
@@ -17,7 +23,7 @@ function collectGarbage() {
     gc();
 }
 
-describeCalls("ns:native C functions", function () {
+describeLibraries("ns:native C functions", function () {
     var cases = makeCases(calls, interop, {
         equal: function (actual, expected) {
             // toBe describes what it compares, and would call into native code
@@ -54,7 +60,7 @@ describeCalls("ns:native C functions", function () {
     });
 });
 
-describeCalls("ns:native C libraries", function () {
+describeLibraries("ns:native C libraries", function () {
     it("are reachable through ns:native only", function () {
         ["echo_int32", "counter", "color", "CALLS_VERSION", "point", "sqlite3_open", "SQLITE_OK", "calls", "sqlite3"]
             .forEach(function (name) {
@@ -177,7 +183,7 @@ describeCalls("ns:native C libraries", function () {
     });
 });
 
-describeSqlite("ns:native/android/sqlite3", function () {
+describeLibraries("ns:native/android/sqlite3", function () {
     var Reference = interop.Reference;
     var text = function (reference) {
         return reference === null ? null : interop.stringFromCString(reference);

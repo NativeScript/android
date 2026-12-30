@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 #include <string>
 #include <string_view>
 #include "AssetExtractor.h"
@@ -40,13 +41,15 @@ bool IsForAnotherAbi(std::string_view name) {
     return name.substr(0, abi.size()) != abi || name.substr(abi.size(), 1) != "/";
 }
 
-void RemoveFiles(const std::string& directory) {
+void RemoveFilesExcept(const std::string& directory, const std::set<std::string>& names) {
     DIR* dir = opendir(directory.c_str());
     if (dir == nullptr) {
         return;
     }
     while (dirent* entry = readdir(dir)) {
-        unlink((directory + entry->d_name).c_str());
+        if (names.count(entry->d_name) == 0) {
+            unlink((directory + entry->d_name).c_str());
+        }
     }
     closedir(dir);
 }
@@ -68,12 +71,6 @@ void AssetExtractor::ExtractAssets(JNIEnv* env, jobject obj, jstring apk, jstrin
     filePrefix.append(jstringToString(env, input));
     auto prfx = filePrefix.c_str();
 
-    if (filePrefix == "assets/metadata") {
-        // The metadata of a library this version of the app no longer has would
-        // still answer for it.
-        RemoveFiles(NativeMetadataDirectory(baseDir));
-    }
-
     int err = 0;
     auto z = zip_open(strApk.c_str(), 0, &err);
 
@@ -85,6 +82,7 @@ void AssetExtractor::ExtractAssets(JNIEnv* env, jobject obj, jstring apk, jstrin
     struct zip_file* zf;
     char buf[65536];
     auto pathcopy = new char[1024];
+    std::set<std::string> nativeMetadata;
 
     for (zip_int64_t i = 0; i < num; i++) {
         zip_stat_index(z, i, ZIP_STAT_MTIME, &sb);
@@ -92,6 +90,9 @@ void AssetExtractor::ExtractAssets(JNIEnv* env, jobject obj, jstring apk, jstrin
             auto name = sb.name + prefixLen; // strlen("assets/") == 7
             if (IsForAnotherAbi(name)) {
                 continue;
+            }
+            if (std::string_view(name).substr(0, kNativeMetadata.size()) == kNativeMetadata) {
+                nativeMetadata.insert(strrchr(name, '/') + 1);
             }
 
             std::string assetFullname(baseDir);
@@ -201,6 +202,12 @@ void AssetExtractor::ExtractAssets(JNIEnv* env, jobject obj, jstring apk, jstrin
     }
     delete[] pathcopy;
     zip_close(z);
+
+    if (filePrefix == "assets/metadata") {
+        // The metadata of a library this version of the app no longer has would
+        // still answer for it.
+        RemoveFilesExcept(NativeMetadataDirectory(baseDir), nativeMetadata);
+    }
 }
 
 void AssetExtractor::mkdir_rec(const char* dir) {
