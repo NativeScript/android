@@ -247,6 +247,93 @@ describeLibraries("ns:native/android/sqlite3", function () {
             { name: "Zoë", age: "41" }, { name: "Sam 😀", age: null }]);
     });
 
+    it("reads a struct SQLite owns", function () {
+        var vfs = sqlite.sqlite3_vfs_find(null).value;
+        expect(vfs instanceof sqlite.sqlite3_vfs).toBe(true);
+        expect(text(vfs.zName)).toBe("unix");
+        expect(vfs.mxPathname).toBeGreaterThan(100);
+        expect(vfs.szOsFile).toBeGreaterThan(0);
+    });
+
+    it("reads a table that JS implements", function () {
+        var words = ["one", "two", "three"];
+        var callbacks = [];
+        function callback(body) {
+            var reference = new interop.FunctionReference(body);
+            callbacks.push(reference);
+            return reference;
+        }
+        // What SQLite holds a pointer to until the matching xDisconnect or xClose.
+        var tables = [];
+        var cursors = [];
+        var rowOf = function (cursor) {
+            return cursors.find(function (candidate) {
+                return interop.handleof(candidate.memory) === interop.handleof(cursor);
+            });
+        };
+        var module = new sqlite.sqlite3_module({
+            xConnect: callback(function (database, aux, count, args, table, error) {
+                tables.push(new sqlite.sqlite3_vtab());
+                table.value = tables[tables.length - 1];
+                return sqlite.sqlite3_declare_vtab(database, "CREATE TABLE x(word TEXT, length INTEGER)");
+            }),
+            xBestIndex: callback(function (table, info) {
+                info.value.estimatedCost = words.length;
+                return sqlite.SQLITE_OK;
+            }),
+            xDisconnect: callback(function () {
+                tables.pop();
+                return sqlite.SQLITE_OK;
+            }),
+            xOpen: callback(function (table, cursor) {
+                var memory = new sqlite.sqlite3_vtab_cursor();
+                cursors.push({ memory: memory, row: 0 });
+                cursor.value = memory;
+                return sqlite.SQLITE_OK;
+            }),
+            xClose: callback(function (cursor) {
+                cursors.splice(cursors.indexOf(rowOf(cursor)), 1);
+                return sqlite.SQLITE_OK;
+            }),
+            xFilter: callback(function (cursor) {
+                rowOf(cursor).row = 0;
+                return sqlite.SQLITE_OK;
+            }),
+            xNext: callback(function (cursor) {
+                rowOf(cursor).row++;
+                return sqlite.SQLITE_OK;
+            }),
+            xEof: callback(function (cursor) {
+                return rowOf(cursor).row >= words.length;
+            }),
+            xColumn: callback(function (cursor, context, column) {
+                var word = words[rowOf(cursor).row];
+                if (column === 0) {
+                    sqlite.sqlite3_result_text(context, word, -1, TRANSIENT);
+                } else {
+                    sqlite.sqlite3_result_int(context, word.length);
+                }
+                return sqlite.SQLITE_OK;
+            }),
+            xRowid: callback(function (cursor, id) {
+                id.value = rowOf(cursor).row;
+                return sqlite.SQLITE_OK;
+            }),
+        });
+        check(sqlite.sqlite3_create_module(db, "words", module, null));
+        collectGarbage();
+        expect(query("SELECT word, length FROM words WHERE length > 3 OR word = 'one' ORDER BY word")).toEqual([
+            { word: "one", length: "3" }, { word: "three", length: "5" }]);
+        expect(query("SELECT count(*) AS n FROM words AS a JOIN words AS b")).toEqual([{ n: "9" }]);
+        expect(cursors.length).toBe(0);
+        expect(tables.length).toBe(1);
+        check(sqlite.sqlite3_close(db));
+        expect(tables.length).toBe(0);
+        // `module` has to be reachable until here.
+        expect(module.xEof).not.toBeNull();
+        db = open(":memory:");
+    });
+
     it("binds and reads every type", function () {
         execute("CREATE TABLE t (a, b, c, d, e)");
         var insert = prepare("INSERT INTO t VALUES (?, ?, ?, ?, ?)");
