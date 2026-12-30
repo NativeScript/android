@@ -813,10 +813,11 @@ included. The declaration is `native-libraries.json`, in an app's
   repeating them in `defines`.
 - A library of the NDK needs only its name, that of its `.so`: `"liblog": {}`,
   `"libvulkan": {}`. The build error for an unknown one lists them.
-- Names have letters, digits, `_` and `-`. Two different libraries can't have
-  one name, nor can a library have that of a Java package such as `java`: the
-  build fails. Any number of plugins can declare the same library of the NDK, but
-  two that each ship a library of one name clash, even if it is the same one.
+- Names have letters, digits, `_` and `-`, and start with a letter or `_`. Two
+  different libraries can't have one name, nor can a library have that of a Java
+  package such as `java`: the build fails. Any number of plugins can declare the
+  same library of the NDK, but two that each ship a library of one name clash,
+  even if it is the same one.
 - The app's build reads the headers for each ABI it builds. It needs no NDK: the
   first build with a declared library downloads about 30 MB, the
   [generator](https://github.com/NativeScript/metadata-generator) with the
