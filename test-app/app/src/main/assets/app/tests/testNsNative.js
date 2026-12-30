@@ -222,7 +222,7 @@ describe("ns:native", function () {
         expect("UIView" in uikit).toBe(false);
         expect(nsNative.namespace("ns:native/ios/android.view").View).toBeUndefined();
         expect(nsNative.namespace("ns:native/shared/android.view").View).toBeUndefined();
-        expect(nsNative.namespace("ns:native/shared/sqlite3").sqlite3_open).toBeUndefined();
+        expect(nsNative.namespace("ns:native/shared/nosuchlibrary").sqlite3_open).toBeUndefined();
     });
 
     it("leaves names generic code probes undefined", function () {
@@ -268,8 +268,8 @@ describe("ns:native", function () {
                 nsNative.resolve("ns:native/ios/UIKit/UIView");
             }).toThrowError(/not available on android/);
             expect(function () {
-                nsNative.resolve("ns:native/shared/sqlite3/sqlite3_open");
-            }).toThrowError(/not available on android/);
+                nsNative.resolve("ns:native/shared/nosuchlibrary/some_function");
+            }).toThrowError(/not available on android: this app has no metadata for the library/);
             ["/NoSuchClass", "/View.NoSuchInner", "/View$OnClickListener", "/View..OnClickListener",
                 "/View.", "/view", "/View.VISIBLE"].forEach(function (symbol) {
                 expect(nsNative.tryResolve(VIEW + symbol)).toBeUndefined();

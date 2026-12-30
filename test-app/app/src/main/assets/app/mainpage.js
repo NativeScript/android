@@ -137,6 +137,7 @@ require('./tests/testNsUtil');
 require('./tests/testNsRuntime');
 require('./tests/testNsInterop');
 require('./tests/testNsNative');
+require('./tests/testNsNativeC');
 require('./tests/testNsModule');
 require('./tests/testNsUrl');
 require('./tests/testNsWorkerThreads');

@@ -43,6 +43,7 @@
 #include "ns/Platform.h"
 #include "ns/RuntimeAccess.h"
 #include "ns/Thread.h"
+#include "ns/native/Library.h"
 
 namespace {
 
@@ -237,6 +238,27 @@ void RunJob(const std::function<void()>& job) {
 std::shared_ptr<Loop> LoopFor(v8::Isolate* isolate) {
     tns::NativeScriptPlatform* nsPlatform = tns::NativeScriptPlatform::Instance();
     return nsPlatform != nullptr ? nsPlatform->LookupEventLoop(isolate) : nullptr;
+}
+
+void* LoadNativeLibrary(const std::string& name, std::string* error) {
+    // By name first: the linker finds a library that is uncompressed inside the
+    // APK, and one the app already loaded, whatever folder it came from.
+    void* handle = dlopen(name.c_str(), RTLD_NOW);
+    if (handle != nullptr) {
+        return handle;
+    }
+    const char* reason = dlerror();
+    *error = reason != nullptr ? reason : "unknown error";
+    // For a linker that was not told about the app's folder.
+    const std::string path = Constants::NATIVE_LIBRARY_PATH + name;
+    if (access(path.c_str(), R_OK) != 0) {
+        return nullptr;
+    }
+    handle = dlopen(path.c_str(), RTLD_NOW);
+    if (handle == nullptr && (reason = dlerror()) != nullptr) {
+        *error = reason;
+    }
+    return handle;
 }
 
 v8::Local<v8::Context> MainContext(v8::Isolate* isolate) {

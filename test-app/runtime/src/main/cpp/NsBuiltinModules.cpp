@@ -31,6 +31,7 @@
 #include "console/Console.h"
 #include "ns/JsError.h"
 #include "ns/loader/NsModuleBinding.h"
+#include "ns/native/Interop.h"
 #include "robin_hood.h"
 
 using namespace v8;
@@ -340,7 +341,8 @@ RealmState* GetRealm(Isolate* isolate) {
 
 MaybeLocal<Object> NsInteropBinding(Local<Context> context) {
     Local<Object> binding = Object::New(v8::Isolate::GetCurrent());
-    if (!MetadataNode::AddESClassBindings(context, binding)) {
+    if (!MetadataNode::AddESClassBindings(context, binding) ||
+        !nativescript::common::native::InstallInterop(context, binding)) {
         return MaybeLocal<Object>();
     }
     return binding;

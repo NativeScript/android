@@ -6,16 +6,20 @@
 #include <vector>
 
 #include "ArgConverter.h"
+#include "Constants.h"
 #include "MetadataNode.h"
 #include "NativeScriptException.h"
 #include "RuntimeState.h"
 #include "ns/JsError.h"
+#include "ns/native/Library.h"
 
 using namespace v8;
 
 namespace tns {
 
 namespace {
+
+namespace native = nativescript::common::native;
 
 using Lookup = MetadataNode::PackageMemberLookup;
 
@@ -26,11 +30,7 @@ constexpr std::string_view kSharedPlatform = "shared";
 enum class NamespaceKind {
     // A JVM package of this platform's metadata.
     kPlatform,
-    /*
-     * `ns:native/shared/<library>`: a cross-platform native library a plugin
-     * declares. Android's metadata describes JVM types only, so every name in
-     * one is absent.
-     */
+    // `ns:native/shared/<library>`: a C library more than one platform can have.
     kShared,
     // Another platform's namespace, where every name is absent.
     kOtherPlatform,
@@ -40,9 +40,20 @@ struct Namespace {
     std::string specifier;
     std::string package;
     NamespaceKind kind;
-    // Filled once per runtime; null when the static metadata has no such
-    // package, and then nothing resolves in it.
+    // Filled once per runtime. A namespace has one of the two at most; without
+    // either, nothing resolves in it.
     MetadataNode* node = nullptr;
+    native::Library* library = nullptr;
+};
+
+// What a name in a namespace turned out to be.
+struct Resolution {
+    Lookup lookup = Lookup::kAbsent;
+    Local<Value> value;
+    // False for a C variable, which every read reads again.
+    bool isConstant = true;
+    // Why a C declaration the metadata has is absent, completing "'name' ".
+    std::string reason;
 };
 
 struct ParsedSpecifier {
@@ -108,15 +119,25 @@ bool ParseSpecifier(const std::string& specifier, bool withSymbol, ParsedSpecifi
     return true;
 }
 
-std::string AbsentMessage(const Namespace& ns, const std::string& name, Lookup lookup) {
-    if (ns.kind != NamespaceKind::kPlatform) {
+std::string AbsentMessage(const Namespace& ns, const std::string& name,
+                          const Resolution& resolution) {
+    if (ns.library != nullptr) {
+        return "'" + name + "' from '" + ns.specifier + "' " +
+               (resolution.reason.empty() ? "is not declared in its headers"
+                                          : resolution.reason);
+    }
+    if (ns.kind == NamespaceKind::kShared) {
+        return "'" + name + "' from '" + ns.specifier +
+               "' is not available on android: this app has no metadata for the library";
+    }
+    if (ns.kind == NamespaceKind::kOtherPlatform) {
         return "'" + name + "' from '" + ns.specifier + "' is not available on " +
                std::string(kPlatform);
     }
     if (ns.node == nullptr) {
         return "'" + ns.specifier + "' is not a package in this app's metadata";
     }
-    if (lookup == Lookup::kMissingAtRuntime) {
+    if (resolution.lookup == Lookup::kMissingAtRuntime) {
         return "'" + name + "' from '" + ns.specifier +
                "' is in this app's metadata but missing at runtime (added in a later API level, "
                "or removed from the build)";
@@ -125,13 +146,37 @@ std::string AbsentMessage(const Namespace& ns, const std::string& name, Lookup l
            "' is not in this app's metadata (excluded, or not a class this package declares)";
 }
 
-// The value `path` names in `ns`; kAbsent too when `ns` resolves nothing.
-Lookup Materialize(Isolate* isolate, const Namespace& ns, const std::vector<std::string>& path,
-                   Local<Value>& out) {
-    if (ns.node == nullptr) {
-        return Lookup::kAbsent;
+Resolution ReadLibrary(Isolate* isolate, native::Library* library, const std::string& name) {
+    native::Member member = native::GetMember(isolate->GetCurrentContext(), library, name);
+    Resolution result;
+    result.value = member.value;
+    result.isConstant = member.isConstant;
+    result.reason = std::move(member.reason);
+    switch (member.status) {
+        case native::MemberStatus::kFound:
+            result.lookup = Lookup::kFound;
+            break;
+        case native::MemberStatus::kNoSymbol:
+            result.lookup = Lookup::kMissingAtRuntime;
+            break;
+        case native::MemberStatus::kAbsent:
+        case native::MemberStatus::kUnsupported:
+            break;
     }
-    return MetadataNode::ResolvePackageMember(isolate, ns.node, path, out);
+    return result;
+}
+
+// What `path` names in `ns`.
+Resolution Materialize(Isolate* isolate, const Namespace& ns,
+                       const std::vector<std::string>& path) {
+    Resolution result;
+    if (ns.node != nullptr) {
+        result.lookup = MetadataNode::ResolvePackageMember(isolate, ns.node, path, result.value);
+    } else if (ns.library != nullptr && path.size() == 1) {
+        // Nothing in C is nested.
+        result = ReadLibrary(isolate, ns.library, path[0]);
+    }
+    return result;
 }
 
 /*
@@ -183,7 +228,9 @@ NativeNamespaceState* GetState(Isolate* isolate) {
     return RuntimeState::For<NativeNamespaceState>(isolate);
 }
 
-const Namespace* GetNamespace(NativeNamespaceState* state, const Namespace& parsed) {
+// Throws JsError when the namespace is a C library whose metadata is unusable.
+const Namespace* GetNamespace(Isolate* isolate, NativeNamespaceState* state,
+                              const Namespace& parsed) {
     auto it = state->namespaces.find(parsed.specifier);
     if (it != state->namespaces.end()) {
         return it->second.get();
@@ -191,6 +238,11 @@ const Namespace* GetNamespace(NativeNamespaceState* state, const Namespace& pars
     auto description = std::make_unique<Namespace>(parsed);
     if (description->kind == NamespaceKind::kPlatform) {
         description->node = MetadataNode::FindStaticPackage(description->package);
+    }
+    if (description->kind != NamespaceKind::kOtherPlatform && description->node == nullptr) {
+        description->library = native::OpenLibrary(
+                isolate, Constants::NATIVE_METADATA_PATH + description->package + ".bin",
+                description->specifier.substr(kPrefix.size()));
     }
     const Namespace* result = description.get();
     state->namespaces.emplace(parsed.specifier, std::move(description));
@@ -222,27 +274,26 @@ Intercepted NamespaceGetter(Local<v8::Name> property, const PropertyCallbackInfo
     }
 
     std::string name = ArgConverter::ConvertToString(property.As<v8::String>());
-    Local<Value> value;
-    Lookup lookup = Lookup::kAbsent;
-    if (!RunGuarded(isolate, [&] { lookup = Materialize(isolate, *ns, {name}, value); })) {
+    Resolution member;
+    if (!RunGuarded(isolate, [&] { member = Materialize(isolate, *ns, {name}); })) {
         return Intercepted::kYes;
     }
-    if (lookup != Lookup::kFound) {
+    if (member.lookup != Lookup::kFound) {
         return Intercepted::kNo;
     }
 
     // A real own property, which the kNonMasking interceptor never sees again.
-    {
+    if (member.isConstant) {
         TryCatch tc(isolate);
         state->memoizing = ns;
         state->memoizingName = name;
         (void) holder->DefineOwnProperty(
-                isolate->GetCurrentContext(), property, value,
+                isolate->GetCurrentContext(), property, member.value,
                 static_cast<PropertyAttribute>(ReadOnly | DontEnum | DontDelete));
         state->memoizing = nullptr;
         state->memoizingName.clear();
     }
-    info.GetReturnValue().Set(value);
+    info.GetReturnValue().Set(member.value);
     return Intercepted::kYes;
 }
 
@@ -295,12 +346,11 @@ Intercepted NamespaceDeleter(Local<v8::Name> property,
         return Intercepted::kNo;
     }
     std::string name = ArgConverter::ConvertToString(property.As<v8::String>());
-    Local<Value> value;
-    Lookup lookup = Lookup::kAbsent;
-    if (!RunGuarded(isolate, [&] { lookup = Materialize(isolate, *ns, {name}, value); })) {
+    Resolution member;
+    if (!RunGuarded(isolate, [&] { member = Materialize(isolate, *ns, {name}); })) {
         return Intercepted::kYes;
     }
-    if (lookup != Lookup::kFound) {
+    if (member.lookup != Lookup::kFound) {
         return Intercepted::kNo;
     }
     return Reject(name, "delete", info);
@@ -327,12 +377,11 @@ Intercepted NamespaceQuery(Local<v8::Name> property, const PropertyCallbackInfo<
         return Intercepted::kNo;
     }
     std::string name = ArgConverter::ConvertToString(property.As<v8::String>());
-    Local<Value> value;
-    Lookup lookup = Lookup::kAbsent;
-    if (!RunGuarded(isolate, [&] { lookup = Materialize(isolate, *ns, {name}, value); })) {
+    Resolution member;
+    if (!RunGuarded(isolate, [&] { member = Materialize(isolate, *ns, {name}); })) {
         return Intercepted::kYes;
     }
-    if (lookup != Lookup::kFound) {
+    if (member.lookup != Lookup::kFound) {
         return Intercepted::kNo;
     }
     info.GetReturnValue().Set(static_cast<int32_t>(ReadOnly | DontEnum | DontDelete));
@@ -382,7 +431,7 @@ MaybeLocal<Object> GetOrCreateNamespace(Local<Context> context, const Namespace&
     if (!state->namespaceTemplate.Get(isolate)->NewInstance(context).ToLocal(&object)) {
         return MaybeLocal<Object>();
     }
-    const Namespace* description = GetNamespace(state, parsed);
+    const Namespace* description = GetNamespace(isolate, state, parsed);
     object->SetAlignedPointerInInternalField(0, const_cast<Namespace*>(description),
                                              v8::kEmbedderDataTypeTagDefault);
     state->objects.emplace(parsed.specifier, Global<Object>(isolate, object));
@@ -446,23 +495,22 @@ void Resolve(const FunctionCallbackInfo<Value>& info, bool throwIfAbsent) {
         path.emplace_back(part);
     }
     RunGuarded(isolate, [&] {
-        const Namespace& ns = *GetNamespace(state, parsed.ns);
-        Local<Value> value;
-        Lookup lookup;
+        const Namespace& ns = *GetNamespace(isolate, state, parsed.ns);
+        Resolution member;
         {
             // A nested type's property read can throw; that error is the answer.
             TryCatch tc(isolate);
-            lookup = Materialize(isolate, ns, path, value);
+            member = Materialize(isolate, ns, path);
             if (tc.HasCaught()) {
                 tc.ReThrow();
                 return;
             }
         }
-        if (lookup == Lookup::kFound) {
-            info.GetReturnValue().Set(value);
+        if (member.lookup == Lookup::kFound) {
+            info.GetReturnValue().Set(member.value);
         } else if (throwIfAbsent) {
             isolate->ThrowException(Exception::Error(ArgConverter::ConvertToV8String(
-                    isolate, AbsentMessage(ns, parsed.symbol, lookup))));
+                    isolate, AbsentMessage(ns, parsed.symbol, member))));
         }
     });
 }

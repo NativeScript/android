@@ -3,10 +3,15 @@ var CAST_NAMES = ["long", "byte", "short", "char", "float", "double"];
 describe("ns:interop", function () {
     var nsInterop = require("ns:interop");
 
-    // Android has only the native-subclass members of the cross-platform surface.
-    it("is a frozen namespace of the native-subclass members", function () {
+    it("is a frozen namespace of the declared surface", function () {
         expect(Object.isFrozen(nsInterop)).toBe(true);
-        expect(Object.keys(nsInterop).sort()).toEqual(["NativeClass", "initializer"]);
+        expect(Object.keys(nsInterop).sort()).toEqual([
+            "FunctionReference", "NativeClass", "Pointer", "Reference", "alloc", "free", "handleof",
+            "initializer", "sizeof", "stringFromCString", "types"]);
+    });
+
+    it("adds nothing for C to the interop global", function () {
+        expect(Object.keys(globalThis.interop).sort()).toEqual(["escapeException", "initializer"]);
     });
 
     it("is a singleton across require calls", function () {

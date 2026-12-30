@@ -71,8 +71,9 @@ module.exports = somethingTheCallSiteNeeds;
   shim, and `node-url.js` re-exports `ns-url.js`'s `ns:url` (the runtime's
   `URL` / `URLSearchParams` plus `fileURLToPath` / `pathToFileURL`) as the
   `node:url` shim.
-- `ns-interop.js` is `ns:interop` (the `NativeClass` decorator and the
-  `initializer` keys) and `ns-interop-android.js`
+- `ns-interop.js` is `ns:interop` (the `NativeClass` decorator, the
+  `initializer` keys and the native-memory members, which are native code in
+  runtime-common's `src/native/`) and `ns-interop-android.js`
   is `ns:interop/android` (the numeric casts and `newJavaArray`). The legacy
   globals they back — `interop`, `long`…`double`, `Array.create` — are
   installed by `interop-globals.js`, an eager internal-tier builtin that

@@ -13,6 +13,7 @@
 #include <thread>
 
 #include "ArgConverter.h"
+#include "AssetExtractor.h"
 #include "BenchVariant.h"
 #include "BuiltinLoader.h"
 #include "CallbackHandlers.h"
@@ -237,8 +238,10 @@ void Runtime::Init(JNIEnv* env, jstring filesPath, jstring nativeLibDir,
   // Every runtime passes the same values, and other runtimes' threads read
   // these without a lock.
   static std::once_flag constantsOnce;
-  std::call_once(constantsOnce, [&filesRoot, &options] {
+  std::call_once(constantsOnce, [&filesRoot, &nativeLibDirStr, &options] {
     Constants::APP_ROOT_FOLDER_PATH = filesRoot + "/app/";
+    Constants::NATIVE_METADATA_PATH = AssetExtractor::NativeMetadataDirectory(filesRoot);
+    Constants::NATIVE_LIBRARY_PATH = nativeLibDirStr + "/";
     Constants::V8_STARTUP_FLAGS = options.v8Flags;
     Constants::V8_CACHE_COMPILED_CODE = options.codeCache;
   });

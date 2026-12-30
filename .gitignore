@@ -40,6 +40,10 @@ package-lock.json
 # No trailing slash: a worktree may make this a symlink to the main checkout's.
 /test-app/runtime/src/main/v8
 
+# libffi, the same way: download_libffi.sh, pinned in LIBFFI_RELEASE.
+/.libffi-prebuilt/
+/test-app/runtime/src/main/libffi
+
 # ============================================
 # AI agents: local / personal / ephemeral state
 # ============================================
