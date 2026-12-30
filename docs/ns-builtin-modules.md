@@ -848,7 +848,9 @@ extent.width = 1280;
   as an integer type of its width does. An array field takes an array, which
   can be shorter, or a typed array. An index past its end throws a
   `RangeError`; for a C array that goes on after its declared length, make a
-  `Reference` from `handleof()` the field.
+  `Reference` from `handleof()` the field. One declared with length 0, an older
+  way to end a struct with an array of any length, has no end the runtime knows:
+  as in C, only use the elements that are there.
 - A pointer or string stored in a field stays valid for as long as the struct
   does, and for as long as a copy of it that JS made. When C keeps the struct's
   address, keep the struct reachable; when C copies the struct, keep what it
