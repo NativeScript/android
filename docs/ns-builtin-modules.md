@@ -816,9 +816,11 @@ How values convert:
 - `null`, `undefined` and a missing argument are zero or a null pointer; extra
   arguments are ignored. Any other value a parameter can't take throws a
   `TypeError` that names the function and the argument.
-- A string argument is gone when the call returns. Where the library can be told
-  to copy it, tell it to: `SQLITE_TRANSIENT`, a cast that is no constant, is
-  `new interop.Pointer(-1)`. Otherwise allocate memory for it and keep that.
+- A string argument is gone when the call returns: a pointer to it that the
+  function stored or returned must not be used after that. Where the library
+  can be told to copy it, tell it to: `SQLITE_TRANSIENT`, a cast that is no
+  constant, is `new interop.Pointer(-1)`. Otherwise allocate memory for it and
+  keep that.
 - A C variable is read each time the namespace's member is.
 - Functions with variable arguments are not supported yet.
 
@@ -844,11 +846,14 @@ extent.width = 1280;
   assignment that throws leaves the struct as it was.
 - The fields of an unnamed member are its parent's, as in C. A bitfield clamps
   as an integer type of its width does. An array field takes an array, which
-  can be shorter, or a typed array.
+  can be shorter, or a typed array. An index past its end throws a
+  `RangeError`; for a C array that goes on after its declared length, make a
+  `Reference` from `handleof()` the field.
 - A pointer or string stored in a field stays valid for as long as the struct
   does, and for as long as a copy of it that JS made. When C keeps the struct's
   address, keep the struct reachable; when C copies the struct, keep what it
-  points to.
+  points to. In a struct that is a variable of the library, it stays valid until
+  something else is stored in the field.
 - `S.equals(a, b)` compares the fields, not the bytes between them.
 - A struct that ends in an array of unspecified length, or whose declaration
   sets an alignment of its own, can only be used through a pointer. Functions
