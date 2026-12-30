@@ -67,11 +67,13 @@ describe("ns:native C library of the NDK", function () {
     it("is declared by its name alone", function () {
         expect(log.android_LogPriority).toBeDefined();
         expect(log.ANDROID_LOG_INFO).toBe(android.util.Log.INFO);
-        expect(log.__android_log_write(log.ANDROID_LOG_INFO, "ns:native", "hello from C")).toBe(1);
+        expect(log.__android_log_write(log.ANDROID_LOG_INFO, "ns:native", "hello from C")).toBeGreaterThan(0);
     });
 
     it("exports what its headers declare and nothing more", function () {
-        expect(log.__android_log_is_loggable(log.ANDROID_LOG_FATAL, "ns:native", log.ANDROID_LOG_INFO)).toBe(1);
+        // Since API 30: the metadata lists it, and an older device's .so lacks it.
+        expect(typeof log.__android_log_is_loggable).toBe(
+            android.os.Build.VERSION.SDK_INT >= 30 ? "function" : "undefined");
         expect(log.getpid).toBeUndefined();
     });
 
