@@ -795,6 +795,10 @@ included. The declaration is `native-libraries.json`, in an app's
       "library": "libsqlite3.so",
       "headers": ["sqlite3.h"]
     },
+    "mylib": {
+      "sources": ["sources/mylib.c"],
+      "headers": ["mylib.h"]
+    },
     "liblog": {}
   }
 }
@@ -802,10 +806,11 @@ included. The declaration is `native-libraries.json`, in an app's
 
 | Key | |
 |---|---|
-| `library` | The `.so` that exports the functions. The app has to ship it: in an AAR, or in a folder of `jniLibs`. |
+| `library` | The `.so` that exports the functions. The app has to ship it: in an AAR, or in a folder of `jniLibs`. With `sources` it is optional: the name of the file to compile, `lib<name>.so` by default. |
+| `sources` | The C files to compile into the `.so`, instead of shipping one: see below. Their paths are relative to `native-libraries.json`. |
 | `headers` | Headers to read, as written in an `#include <>`. They are looked up in the folder `include` next to `native-libraries.json`, then among the NDK's. |
 | `exports` | Optional: patterns for other headers whose declarations count as the library's, for one that only includes others. `"curl/*.h"`; `**` also matches folders. |
-| `defines` | Optional: macros to define, as `"SQLITE_HAS_CODEC"` or `"NAME=value"`, for headers that hide functions behind them. |
+| `defines` | Optional: macros to define, as `"SQLITE_HAS_CODEC"` or `"NAME=value"`, for headers that hide functions behind them. `sources` are compiled with them too. |
 
 - A library exports what its `headers` declare, not what those include.
 - They are read in order, as one file would include them. A plugin that ships
@@ -818,13 +823,33 @@ included. The declaration is `native-libraries.json`, in an app's
   Java package such as `java`: the build fails. Any number of plugins can declare
   the same library of the NDK, but two that each ship a library of one name
   clash, even if it is the same one.
-- The app's build reads the headers for each ABI it builds. It needs no NDK: the
+- The app's build reads the headers for each ABI it builds. That needs no NDK: the
   first build with a declared library downloads about 30 MB, the
   [generator](https://github.com/NativeScript/metadata-generator) with the
   headers of the NDK. Without a declaration nothing is downloaded.
 - When the build writes typings (`generateTypings`), `ns:native/android/<library>`
   is among them, except in the `global` format. They describe arm64: a few types
   differ on 32-bit ABIs, such as Vulkan's handles. `shared` names have none.
+
+With `sources`, the app's build compiles the library for the same ABIs, a
+plugin's as well as the app's own:
+
+- It takes the NDK, of the version `android.ndkVersion` has in `app.gradle` or
+  else the Android Gradle plugin's default. It has to be installed: the build
+  doesn't download it, and its error says which one is missing.
+- An `#include` finds the files next to the C file and those in `include`.
+  Changes to any `.c`, `.h`, `.inc`, `.inl` or `.def` file in the folder of
+  `native-libraries.json` compile the library again.
+- Macros that change a struct or hide a function belong in `defines`, which both
+  the C files and the metadata get. A header with build options that is only
+  listed in `headers` doesn't reach the C files unless they include it.
+- The library is linked to those of the NDK that it uses, at the app's
+  `minSdkVersion`. A function that is nowhere to be found fails the build. It is
+  compiled with `-O2` in every build type, and supports 16 KB pages.
+- Only C is compiled. For C++, for other flags or for a build system of its own,
+  build the `.so` as for any Android app and declare it as a `library`.
+- Don't put the C files of a plugin in a folder named `cpp`: the CLI takes that
+  for the sources of an AAR.
 
 The build puts the metadata in the assets `metadata/native/<abi>/<library>.bin`.
 Without it every name of the namespace reads as `undefined`, as does

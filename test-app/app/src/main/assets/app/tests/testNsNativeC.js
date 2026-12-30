@@ -82,6 +82,30 @@ describe("ns:native C library of the NDK", function () {
     });
 });
 
+// Compiled by the app's build, so there on every runtime flavor too.
+describe("ns:native C library compiled from its sources", function () {
+    var compiled = nsNative.namespace("ns:native/android/compiled");
+
+    it("has the functions of each of its files", function () {
+        expect(compiled.compiled_twice(21)).toBe(42);
+    });
+
+    it("is compiled with the defines its metadata was read with", function () {
+        var info = compiled.compiled_describe(64);
+        expect(info.answer).toBe(42);
+        expect(interop.stringFromCString(info.name)).toBe("compiled");
+        expect(info.root).toBe(4);
+    });
+
+    it("can use the libraries of the NDK", function () {
+        expect(compiled.compiled_log("hello from compiled C")).toBeGreaterThan(0);
+    });
+
+    it("has no path of the computer that built it", function () {
+        expect(interop.stringFromCString(compiled.compiled_file())).toBe("sources/compiled.c");
+    });
+});
+
 describeLibraries("ns:native C libraries", function () {
     it("are reachable through ns:native only", function () {
         ["echo_int32", "counter", "color", "CALLS_VERSION", "point", "sqlite3_open", "SQLITE_OK", "calls", "sqlite3"]

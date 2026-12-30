@@ -1,8 +1,9 @@
 /*
  * C libraries for ns:native. The app and its plugins declare them in native-libraries.json, and this
- * writes the metadata (and typings) of each from its headers with NativeScript/metadata-generator.
+ * writes the metadata (and typings) of each from its headers with NativeScript/metadata-generator,
+ * and compiles those declared with sources.
  * The generator is downloaded only when something is declared. Neither it nor its archive of
- * Android's headers needs an NDK.
+ * Android's headers needs an NDK: only compiling does.
  *
  * Applied after the android block, whose ABI filters it reads. Leaves in project.ext:
  *   nativeLibraryNames    what follows ns:native/android/ for each library
@@ -13,6 +14,8 @@ import groovy.json.JsonException
 import groovy.json.JsonSlurper
 
 import java.security.MessageDigest
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import java.util.zip.ZipFile
 
 ext.NATIVE_LIBRARIES_MANIFEST = "native-libraries.json"
@@ -159,6 +162,136 @@ abstract class GenerateNativeTypings extends NativeLibrariesTask {
     }
 }
 
+/** Compiles a library's C files for each ABI, with the clang of the NDK. */
+abstract class CompileNativeLibrary extends DefaultTask {
+    /** What the errors are about: the library's name in ns:native and its native-libraries.json. */
+    @Input
+    abstract Property<String> getLibraryName()
+
+    @Input
+    abstract Property<String> getManifest()
+
+    /** The file name of the .so. */
+    @Input
+    abstract Property<String> getOutputName()
+
+    /** The folder of native-libraries.json, which the sources are relative to. */
+    @Internal
+    abstract DirectoryProperty getFolder()
+
+    /** The C files and headers in that folder: any of them can be included. */
+    @InputFiles
+    @PathSensitive(PathSensitivity.RELATIVE)
+    abstract ConfigurableFileCollection getFiles()
+
+    @Input
+    abstract ListProperty<String> getSources()
+
+    @Input
+    abstract ListProperty<String> getDefines()
+
+    @Input
+    abstract ListProperty<String> getAbis()
+
+    @Input
+    abstract Property<Integer> getMinSdk()
+
+    @Input
+    abstract Property<String> getNdkVersion()
+
+    /** Not an input: reading it fails where the NDK is not installed, and an up-to-date task needs none. */
+    @Internal
+    abstract DirectoryProperty getNdk()
+
+    @OutputDirectory
+    abstract DirectoryProperty getLibraries()
+
+    @TaskAction
+    void run() {
+        def output = libraries.get().asFile
+        project.delete(output, temporaryDir)
+
+        def ndkFolder
+        try {
+            ndkFolder = ndk.get().asFile
+        } catch (Exception e) {
+            logger.info("No NDK", e)
+            throw new GradleException("${manifest.get()}: '${libraryName.get()}' has \"sources\", and compiling them takes the Android NDK ${ndkVersion.get()}, which is not installed. " +
+                    "Install it with the SDK Manager of Android Studio or with sdkmanager \"ndk;${ndkVersion.get()}\", or set android.ndkVersion in app.gradle to one that is.")
+        }
+        def toolchain = new File(ndkFolder, "toolchains/llvm/prebuilt").listFiles().find { it.isDirectory() }
+        def clang = ["clang", "clang.exe"].collect { new File(toolchain, "bin/${it}") }.find { it.isFile() }.path
+
+        def pool = Executors.newFixedThreadPool(Runtime.runtime.availableProcessors())
+        try {
+            def objects = abis.get().collectEntries { abi ->
+                def target = targetOf(toolchain, abi)
+                [(abi): sources.get().withIndex().collect { source, index ->
+                    def object = new File(temporaryDir, "${abi}/${index}.o")
+                    object.parentFile.mkdirs()
+                    def command = [clang, "--target=${target.name}".toString(), "-c", source, "-o", object.path,
+                                   "-O2", "-g", "-fPIC", "-ffunction-sections", "-fdata-sections",
+                                   "-fstack-protector-strong", "-D_FORTIFY_SOURCE=2"]
+                    if (abi == "armeabi-v7a") {
+                        command << "-mthumb"
+                    }
+                    if (new File(folder.get().asFile, "include").isDirectory()) {
+                        command << "-Iinclude"
+                    }
+                    defines.get().each { command << "-D${it}".toString() }
+                    pool.submit({ execute(command, abi); object } as Callable)
+                }]
+            }
+            objects.each { abi, compiled ->
+                def target = targetOf(toolchain, abi)
+                def library = new File(output, "${abi}/${outputName.get()}")
+                library.parentFile.mkdirs()
+                // Android loads its own library in place of an app's of the same name.
+                if (new File(target.newestLibraries, library.name).exists()) {
+                    throw new GradleException("${manifest.get()}: '${libraryName.get()}' cannot be compiled to ${library.name}, the name of a library of Android. Give it another in \"library\".")
+                }
+                def systemLibraries = target.libraries.list().findAll { it ==~ /lib.+\.so/ && !(it in ["libc.so", "libc++.so", "libstdc++.so"]) }.sort()
+                def command = [clang, "--target=${target.name}".toString(), "-shared", "-g", "-o", library.path,
+                               "-Wl,-soname,${library.name}".toString(), "-Wl,--build-id=sha1", "-Wl,--gc-sections",
+                               "-Wl,--no-undefined", "-Wl,-z,max-page-size=16384"]
+                command.addAll(compiled.collect { it.get().path })
+                command << "-Wl,--as-needed"
+                command.addAll(systemLibraries.collect { "-l${it[3..<-3]}".toString() })
+                execute(command, abi)
+            }
+        } catch (java.util.concurrent.ExecutionException e) {
+            throw e.cause
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    /** The compiler's target for an ABI, and the folders of the libraries Android has at its API level and at the newest. */
+    protected Map targetOf(File toolchain, String abi) {
+        def triple = ["arm64-v8a": "aarch64-linux-android", "armeabi-v7a": "arm-linux-androideabi",
+                      "x86"      : "i686-linux-android", "x86_64": "x86_64-linux-android"][abi]
+        def root = new File(toolchain, "sysroot/usr/lib/${triple}")
+        def levels = root.list().findAll { it.isInteger() }*.toInteger().sort()
+        def level = levels.findAll { it <= minSdk.get() }.max() ?: levels.first()
+        return [name           : (abi == "armeabi-v7a" ? "armv7a-linux-androideabi" : triple) + level,
+                libraries      : new File(root, level.toString()),
+                newestLibraries: new File(root, levels.last().toString())]
+    }
+
+    protected void execute(List<String> command, String abi) {
+        // The paths in __FILE__ are as in the command: relative, so none of this computer's.
+        def process = new ProcessBuilder(command).directory(folder.get().asFile).redirectErrorStream(true).start()
+        process.outputStream.close()
+        def output = process.inputStream.getText("UTF-8")
+        if (process.waitFor() != 0) {
+            throw new GradleException("${manifest.get()}: '${libraryName.get()}' cannot be compiled for ${abi}.\n${output}")
+        }
+        if (!output.isEmpty()) {
+            logger.warn("${manifest.get()}: compiling '${libraryName.get()}' for ${abi}:\n${output}")
+        }
+    }
+}
+
 def readManifest = { File manifest ->
     def fail = { String message -> throw new GradleException("${manifest}: ${message}") }
     def json
@@ -178,15 +311,29 @@ def readManifest = { File manifest ->
         if (!(declaration instanceof Map)) {
             fail("'${name}' has to be an object")
         }
-        def unknown = declaration.keySet() - ["library", "headers", "exports", "defines"]
+        def unknown = declaration.keySet() - ["library", "sources", "headers", "exports", "defines"]
         if (!unknown.isEmpty()) {
-            fail("'${name}' has a key that is not known: ${unknown.join(', ')}. The keys are library, headers, exports and defines")
+            fail("'${name}' has a key that is not known: ${unknown.join(', ')}. The keys are library, sources, headers, exports and defines")
         }
-        ["headers", "exports", "defines"].each { key ->
+        ["sources", "headers", "exports", "defines"].each { key ->
             def value = declaration[key]
             if (declaration.containsKey(key) && !(value instanceof List && value.every { it instanceof String && !it.isEmpty() })) {
                 fail("\"${key}\" of '${name}' has to be a list of strings")
             }
+        }
+        if (declaration.containsKey("sources")) {
+            if (declaration.sources.isEmpty()) {
+                fail("\"sources\" of '${name}' is empty: list its C files")
+            }
+            declaration.sources.each {
+                if (!it.endsWith(".c")) {
+                    fail("'${it}' in \"sources\" of '${name}' is not a C file: only .c files can be compiled")
+                }
+                if (!new File(manifest.parentFile, it).isFile()) {
+                    fail("'${it}' in \"sources\" of '${name}' does not exist. The paths are relative to the folder of this file")
+                }
+            }
+            declaration = [library: (name.startsWith("lib") ? "" : "lib") + "${name}.so"] + declaration
         }
         if (!declaration.isEmpty()) {
             if (!(declaration.library instanceof String) || !(declaration.library ==~ /[^\/\\]+\.so/)) {
@@ -199,6 +346,7 @@ def readManifest = { File manifest ->
         def include = new File(manifest.parentFile, "include")
         return [name       : name,
                 manifest   : manifest.path,
+                folder     : declaration.sources ? manifest.parentFile.canonicalPath : null,
                 include    : include.isDirectory() && !declaration.isEmpty() ? include.canonicalPath : null,
                 declaration: declaration]
     }
@@ -215,13 +363,18 @@ manifests.findAll { it.isFile() }.unique { it.canonicalPath }.each { manifest ->
         def other = libraries[key]
         if (other == null) {
             libraries[key] = library
-        } else if (other.name != library.name || other.include != library.include || other.declaration != library.declaration) {
+        } else if (other.name != library.name || other.folder != library.folder || other.include != library.include || other.declaration != library.declaration) {
             throw new GradleException("Two C libraries have the same name in ns:native, '${library.name}'${other.name != library.name ? " and '${other.name}'" : ""}, but are not the same library:\n" +
                     "  ${other.manifest}\n  ${library.manifest}\nGive one of them another name. Its .so has to have a name of its own too.")
         }
     }
 }
 libraries = libraries.values().sort { it.name }
+
+def compiledLibraries = libraries.findAll { it.folder != null }
+compiledLibraries.groupBy { it.declaration.library.toLowerCase(Locale.ROOT) }.values().findAll { it.size() > 1 }.each { same ->
+    throw new GradleException("The C libraries ${same.collect { "'${it.name}' (${it.manifest})" }.join(' and ')} would be compiled to one file, ${same[0].declaration.library}. Give each a \"library\" of its own.")
+}
 
 ext.nativeLibraryNames = libraries*.name
 ext.nativeTypingsTask = null
@@ -277,18 +430,38 @@ def configureLibraries = { NativeLibrariesTask task ->
 
 def supportedAbis = ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"]
 androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    // app.gradle and plugins change the filters after this.
+    def variantAbis = provider {
+        def configs = [android.defaultConfig, android.buildTypes.findByName(variant.buildType)] +
+                variant.productFlavors.collect { android.productFlavors.findByName(it.second) }
+        def filters = configs.findAll { it != null }.collectMany { it.ndk.abiFilters }.toSet()
+        return filters.isEmpty() ? supportedAbis : supportedAbis.findAll { filters.contains(it) }
+    }
     def task = tasks.register("generate${variant.name.capitalize()}NativeMetadata", GenerateNativeMetadata) {
         description = "Writes the metadata of the C libraries in ns:native"
         configureLibraries(it)
-        // app.gradle and plugins change the filters after this.
-        abis.set(provider {
-            def configs = [android.defaultConfig, android.buildTypes.findByName(variant.buildType)] +
-                    variant.productFlavors.collect { android.productFlavors.findByName(it.second) }
-            def filters = configs.findAll { it != null }.collectMany { it.ndk.abiFilters }.toSet()
-            return filters.isEmpty() ? supportedAbis : supportedAbis.findAll { filters.contains(it) }
-        })
+        abis.set(variantAbis)
     }
     variant.sources.assets.addGeneratedSourceDirectory(task) { it.assets }
+
+    compiledLibraries.each { library ->
+        def compile = tasks.register("compile${variant.name.capitalize()}NativeLibrary-${library.name}", CompileNativeLibrary) {
+            group = "NativeScript"
+            description = "Compiles the C library ${library.name} of ns:native"
+            libraryName.set(library.name)
+            manifest.set(library.manifest)
+            outputName.set(library.declaration.library)
+            folder.set(new File(library.folder))
+            files.from(fileTree(library.folder) { include("**/*.c", "**/*.h", "**/*.inc", "**/*.inl", "**/*.def") })
+            sources.set(library.declaration.sources)
+            defines.set(library.declaration.defines ?: [])
+            abis.set(variantAbis)
+            minSdk.set(variant.minSdk.apiLevel)
+            ndkVersion.set(provider { android.ndkVersion })
+            ndk.set(androidComponents.sdkComponents.ndkDirectory)
+        }
+        variant.sources.jniLibs.addGeneratedSourceDirectory(compile) { it.libraries }
+    }
 }
 
 ext.nativeTypingsTask = tasks.register("generateNativeTypings", GenerateNativeTypings) {

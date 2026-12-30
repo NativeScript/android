@@ -8,6 +8,11 @@
       "library": "libsqlite3_unthreaded.so",
       "headers": ["sqlite3.h"]
     },
+    "compiled": {
+      "sources": ["sources/compiled.c", "sources/twice.c"],
+      "headers": ["compiled.h"],
+      "defines": ["COMPILED_ANSWER=42", "COMPILED_WITH_NAME"]
+    },
     "liblog": {}
   }
 }
