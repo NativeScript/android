@@ -173,7 +173,7 @@ def readManifest = { File manifest ->
     return json.libraries.collect { name, declaration ->
         // The name is a file's and part of a module specifier. JVM packages have the dots.
         if (!(name ==~ /[A-Za-z_][A-Za-z0-9_-]*/)) {
-            fail("'${name}' cannot be a library's name: use letters, digits, '_' and '-', and start with a letter or '_'")
+            fail("'${name}' cannot be a library's name: use ASCII letters, digits, '_' and '-', and start with a letter or '_'")
         }
         if (!(declaration instanceof Map)) {
             fail("'${name}' has to be an object")
