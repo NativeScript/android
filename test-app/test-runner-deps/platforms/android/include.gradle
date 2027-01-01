@@ -47,6 +47,10 @@ def stageTestRunnerDeps = project.tasks.register("stageTestRunnerDeps") {
 
 android.sourceSets.main.assets.srcDir(testRunnerDepsAssetsDir)
 
+// The runtime's own NDK also compiles this folder's native-libraries.json, so
+// building the test app takes no second one.
+android.ndkVersion = "29.0.14206865"
+
 // The test app ships OkHttp the way an app or plugin would, so the HTTP module
 // loader runs its OkHttp transport. Not in app/build.gradle: that file ships
 // to every app.
