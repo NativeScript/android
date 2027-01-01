@@ -424,9 +424,54 @@ finding native symbols. It exists on every platform with whatever members that
 platform supports, so a feature check (`"Pointer" in interop`) is how portable
 code asks; a member a platform lacks is absent, never present-but-throwing.
 
-On Android the namespace holds the native-subclass contract every platform
-shares, `NativeClass` and `initializer`, and none of the native-memory members
-iOS exports here (`Pointer`, `Reference`, `sizeof`, …).
+Every platform has the native-subclass contract, `NativeClass` and
+`initializer`, and the native-memory members: `Pointer`, `Reference`,
+`FunctionReference`, `sizeof`, `alloc`, `free`, `handleof`,
+`stringFromCString` and `types`.
+
+#### Native memory
+
+What C libraries (see [C libraries](#c-libraries)) take and return beyond
+numbers and strings.
+
+| member | description |
+|---|---|
+| `Pointer` | An address: `new Pointer(number \| bigint)`, with `add(bytes)`, `subtract(bytes)`, `toNumber()`, `toBigInt()`, `toHexString()` and `toDecimalString()`. Two pointers to one address are the same object while either is reachable. |
+| `Reference` | Memory holding values. `new Reference()` is an out parameter, which takes the type of the parameter it is passed to; `new Reference(type, value)` allocates one value; `new Reference(type, pointer)` views the memory at a pointer. `.value` and `[index]` read and write. |
+| `FunctionReference` | `new FunctionReference(fn)` returns `fn`, marked as one native code may call after the call it is passed to has returned. |
+| `types` | The C types a `Reference` can hold. Called with a pointer, a type reads the value there: `types.int32(pointer)`. |
+| `sizeof(x)` | The size in bytes of a type, or of a pointer for anything that is one. |
+| `alloc(bytes)` | Zeroed memory, as a `Pointer` that owns it. |
+| `free(pointer)` | Frees memory native code allocated with `malloc`. Does nothing to a pointer `alloc()` returned. |
+| `handleof(x)` | The address behind a `Reference`, an `ArrayBuffer` or a view of one, a native function, or a `FunctionReference` native code has been given. |
+| `stringFromCString(pointer, length?)` | The UTF-8 text there, up to its terminator or for `length` bytes. |
+
+```js
+const { Reference, stringFromCString } = require("ns:interop");
+const { namespace } = require("ns:native");
+const sqlite = namespace("ns:native/android/sqlite3");
+
+const out = new Reference();
+sqlite.sqlite3_open(":memory:", out);
+const db = out.value; // a Pointer
+stringFromCString(sqlite.sqlite3_errmsg(db)); // "not an error"
+```
+
+*Platform note (Android):* who frees what.
+
+- Memory from `alloc()`, and the memory of a `Reference` that holds a value, is
+  freed when JS can no longer reach it, through the object itself or through a
+  `Pointer` or `Reference` made from it. Native code that keeps the address does
+  not keep the memory: keep the JS object.
+- A `Pointer` or `Reference` that came from native code owns nothing, and the
+  runtime does not check that its memory is still valid. Reading or writing
+  memory native code has freed, or past its end, is undefined, as in C.
+- A `Pointer` or `Reference` posted to a worker arrives as an empty object, as
+  every object with a native half does. Post the address, `toBigInt()`, and keep
+  the memory reachable on the side that owns it.
+
+*Platform note (Android):* `interop` on `globalThis` has none of these members
+(see [Legacy globals](#legacy-globals)).
 
 #### Native classes
 
@@ -663,11 +708,12 @@ const RecyclerView = tryResolve("ns:native/android/androidx.recyclerview.widget/
 ```
 ns:native/<platform>/<namespace>          a namespace
 ns:native/<platform>/<namespace>/<Name>   a single symbol (resolve() and tryResolve() only)
-ns:native/shared/<library>                a cross-platform native library
+ns:native/shared/<library>                the C library the running platform has under that name
 ```
 
 - On Android a namespace is a JVM package (`android.view`, `java.util`, the
-  app's own packages), Java and Kotlin declarations alike. On iOS it is a
+  app's own packages), Java and Kotlin declarations alike, or a
+  [C library](#c-libraries). On iOS it is a
   clang module (`Foundation`, `UIKit`); `ios`, `visionos` and `macos` all name
   the running target's metadata there.
 - A symbol is the last `/` segment. A nested type is `Outer.Inner`, as many
@@ -723,8 +769,76 @@ as `KotlinClassWithCompanion.Companion` is, while the `Outer$Companion` class
 itself is not exported. Only types in the static metadata resolve, as for the
 global package objects; a type the metadata lists but the device lacks (one
 from a later API level) reads as `undefined` here, where the global's package
-property throws. Android metadata describes JVM types only, so every name of
-an `ns:native/shared/<library>` namespace is absent.
+property throws.
+
+#### C libraries
+
+*Platform note (Android):* a C library is an `ns:native` namespace of its own,
+`ns:native/android/<library>`. Its functions, variables, enums and constants are
+the namespace's members. None of them is a global, and nothing of a library is
+loaded before one of its functions or variables is read.
+
+```js
+const { namespace } = require("ns:native");
+const sqlite = namespace("ns:native/android/sqlite3");
+sqlite.sqlite3_libversion_number() === sqlite.SQLITE_VERSION_NUMBER;
+```
+
+A library is there when the app has its metadata, the asset
+`metadata/native/<abi>/<library>.bin`, which NativeScript/metadata-generator
+writes from the library's headers. It names the `.so` files that export the
+functions. Without it every name of the namespace reads as `undefined`, as does
+a name that the headers don't declare, that the `.so` doesn't export or that
+the runtime can't call; `resolve()` throws an error that says which.
+
+- `<library>` is the name the library was declared with, not that of its `.so`.
+  An app can have several libraries that export the same functions, such as two
+  SQLites: each has its own name and `.so`, and calls its own functions.
+- `ns:native/shared/<library>` is the same namespace object, and never a JVM
+  package. On iOS it is the clang module of that name, so code for both
+  platforms can use it for a library that has one name on both. It promises the
+  name only: the functions are those each platform's library has.
+- A JVM package of the same name takes the `android` one, and leaves the library
+  unreachable.
+
+How values convert:
+
+| C | JS passes | JS gets |
+|---|---|---|
+| integers, enums | a number, a boolean or a bigint, truncated and clamped to the type; `NaN` is 0 | a number; a bigint for a 64-bit value outside the safe integers |
+| `float`, `double` | a number or a boolean | a number |
+| `bool` | a boolean, a number or a bigint | a boolean |
+| `char *` | a string, copied for the duration of the call as UTF-8, or anything a pointer takes | a `Reference` to its bytes, or `null`; `stringFromCString()` reads the text |
+| `T *` | a `Pointer`, a `Reference`, an `ArrayBuffer` or a view of one | a `Reference`, or a `Pointer` for `void *` and opaque types; `null` for a null pointer |
+| a function pointer | a function, a `FunctionReference`, a native function or a `Pointer` | a function |
+
+- `null`, `undefined` and a missing argument are zero or a null pointer; extra
+  arguments are ignored. Any other value a parameter can't take throws a
+  `TypeError` that names the function and the argument.
+- A string argument is gone when the call returns. Where the library can be told
+  to copy it, tell it to: `SQLITE_TRANSIENT`, a cast that is no constant, is
+  `new interop.Pointer(-1)`. Otherwise allocate memory for it and keep that.
+- A C variable is read each time the namespace's member is.
+- Structs passed or returned by value, variables that are structs and functions
+  with variable arguments are not supported yet. A struct behind a pointer is a
+  `Reference`, which can be passed on but whose `value` throws.
+
+Functions that native code calls:
+
+- A plain function can be called until the call it was passed to returns. One
+  the library keeps, such as a listener, has to be a `FunctionReference` that JS
+  keeps reachable for as long as the library may call it.
+- What the function throws stops JS from being called again during that native
+  call, and the native call throws it when it returns. Native code itself goes on, with 0
+  as the function's result.
+- Called on a thread that does not run the runtime, a function that returns
+  nothing runs later on the runtime's thread, with the arguments copied but not
+  what they point at. One that returns a value is not called, native code gets 0
+  and the runtime logs why.
+- A call to a function that is gone is dropped with a log line. That is a help
+  in finding the mistake, not something to rely on: the runtime keeps the code of
+  only the last few hundred such functions, and a call to an older one is
+  undefined, as in C.
 
 *Platform note (Android, prebuilt classes):* the static binding generator
 prebuilds, as far as it can tell from the bundle alone, the class of a

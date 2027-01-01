@@ -1584,7 +1584,10 @@ task buildMetadata(type: BuildToolTask) {
     doFirst {
         // get compiled classes to pass to metadata generator
         // these need to be called after the classes have compiled
-        new File(getMergedAssetsOutputPath() + "/metadata").deleteDir()
+        // Only this task's files: metadata/native, that of C libraries, comes from the app and its plugins.
+        ["treeNodeStream.dat", "treeStringsStream.dat", "treeValueStream.dat"].each {
+            new File(getMergedAssetsOutputPath() + "/metadata", it).delete()
+        }
 
         def classesSubDirs = []
         def kotlinClassesSubDirs = []

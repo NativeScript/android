@@ -2,9 +2,9 @@
 
 // The `ns:interop` builtin module: the cross-platform interop surface
 // (docs/ns-builtin-modules.md). It exists on every platform with whatever
-// members that platform supports; Android has none of the native-memory
-// pieces iOS exports here. What every platform shares is the native-subclass
-// contract: NativeClass and initializer. Java-specific helpers live in
+// members that platform supports: the native-subclass contract, NativeClass
+// and initializer, and the native-memory members for C libraries
+// (runtime-common's ns/native/Interop.h). Java-specific helpers live in
 // `ns:interop/android`.
 
 const { initializer, markNativeClass, registerNativeClass } = binding;
@@ -101,4 +101,13 @@ function NativeClass(arg, maybeContext) {
 
 exports.initializer = initializer;
 exports.NativeClass = NativeClass;
+exports.Pointer = binding.Pointer;
+exports.Reference = binding.Reference;
+exports.FunctionReference = binding.FunctionReference;
+exports.sizeof = binding.sizeof;
+exports.alloc = binding.alloc;
+exports.free = binding.free;
+exports.handleof = binding.handleof;
+exports.stringFromCString = binding.stringFromCString;
+exports.types = binding.types;
 ObjectFreeze(exports);

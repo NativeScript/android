@@ -11,7 +11,9 @@ namespace tns {
  * The `ns:native` builtin (docs/ns-builtin-modules.md, rfcs#58): lazy views of
  * one JVM package each, `ns:native/android/<package>`, over the same
  * per-runtime constructor cache the global package objects read, so a class is
- * the same object however it is reached.
+ * the same object however it is reached; and of one C library each,
+ * `ns:native/shared/<library>` and `ns:native/android/lib<name>`, which no
+ * global gives access to.
  */
 class NativeNamespaces {
 public:

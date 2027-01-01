@@ -78,6 +78,17 @@ if (NOT EXISTS ${NS_V8_DIR}/libs/${ANDROID_ABI}/libv8_monolith.a OR NOT EXISTS $
 endif ()
 MESSAGE(STATUS "## V8: " ${NS_V8_DIR})
 
+# libffi for one release, installed by download_libffi.sh. runtime-common's C
+# call core uses it (NS_LIBFFI_INCLUDE_DIR).
+set(NS_LIBFFI_RELEASE_FILE ${PROJECT_SOURCE_DIR}/../../LIBFFI_RELEASE)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${NS_LIBFFI_RELEASE_FILE})
+file(STRINGS ${NS_LIBFFI_RELEASE_FILE} NS_LIBFFI_RELEASE LIMIT_COUNT 1)
+string(STRIP "${NS_LIBFFI_RELEASE}" NS_LIBFFI_RELEASE)
+set(NS_LIBFFI_DIR ${PROJECT_SOURCE_DIR}/src/main/libffi/${NS_LIBFFI_RELEASE}/${ANDROID_ABI})
+if (NOT EXISTS ${NS_LIBFFI_DIR}/lib/libffi.a OR NOT EXISTS ${NS_LIBFFI_DIR}/include/ffi.h)
+    message(FATAL_ERROR "No libffi for ${ANDROID_ABI} in ${NS_LIBFFI_DIR}. Run ./download_libffi.sh from the repository root.")
+endif ()
+
 # Command info: https://cmake.org/cmake/help/v3.4/command/include_directories.html
 include_directories(
         ${NS_V8_DIR}/include
@@ -210,6 +221,28 @@ if (CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT OPTIMIZED_BUILD AND NOT OPTIMIZED_
         src/main/cpp/napi/tests/NapiTestModule.cpp
         src/main/cpp/napi/tests/NapiCoverageModule.cpp
     )
+
+    # The libraries of the testNsNativeC specs: runtime-common's, and SQLite's
+    # amalgamation, which their metadata (test-app/test-runner-deps/native)
+    # describes. sqlite.org publishes the archive's SHA3-256.
+    add_library(calls SHARED src/main/cpp/runtime-common/tests/native/calls.cpp)
+    set(NS_SQLITE_NAME sqlite-amalgamation-3550000)
+    set(NS_SQLITE_ROOT ${PROJECT_SOURCE_DIR}/build/sqlite)
+    file(MAKE_DIRECTORY ${NS_SQLITE_ROOT})
+    # Gradle configures the ABIs at the same time.
+    file(LOCK ${NS_SQLITE_ROOT}/lock GUARD PROCESS TIMEOUT 300)
+    file(DOWNLOAD https://www.sqlite.org/2026/${NS_SQLITE_NAME}.zip ${NS_SQLITE_ROOT}/${NS_SQLITE_NAME}.zip
+            EXPECTED_HASH SHA3_256=d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214)
+    if (NOT EXISTS ${NS_SQLITE_ROOT}/${NS_SQLITE_NAME}/sqlite3.c)
+        file(ARCHIVE_EXTRACT INPUT ${NS_SQLITE_ROOT}/${NS_SQLITE_NAME}.zip DESTINATION ${NS_SQLITE_ROOT})
+    endif ()
+    file(LOCK ${NS_SQLITE_ROOT}/lock RELEASE)
+    add_library(sqlite3 SHARED ${NS_SQLITE_ROOT}/${NS_SQLITE_NAME}/sqlite3.c)
+    target_compile_options(sqlite3 PRIVATE -O2 -w)
+    # Another build of it, exporting the same names from its own .so.
+    add_library(sqlite3_unthreaded SHARED ${NS_SQLITE_ROOT}/${NS_SQLITE_NAME}/sqlite3.c)
+    target_compile_options(sqlite3_unthreaded PRIVATE -O2 -w)
+    target_compile_definitions(sqlite3_unthreaded PRIVATE SQLITE_THREADSAFE=0)
 else ()
     set(NAPI_TEST_SOURCES)
 endif ()
@@ -218,6 +251,7 @@ endif ()
 # CMAKE_CXX_FLAGS is final: the library compiles with these flags, which carry
 # the V8 configuration defines it must agree with.
 set(NS_V8_INCLUDE_DIR ${NS_V8_DIR}/include)
+set(NS_LIBFFI_INCLUDE_DIR ${NS_LIBFFI_DIR}/include)
 add_subdirectory(src/main/cpp/runtime-common)
 
 # Command info: https://cmake.org/cmake/help/v3.4/command/add_library.html
@@ -369,7 +403,7 @@ MESSAGE(STATUS "# CMAKE_C_FLAGS: " ${CMAKE_C_FLAGS})
 MESSAGE(STATUS "# CMAKE_CXX_FLAGS: " ${CMAKE_CXX_FLAGS})
 
 # Command info: https://cmake.org/cmake/help/v3.4/command/target_link_libraries.html
-target_link_libraries(NativeScript ns_runtime_common)
+target_link_libraries(NativeScript ns_runtime_common ${NS_LIBFFI_DIR}/lib/libffi.a)
 target_link_libraries(NativeScript ${PROJECT_SOURCE_DIR}/src/main/libs/${ANDROID_ABI}/libzip.a)
 # libv8_monolith.a carries the NDK libc++ it was compiled against, and libc++ is
 # only ABI-compatible with itself, so v8-buildscripts has to build V8 with the

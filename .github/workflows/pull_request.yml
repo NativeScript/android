@@ -91,6 +91,8 @@ jobs:
           echo NPM_TAG=$NPM_TAG >> $GITHUB_OUTPUT
       - name: Fetch prebuilt V8
         run: ./download_v8.sh
+      - name: Fetch prebuilt libffi
+        run: ./download_libffi.sh
       - name: Build npm package
         run: ./gradlew -PgitCommitVersion=${{ github.sha }} --stacktrace
       - name: ccache stats
@@ -160,6 +162,8 @@ jobs:
           npm ci --prefix ./test-app/tools
       - name: Fetch prebuilt V8
         run: ./download_v8.sh
+      - name: Fetch prebuilt libffi
+        run: ./download_libffi.sh
       - name: SBG tests
         run: ./gradlew runSbgTests --stacktrace
       - name: Metadata generator tests

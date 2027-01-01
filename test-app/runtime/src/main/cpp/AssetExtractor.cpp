@@ -1,6 +1,7 @@
 #include "jni.h"
 #include "zip.h"
 #include "NativeScriptAssert.h"
+#include <dirent.h>
 #include <libgen.h>
 #include <utime.h>
 #include <unistd.h>
@@ -8,10 +9,56 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <set>
 #include <string>
+#include <string_view>
 #include "AssetExtractor.h"
 
 using namespace tns;
+
+namespace {
+
+#if defined(__aarch64__)
+constexpr char kAbi[] = "arm64-v8a";
+#elif defined(__arm__)
+constexpr char kAbi[] = "armeabi-v7a";
+#elif defined(__x86_64__)
+constexpr char kAbi[] = "x86_64";
+#elif defined(__i386__)
+constexpr char kAbi[] = "x86";
+#endif
+
+// The metadata of C libraries, in a folder per ABI.
+constexpr std::string_view kNativeMetadata = "metadata/native/";
+
+// `name` is relative to assets/.
+bool IsForAnotherAbi(std::string_view name) {
+    if (name.substr(0, kNativeMetadata.size()) != kNativeMetadata) {
+        return false;
+    }
+    name.remove_prefix(kNativeMetadata.size());
+    const std::string_view abi(kAbi);
+    return name.substr(0, abi.size()) != abi || name.substr(abi.size(), 1) != "/";
+}
+
+void RemoveFilesExcept(const std::string& directory, const std::set<std::string>& names) {
+    DIR* dir = opendir(directory.c_str());
+    if (dir == nullptr) {
+        return;
+    }
+    while (dirent* entry = readdir(dir)) {
+        if (names.count(entry->d_name) == 0) {
+            unlink((directory + entry->d_name).c_str());
+        }
+    }
+    closedir(dir);
+}
+
+}  // namespace
+
+std::string AssetExtractor::NativeMetadataDirectory(const std::string& filesPath) {
+    return filesPath + "/" + std::string(kNativeMetadata) + kAbi + "/";
+}
 
 void AssetExtractor::ExtractAssets(JNIEnv* env, jobject obj, jstring apk, jstring input, jstring outputDir, jboolean _forceOverwrite) {
     auto forceOverwrite = JNI_TRUE == _forceOverwrite;
@@ -35,11 +82,18 @@ void AssetExtractor::ExtractAssets(JNIEnv* env, jobject obj, jstring apk, jstrin
     struct zip_file* zf;
     char buf[65536];
     auto pathcopy = new char[1024];
+    std::set<std::string> nativeMetadata;
 
     for (zip_int64_t i = 0; i < num; i++) {
         zip_stat_index(z, i, ZIP_STAT_MTIME, &sb);
         if (strstr(sb.name, prfx) == sb.name) {
             auto name = sb.name + prefixLen; // strlen("assets/") == 7
+            if (IsForAnotherAbi(name)) {
+                continue;
+            }
+            if (std::string_view(name).substr(0, kNativeMetadata.size()) == kNativeMetadata) {
+                nativeMetadata.insert(strrchr(name, '/') + 1);
+            }
 
             std::string assetFullname(baseDir);
             assetFullname.append(name);
@@ -148,6 +202,12 @@ void AssetExtractor::ExtractAssets(JNIEnv* env, jobject obj, jstring apk, jstrin
     }
     delete[] pathcopy;
     zip_close(z);
+
+    if (filePrefix == "assets/metadata") {
+        // The metadata of a library this version of the app no longer has would
+        // still answer for it.
+        RemoveFilesExcept(NativeMetadataDirectory(baseDir), nativeMetadata);
+    }
 }
 
 void AssetExtractor::mkdir_rec(const char* dir) {
