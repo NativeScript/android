@@ -15,6 +15,7 @@ import java.io.IOException;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -75,8 +76,9 @@ final class AppTypings {
      * @param librariesFile lines of a path, the library name its typings file is named after and what
      *                      the file's header shows, tab separated: a jar or class directory belongs to
      *                      the longest path it is under. Paths it lacks are named after their file.
+     * @param nativeTypings a folder with the module of each C library, or null.
      */
-    static void write(File outputDir, File librariesFile, Format format) throws Exception {
+    static void write(File outputDir, File librariesFile, Format format, File nativeTypings) throws Exception {
         Map<String, Library> libraries = readLibraries(librariesFile);
 
         List<com.telerik.dts.ClassMapProvider> inputs = new ArrayList<>();
@@ -111,6 +113,11 @@ final class AppTypings {
         parameters.setGlobalAliases(format == Format.MODULE_GLOBAL_COMPAT);
         new com.telerik.dts.Generator().start(parameters, inputs, supers, ExposedApi.fromLastBuild());
 
+        // C libraries have no global form.
+        if (nativeTypings != null && format != Format.GLOBAL) {
+            addNativeTypings(outputDir, nativeTypings);
+        }
+
         if (format == Format.GLOBAL) {
             writeEntry(outputDir, libraryFiles(outputDir, LEGACY_PREFIX));
         } else if (format == Format.MODULE_GLOBAL_COMPAT) {
@@ -120,6 +127,18 @@ final class AppTypings {
                 writeReferences(new File(outputDir, LEGACY_PREFIX + library), Collections.singletonList(globalFile));
             }
         }
+    }
+
+    private static void addNativeTypings(File outputDir, File nativeTypings) throws IOException {
+        StringBuilder references = new StringBuilder();
+        for (String name : libraryFiles(nativeTypings, NS_PREFIX)) {
+            Files.copy(new File(nativeTypings, name).toPath(), new File(outputDir, name).toPath(), StandardCopyOption.REPLACE_EXISTING);
+            references.append("/// <reference path=\"./").append(name).append("\" />\n");
+        }
+        // References only count above everything that is not a comment.
+        File index = new File(outputDir, "index.d.ts");
+        String content = new String(Files.readAllBytes(index.toPath()), StandardCharsets.UTF_8);
+        Files.write(index.toPath(), (references + content).getBytes(StandardCharsets.UTF_8));
     }
 
     private static void writeEntry(File outputDir, List<String> files) throws IOException {

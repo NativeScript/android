@@ -784,10 +784,50 @@ const sqlite = namespace("ns:native/android/sqlite3");
 sqlite.sqlite3_libversion_number() === sqlite.SQLITE_VERSION_NUMBER;
 ```
 
-A library is there when the app has its metadata, the asset
-`metadata/native/<abi>/<library>.bin`, which NativeScript/metadata-generator
-writes from the library's headers. It names the `.so` files that export the
-functions. Without it every name of the namespace reads as `undefined`, as does
+Nothing is there until the app or a plugin declares it, the NDK's libraries
+included. The declaration is `native-libraries.json`, in an app's
+`App_Resources/Android/` or in a plugin's `platforms/android/`:
+
+```json
+{
+  "libraries": {
+    "sqlite3": {
+      "library": "libsqlite3.so",
+      "headers": ["sqlite3.h"]
+    },
+    "liblog": {}
+  }
+}
+```
+
+| Key | |
+|---|---|
+| `library` | The `.so` that exports the functions. The app has to ship it: in an AAR, or in a folder of `jniLibs`. |
+| `headers` | Headers to read, as written in an `#include <>`. They are looked up in the folder `include` next to `native-libraries.json`, then among the NDK's. |
+| `exports` | Optional: patterns for other headers whose declarations count as the library's, for one that only includes others. `"curl/*.h"`; `**` also matches folders. |
+| `defines` | Optional: macros to define, as `"SQLITE_HAS_CODEC"` or `"NAME=value"`, for headers that hide functions behind them. |
+
+- A library exports what its `headers` declare, not what those include.
+- They are read in order, as one file would include them. A plugin that ships
+  the header with its library's build options can list that first instead of
+  repeating them in `defines`.
+- A library of the NDK needs only its name, that of its `.so`: `"liblog": {}`,
+  `"libvulkan": {}`. The build error for an unknown one lists them.
+- Names have ASCII letters, digits, `_` and `-`, and start with a letter or `_`.
+  Two different libraries can't have one name, nor can a library have that of a
+  Java package such as `java`: the build fails. Any number of plugins can declare
+  the same library of the NDK, but two that each ship a library of one name
+  clash, even if it is the same one.
+- The app's build reads the headers for each ABI it builds. It needs no NDK: the
+  first build with a declared library downloads about 30 MB, the
+  [generator](https://github.com/NativeScript/metadata-generator) with the
+  headers of the NDK. Without a declaration nothing is downloaded.
+- When the build writes typings (`generateTypings`), `ns:native/android/<library>`
+  is among them, except in the `global` format. They describe arm64: a few types
+  differ on 32-bit ABIs, such as Vulkan's handles. `shared` names have none.
+
+The build puts the metadata in the assets `metadata/native/<abi>/<library>.bin`.
+Without it every name of the namespace reads as `undefined`, as does
 a name that the headers don't declare, that the `.so` doesn't export or that
 the runtime can't call; `resolve()` throws an error that says which.
 
@@ -798,8 +838,6 @@ the runtime can't call; `resolve()` throws an error that says which.
   package. On iOS it is the clang module of that name, so code for both
   platforms can use it for a library that has one name on both. It promises the
   name only: the functions are those each platform's library has.
-- A JVM package of the same name takes the `android` one, and leaves the library
-  unreachable.
 
 How values convert:
 
@@ -827,7 +865,7 @@ How values convert:
 A struct or union is a constructor:
 
 ```js
-const { VkExtent2D } = namespace("ns:native/android/vulkan");
+const { VkExtent2D } = namespace("ns:native/android/libvulkan");
 const extent = new VkExtent2D({ width: 640, height: 480 });
 extent.width = 1280;
 ```

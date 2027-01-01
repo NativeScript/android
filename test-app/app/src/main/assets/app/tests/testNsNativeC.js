@@ -60,6 +60,28 @@ describeLibraries("ns:native C functions", function () {
     });
 });
 
+// Part of the platform, so there on every runtime flavor.
+describe("ns:native C library of the NDK", function () {
+    var log = nsNative.namespace("ns:native/android/liblog");
+
+    it("is declared by its name alone", function () {
+        expect(log.android_LogPriority).toBeDefined();
+        expect(log.ANDROID_LOG_INFO).toBe(android.util.Log.INFO);
+        expect(log.__android_log_write(log.ANDROID_LOG_INFO, "ns:native", "hello from C")).toBeGreaterThan(0);
+    });
+
+    it("exports what its headers declare and nothing more", function () {
+        // Since API 30: the metadata lists it, and an older device's .so lacks it.
+        expect(typeof log.__android_log_is_loggable).toBe(
+            android.os.Build.VERSION.SDK_INT >= 30 ? "function" : "undefined");
+        expect(log.getpid).toBeUndefined();
+    });
+
+    it("is not there unless it is declared", function () {
+        expect(nsNative.namespace("ns:native/android/libvulkan").vkCreateInstance).toBeUndefined();
+    });
+});
+
 describeLibraries("ns:native C libraries", function () {
     it("are reachable through ns:native only", function () {
         ["echo_int32", "counter", "color", "CALLS_VERSION", "point", "sqlite3_open", "SQLITE_OK", "calls", "sqlite3"]

@@ -334,6 +334,8 @@ android {
     initializeMergedAssetsOutputPath()
 }
 
+apply from: "gradle-helpers/NativeLibraries.gradle"
+
 def externalRuntimeExists = !findProject(':runtime').is(null)
 def pluginDependencies
 
@@ -1573,6 +1575,12 @@ task buildMetadata(type: BuildToolTask) {
     inputs.property("typingsPath", shouldGenerateTypings ? TYPINGS_PATH.toString() : "")
     inputs.property("typingsFormat", shouldGenerateTypings ? TYPINGS_FORMAT : "")
 
+    inputs.property("nativeLibraries", nativeLibraryNames)
+    def withNativeTypings = shouldGenerateTypings && nativeTypingsTask != null
+    if (withNativeTypings) {
+        inputs.files(nativeTypingsTask).withPropertyName("nativeTypings")
+    }
+
     outputs.files("$METADATA_OUT_PATH/treeNodeStream.dat", "$METADATA_OUT_PATH/treeStringsStream.dat", "$METADATA_OUT_PATH/treeValueStream.dat")
     if (shouldGenerateTypings) {
         outputs.dir(TYPINGS_PATH).withPropertyName("typings")
@@ -1584,7 +1592,7 @@ task buildMetadata(type: BuildToolTask) {
     doFirst {
         // get compiled classes to pass to metadata generator
         // these need to be called after the classes have compiled
-        // Only this task's files: metadata/native, that of C libraries, comes from the app and its plugins.
+        // Only this task's files: metadata/native, that of C libraries, has tasks of its own.
         ["treeNodeStream.dat", "treeStringsStream.dat", "treeValueStream.dat"].each {
             new File(getMergedAssetsOutputPath() + "/metadata", it).delete()
         }
@@ -1682,6 +1690,11 @@ task buildMetadata(type: BuildToolTask) {
         if (shouldGenerateTypings) {
             paramz.add("typings=$TYPINGS_PATH")
             paramz.add("typings-format=$TYPINGS_FORMAT")
+        }
+
+        nativeLibraryNames.each { paramz.add("native-library=$it") }
+        if (withNativeTypings) {
+            paramz.add("native-typings=${nativeTypingsTask.get().typings.get().asFile}")
         }
 
         args paramz.toArray()
