@@ -809,19 +809,57 @@ How values convert:
 | `float`, `double` | a number or a boolean | a number |
 | `bool` | a boolean, a number or a bigint | a boolean |
 | `char *` | a string, copied for the duration of the call as UTF-8, or anything a pointer takes | a `Reference` to its bytes, or `null`; `stringFromCString()` reads the text |
-| `T *` | a `Pointer`, a `Reference`, an `ArrayBuffer` or a view of one | a `Reference`, or a `Pointer` for `void *` and opaque types; `null` for a null pointer |
+| `struct S`, `union U` | one of its instances, or an object with any of its fields | an instance, a copy of its own |
+| `T *` | a `Pointer`, a `Reference`, an `ArrayBuffer` or a view of one; for a struct also an instance, or an object with its fields, which is copied for the duration of the call | a `Reference`, or a `Pointer` for `void *` and opaque types; `null` for a null pointer |
 | a function pointer | a function, a `FunctionReference`, a native function or a `Pointer` | a function |
 
 - `null`, `undefined` and a missing argument are zero or a null pointer; extra
   arguments are ignored. Any other value a parameter can't take throws a
   `TypeError` that names the function and the argument.
-- A string argument is gone when the call returns. Where the library can be told
-  to copy it, tell it to: `SQLITE_TRANSIENT`, a cast that is no constant, is
-  `new interop.Pointer(-1)`. Otherwise allocate memory for it and keep that.
+- A string argument is gone when the call returns: a pointer to it that the
+  function stored or returned must not be used after that. Where the library
+  can be told to copy it, tell it to: `SQLITE_TRANSIENT`, a cast that is no
+  constant, is `new interop.Pointer(-1)`. Otherwise allocate memory for it and
+  keep that.
 - A C variable is read each time the namespace's member is.
-- Structs passed or returned by value, variables that are structs and functions
-  with variable arguments are not supported yet. A struct behind a pointer is a
-  `Reference`, which can be passed on but whose `value` throws.
+- Functions with variable arguments are not supported yet.
+
+A struct or union is a constructor:
+
+```js
+const { VkExtent2D } = namespace("ns:native/android/vulkan");
+const extent = new VkExtent2D({ width: 640, height: 480 });
+extent.width = 1280;
+```
+
+- `new S(fields)` takes any of the fields and leaves the others zero. `new S()`
+  is all zero, and `new S(other)` copies another instance or the memory at a
+  `Pointer`.
+- `S(pointer)`, without `new`, is a view: it reads and writes the memory at the
+  pointer, which has to stay allocated unless JS allocated it. It takes a
+  `Reference` or a buffer too, which it keeps reachable.
+- An `ArrayBuffer` that JS transfers, to a worker for example, keeps its old
+  memory for the structs and pointers already made from it. A resizable buffer
+  can't be used as native memory: pass a copy, `buffer.slice()`.
+- A field that is a struct or an array is a view into its parent, so
+  `line.start.x = 1` changes `line`. Assigning to one copies the value in. An
+  assignment that throws leaves the struct as it was.
+- The fields of an unnamed member are its parent's, as in C. A bitfield clamps
+  as an integer type of its width does. An array field takes an array, which
+  can be shorter, or a typed array. An index past its end throws a
+  `RangeError`; for a C array that goes on after its declared length, make a
+  `Reference` from `handleof()` the field. One declared with length 0, an older
+  way to end a struct with an array of any length, has no end the runtime knows:
+  as in C, only use the elements that are there.
+- A pointer or string stored in a field stays valid for as long as the struct
+  does, and for as long as a copy of it that JS made. When C keeps the struct's
+  address, keep the struct reachable; when C copies the struct, keep what it
+  points to. In a struct that is a variable of the library, it stays valid until
+  something else is stored in the field.
+- `S.equals(a, b)` compares the fields, not the bytes between them.
+- A struct that ends in an array of unspecified length, or whose declaration
+  sets an alignment of its own, can only be used through a pointer. Functions
+  that take one by value read as `undefined`, and `resolve()` says why.
 
 Functions that native code calls:
 
