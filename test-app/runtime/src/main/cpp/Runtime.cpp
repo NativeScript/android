@@ -55,6 +55,7 @@
 #include "Version.h"
 #include "WeakRef.h"
 #include "WorkerEvents.h"
+#include "ada/ada.h"
 #include "include/libplatform/libplatform.h"
 #include "sys/system_properties.h"
 
@@ -795,6 +796,13 @@ static void InitializeV8() {
   // per isolate. Runtime::Init has already read them out of the Java config.
   V8::SetFlagsFromString(Constants::V8_STARTUP_FLAGS.c_str(),
                          Constants::V8_STARTUP_FLAGS.size());
+#ifdef V8_HAS_IDENTIFIER_CODE_POINT_CALLBACK
+  // Without ICU, V8 rejects identifiers such as 𝔷: it knows no letter above
+  // U+FFFF and none newer than its 2014 tables.
+  V8::SetIdentifierCodePointCallback([](uint32_t codePoint, bool isStart) {
+    return ada::idna::valid_name_code_point(codePoint, isStart);
+  });
+#endif
   // wrap the default platform so foreground tasks ride each runtime thread's
   // Java Looper instead of sitting in never-pumped libplatform queues
   Runtime::platform =
